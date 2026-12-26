@@ -1,16 +1,16 @@
 // swift-tools-version:5.9
-// maru-kakao-driver: the executable is the AX shell (Sources/maru-kakao-driver);
+// agent-kakao-driver: the executable is the AX shell (Sources/agent-kakao-driver);
 // DriverCore holds the pure decisions it takes before any input, so
 // `swift test` can cover them without KakaoTalk.
 import PackageDescription
 
 let package = Package(
-    name: "maru-kakao-driver",
+    name: "agent-kakao-driver",
     platforms: [.macOS(.v13)],
-    products: [.executable(name: "maru-kakao-driver", targets: ["maru-kakao-driver"])],
+    products: [.executable(name: "agent-kakao-driver", targets: ["agent-kakao-driver"])],
     targets: [
         .target(name: "DriverCore"),
-        .executableTarget(name: "maru-kakao-driver", dependencies: ["DriverCore"]),
+        .executableTarget(name: "agent-kakao-driver", dependencies: ["DriverCore"]),
         .testTarget(name: "DriverCoreTests", dependencies: ["DriverCore"]),
     ]
 )

@@ -1356,7 +1356,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(dir.join("send-reply.json"), send_reply).unwrap();
         fs::write(dir.join("chats.json"), chats).unwrap();
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         fs::write(
             &driver,
             format!(
@@ -1549,7 +1549,7 @@ esac
     // A send-queue log line was once written with
     // `state::default_state_dir()` instead of the caller's state dir, so
     // `cargo test` appended into the developer's real
-    // `~/.maru-kakao-relay/state/relay.log`. The queue's lines now go to the
+    // `~/.agent-kakao-relay/state/relay.log`. The queue's lines now go to the
     // state dir it is handed, and `state::log_line` panics in test builds if
     // ever handed a path under the real state dir (see
     // `forbid_real_home_state_dir` in state.rs).

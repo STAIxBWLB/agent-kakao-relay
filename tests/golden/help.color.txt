@@ -1,8 +1,8 @@
-<ESC>[1;34m maru-kakao-relay Help<ESC>[0m
+<ESC>[1;34m agent-kakao-relay Help<ESC>[0m
 
 <ESC>[1;35m▸ Usage<ESC>[0m
-  maru-kakao-relay [command] [options]
-  maru-kakao-relay help <command>
+  agent-kakao-relay [command] [options]
+  agent-kakao-relay help <command>
 
 <ESC>[1;35m▸ Service<ESC>[0m
   (no command)  Run the collection daemon

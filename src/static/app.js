@@ -1,4 +1,4 @@
-/* maru-kakao-relay dashboard */
+/* agent-kakao-relay dashboard */
 "use strict";
 const { ko: K, label, resultLabel, causeText, diagnostic, shortTime } = DashboardView;
 for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = K[el.dataset.i18n];

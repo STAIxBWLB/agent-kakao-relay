@@ -1277,7 +1277,7 @@ fn validation_error_code(detail: &str) -> &'static str {
         "wrong_room"
     } else if detail.contains("PERMISSION")
         || detail.contains("AX")
-        || detail.contains("accessibility permission is not granted for maru-kakao-driver")
+        || detail.contains("accessibility permission is not granted for agent-kakao-driver")
     {
         "permission_or_accessibility"
     } else if detail.contains("scan failed") {
@@ -1604,7 +1604,7 @@ async fn api_send_test(
     let text = body
         .and_then(|b| b.text.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("maru-kakao-relay send test {}", state::now_kst_string()));
+        .unwrap_or_else(|| format!("agent-kakao-relay send test {}", state::now_kst_string()));
     let state_dir = state.state_dir.clone();
     let task_state = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -1920,7 +1920,7 @@ chats:
             "dump.json",
             include_str!("../fixtures/native/one-to-one-en.json"),
         );
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         std::fs::write(
             &driver,
             format!(
@@ -2422,8 +2422,8 @@ chats:
 
     #[test]
     fn rename_and_add_classify_driver_accessibility_before_scan_failure() {
-        let refusal = "accessibility permission is not granted for maru-kakao-driver";
-        let scan = "exact room validation failed: the chats scan failed: maru-kakao-driver chats:";
+        let refusal = "accessibility permission is not granted for agent-kakao-driver";
+        let scan = "exact room validation failed: the chats scan failed: agent-kakao-driver chats:";
         for detail in [refusal.to_string(), format!("{scan} {refusal}")] {
             assert_eq!(
                 validation_error_code(&detail),

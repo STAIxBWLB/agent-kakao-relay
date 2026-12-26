@@ -1,8 +1,8 @@
- maru-kakao-relay Help
+ agent-kakao-relay Help
 
 ▸ Usage
-  maru-kakao-relay [command] [options]
-  maru-kakao-relay help <command>
+  agent-kakao-relay [command] [options]
+  agent-kakao-relay help <command>
 
 ▸ Service
   (no command)  Run the collection daemon

@@ -1,7 +1,7 @@
- maru-kakao-relay Help: repair-messages
+ agent-kakao-relay Help: repair-messages
 
 ▸ Usage
-  maru-kakao-relay repair-messages [--apply [--plan <id>]] [--root <dir>]
+  agent-kakao-relay repair-messages [--apply [--plan <id>]] [--root <dir>]
   [--quarantine <dir>]
 
 ▸ Description
@@ -18,4 +18,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay repair-messages --root ~/bus/messages
+  agent-kakao-relay repair-messages --root ~/bus/messages

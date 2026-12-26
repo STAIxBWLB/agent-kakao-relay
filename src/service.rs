@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::cli_views::{shell_quote, Step, PLIST_LABEL, TOOL};
+use crate::cli_views::{service_id, shell_quote, Step, TOOL};
 use crate::command_output::{run_bounded, CommandTermination, OutputLimits};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,6 +41,7 @@ pub enum Goal {
 /// Two separate facts, and what the commands need to name the service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
+    pub label: &'static str,
     pub plist: Plist,
     pub launchd: Launchd,
     pub plist_path: String,
@@ -51,13 +52,24 @@ impl Service {
     /// Ask once, read-only. `home` is the folder whose owner runs the relay.
     pub fn probe(plist: &Path, home: &Path) -> Self {
         use std::os::unix::fs::MetadataExt;
+        let label = service_id();
+        if label.is_empty() {
+            return Self {
+                label,
+                plist: Plist::Unknown,
+                launchd: Launchd::Unknown,
+                plist_path: String::new(),
+                uid: String::new(),
+            };
+        }
         let uid = std::fs::metadata(home).map(|home| home.uid().to_string());
         let launchd = uid.as_ref().map_or(Launchd::Unknown, |uid| {
             let mut command = Command::new("/bin/launchctl");
-            command.args(["print", &format!("gui/{uid}/{PLIST_LABEL}")]);
+            command.args(["print", &format!("gui/{uid}/{label}")]);
             launchd(&mut command, PROBE_TIMEOUT)
         });
         Self {
+            label,
             plist: plist_state(plist),
             launchd,
             plist_path: plist.display().to_string(),
@@ -68,7 +80,12 @@ impl Service {
     /// The commands that reach `goal`, each safe in every state the facts
     /// allow.
     pub fn steps(&self, goal: Goal) -> Vec<Step> {
-        let service = format!("gui/{}/{PLIST_LABEL}", self.uid);
+        if self.label.is_empty() {
+            return vec![Step::Do(
+                "Use a release with a configured LaunchAgent".into(),
+            )];
+        }
+        let service = format!("gui/{}/{}", self.uid, self.label);
         let bootstrap = format!(
             "launchctl bootstrap gui/{} {}",
             self.uid,
@@ -101,6 +118,7 @@ impl Service {
     /// What could not be found out, for the line above the steps.
     pub fn unknown(&self) -> Option<&'static str> {
         match (self.launchd, self.plist) {
+            _ if self.label.is_empty() => Some("this build has no service ID"),
             (Launchd::Unknown, _) => Some("service state unknown"),
             (Launchd::NotLoaded, Plist::Unknown) => Some("LaunchAgent plist cannot be checked"),
             _ => None,
@@ -166,12 +184,12 @@ mod tests {
     /// Every state with both goals.
     #[test]
     fn every_state_has_steps_that_work_in_it() {
-        const SERVICE: &str = "gui/501/com.maru.kakao-relay";
+        const SERVICE: &str = "gui/501/test.agent-kakao-relay";
         let print = format!("launchctl print {SERVICE}");
         let kickstart = format!("launchctl kickstart -k {SERVICE}");
         let bootout = format!("launchctl bootout {SERVICE}");
         let bootstrap = "launchctl bootstrap gui/501 '/a b/x.plist'".to_string();
-        let install = "maru-kakao-relay install".to_string();
+        let install = "agent-kakao-relay install".to_string();
         let access = "Check that this account can read ~/Library/LaunchAgents".to_string();
         use {Launchd::*, Plist::*};
         for (launchd, plist, run, reload) in [
@@ -201,6 +219,7 @@ mod tests {
             (Launchd::Unknown, Plist::Unknown, vec![&print], vec![&print]),
         ] {
             let service = Service {
+                label: "test.agent-kakao-relay",
                 plist,
                 launchd,
                 plist_path: "/a b/x.plist".into(),

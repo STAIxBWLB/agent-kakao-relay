@@ -1,4 +1,4 @@
- maru-kakao-relay Repair engines
+ agent-kakao-relay Repair engines
   dry run, nothing is moved
 
 ▸ Summary
@@ -14,6 +14,6 @@
   -  keep  messages/room-a/2026-08-16/a.json (native copy)
 
 ▸ Next step
-    →  maru-kakao-relay repair-engines --apply --plan 0123456789ab --root \
+    →  agent-kakao-relay repair-engines --apply --plan 0123456789ab --root \
        /Users/me/bus --quarantine \
        /Users/me/bus/quarantine/repair-engines-2026-08-18T090000+0900

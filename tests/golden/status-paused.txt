@@ -1,4 +1,4 @@
- maru-kakao-relay Status
+ agent-kakao-relay Status
   pausing, heartbeat 12s ago, /Users/me/bus
 
 ▸ Collection

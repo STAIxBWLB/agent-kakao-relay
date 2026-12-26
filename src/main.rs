@@ -1,4 +1,4 @@
-//! maru-kakao-relay: single-binary daemon with an embedded local web UI.
+//! agent-kakao-relay: single-binary daemon with an embedded local web UI.
 //!
 //! Subcommands: (none) = run daemon, `install`, `pause`, `resume`, `status`,
 //! `doctor`, `rooms`, `repair-messages`, `repair-senders`, `repair-engines`.
@@ -9,17 +9,17 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use maru_kakao_relay::cli_output as output;
-use maru_kakao_relay::cli_views::{self as views, PLIST_LABEL};
-use maru_kakao_relay::command_output::{self, CommandTermination, OutputLimits};
-use maru_kakao_relay::config::{config_path, Config, ConfigError};
-use maru_kakao_relay::files::{self, AxHelperUi, FileUiBackend};
-use maru_kakao_relay::kakao;
-use maru_kakao_relay::repair as bus;
-use maru_kakao_relay::room_rename;
-use maru_kakao_relay::service::{Plist, Service};
-use maru_kakao_relay::state::{self, RuntimeInfo};
-use maru_kakao_relay::ui::AppState;
+use agent_kakao_relay::cli_output as output;
+use agent_kakao_relay::cli_views as views;
+use agent_kakao_relay::command_output::{self, CommandTermination, OutputLimits};
+use agent_kakao_relay::config::{config_path, Config, ConfigError};
+use agent_kakao_relay::files::{self, AxHelperUi, FileUiBackend};
+use agent_kakao_relay::kakao;
+use agent_kakao_relay::repair as bus;
+use agent_kakao_relay::room_rename;
+use agent_kakao_relay::service::{Plist, Service};
+use agent_kakao_relay::state::{self, RuntimeInfo};
+use agent_kakao_relay::ui::AppState;
 
 /// Long enough for a human sitting at the Mac to notice and answer a macOS
 /// TCC Automation prompt for System Events. `kakao_window::OsaScript`'s own
@@ -99,11 +99,11 @@ fn help(args: &[String]) -> ExitCode {
 }
 
 fn plist_path() -> PathBuf {
-    state::home_agents_dir().join(format!("{PLIST_LABEL}.plist"))
+    state::home_agents_dir().join(format!("{}.plist", views::service_id()))
 }
 
 fn service() -> Service {
-    Service::probe(&plist_path(), &maru_kakao_relay::config::home_dir())
+    Service::probe(&plist_path(), &agent_kakao_relay::config::home_dir())
 }
 
 /// Report a config that does not load, with the step for its kind.
@@ -158,7 +158,7 @@ async fn run_daemon() -> ExitCode {
                 Some(if err.kind() == ErrorKind::AddrInUse {
                     "Another relay may hold it: stop that one or change ui.bind"
                 } else {
-                    "Check ui.bind in ~/.maru-kakao-relay/config.yaml"
+                    "Check ui.bind in ~/.agent-kakao-relay/config.yaml"
                 }),
             );
             return ExitCode::FAILURE;
@@ -169,7 +169,7 @@ async fn run_daemon() -> ExitCode {
         output::diagnostic(
             &format!("create {}", state_dir.display()),
             &err.to_string(),
-            Some(&views::writable("~/.maru-kakao-relay/state")),
+            Some(&views::writable("~/.agent-kakao-relay/state")),
         );
         return ExitCode::FAILURE;
     }
@@ -178,7 +178,7 @@ async fn run_daemon() -> ExitCode {
             "create sync directories: {err}; check that this account can write to sync_root and that the disk has free space"
         ));
     }
-    state::log_line(&state_dir, "maru-kakao-relay starting");
+    state::log_line(&state_dir, "agent-kakao-relay starting");
 
     let runtime = Arc::new(RwLock::new(RuntimeInfo::default()));
     let app_state = Arc::new(AppState {
@@ -196,13 +196,13 @@ async fn run_daemon() -> ExitCode {
         let state_dir = state_dir.clone();
         let runtime = runtime.clone();
         std::thread::spawn(move || {
-            maru_kakao_relay::poller::run_loop(config_path, state_dir, runtime);
+            agent_kakao_relay::poller::run_loop(config_path, state_dir, runtime);
         })
     };
 
-    let app = maru_kakao_relay::ui::router(app_state);
+    let app = agent_kakao_relay::ui::router(app_state);
     out!(
-        "maru-kakao-relay: UI on http://{bind}  (config: {})",
+        "agent-kakao-relay: UI on http://{bind}  (config: {})",
         config_path.display()
     );
     state::log_line(&state_dir, &format!("UI listening on {bind}"));
@@ -265,6 +265,15 @@ fn check_config() -> ExitCode {
 }
 
 fn install() -> ExitCode {
+    let label = views::service_id();
+    if label.is_empty() {
+        output::diagnostic(
+            "install",
+            "this build has no service ID",
+            Some("Use a release with a configured LaunchAgent"),
+        );
+        return ExitCode::FAILURE;
+    }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(err) => {
@@ -317,7 +326,7 @@ fn install() -> ExitCode {
 </dict>
 </plist>
 "#,
-        PLIST_LABEL = PLIST_LABEL,
+        PLIST_LABEL = label,
         exe = exe,
         out = out,
         err_log = err_log,
@@ -361,7 +370,7 @@ fn set_pause(paused: bool) -> ExitCode {
             output::diagnostic(
                 "change pause state",
                 &err,
-                Some(&views::writable("~/.maru-kakao-relay/state")),
+                Some(&views::writable("~/.agent-kakao-relay/state")),
             );
             ExitCode::FAILURE
         }
@@ -432,7 +441,7 @@ fn print_status(json: bool) -> ExitCode {
                 &format!("{HEARTBEAT_PATH} in the sync root: {err}"),
                 // The text view of a missing heartbeat shows how to start.
                 Some(if err.kind() == ErrorKind::NotFound {
-                    "maru-kakao-relay status"
+                    "agent-kakao-relay status"
                 } else {
                     "Check that status/relay.json in the sync root is a file this account can read"
                 }),
@@ -723,7 +732,7 @@ fn parse_repair_args(command: &str, args: &[String]) -> Result<RepairArgs, ExitC
     Ok(parsed)
 }
 
-/// `maru-kakao-relay doctor`: run the same checks a fresh deploy needs a
+/// `agent-kakao-relay doctor`: run the same checks a fresh deploy needs a
 /// human to confirm - the driver's Accessibility grant and System Events'
 /// Automation grant - from the relay's own process, plus config/sync-root
 /// health. A rebuilt binary is ad-hoc signed, so macOS treats it as

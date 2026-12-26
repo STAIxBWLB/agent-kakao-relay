@@ -1,4 +1,4 @@
-/* maru-kakao-relay operator console theme.
+/* agent-kakao-relay operator console theme.
    Token-based: light is the default; dark values live under the
    [data-theme="dark"] / prefers-color-scheme selector pair near the top.
    The inline script in index.html owns data-theme; this file only reads it. */
