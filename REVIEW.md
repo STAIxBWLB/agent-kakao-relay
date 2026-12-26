@@ -8,7 +8,7 @@ For anyone who reviews a pull request, person or tool.
 - **Contracts**: a refusal stays final, nothing presses or sends in KakaoTalk beyond what is documented, and the file formats in [README.md](README.md) and the rules in [docs/native-reader.md](docs/native-reader.md) still hold. A change to one of them changes the document in the same pull request.
 - **Error messages**: each one names the cause and the next step.
 - **Security**: input from the data folder and from KakaoTalk is untrusted. Check the token, paths and what gets logged.
-- **Privacy**: no real room, person, organisation or file name, message text, home path or token in code, fixtures, tests, documents, commit messages or the pull request itself. A leak found in review blocks the merge. Report its position, never its value.
+- **Privacy**: no real room, person, organisation or file name, message text, home path or token in code, fixtures, tests, documents, commit messages or the pull request itself. A leak found in review blocks the merge. In public, say only that the check failed. Give the position in a [private report](SECURITY.md), and never repeat the value.
 
 ## Report
 
