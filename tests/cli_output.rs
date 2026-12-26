@@ -178,14 +178,26 @@ fn missing_or_malformed_heartbeat_never_leaks_into_json() {
     }
 }
 
+// Make a desktop probe visible in the home snapshot, even if it fails.
+fn trap_desktop_probes(home: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["osascript", "open", "maru-kakao-driver"] {
+        let trap = home.join(name);
+        fs::write(&trap, "#!/bin/sh\n: > \"$HOME/probe-called\"\nexit 1\n").unwrap();
+        fs::set_permissions(&trap, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+}
+
 #[test]
 fn offline_doctor_checks_the_saved_config_without_probes_or_writes() {
     let home = tempfile::tempdir().unwrap();
+    trap_desktop_probes(home.path());
     let dir = home.path().join(".maru-kakao-relay");
     let file = dir.join("config.yaml");
     let check = |code, expected: &str| {
         let before = contents(home.path());
         let out = cli(home.path(), &["doctor", "--config-only"])
+            .env("PATH", home.path())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
@@ -210,6 +222,12 @@ fn offline_doctor_checks_the_saved_config_without_probes_or_writes() {
     check(1, "schedule.time");
     fs::write(&file, "read_limit: fixture-value").unwrap();
     check(1, "YAML");
+    fs::write(&file, [0xff]).unwrap();
+    check(1, "UTF-8");
+    fs::write(&file, "renamed_slugs: {fixture-room: '../fixture-folder'}").unwrap();
+    check(1, "renamed_slugs");
+    fs::write(&file, "chats: []").unwrap();
+    check(0, "legacy_interval");
     fs::write(
         &file,
         "sync_root: ~/fixture-store
@@ -234,19 +252,30 @@ schedule: {time: '06:00'}
         &["doctor", "--config-only", "--help"],
     ));
     assert!(help.contains("--config-only") && help.contains("KakaoTalk"));
-    let bad = cli(home.path(), &["doctor", "--config-only", "--config-only"])
-        .output()
-        .unwrap();
-    assert_eq!(bad.status.code(), Some(2));
-    assert!(bad.stdout.is_empty());
+    let before = contents(home.path());
+    for args in [
+        &["doctor", "--config-only", "--config-only"][..],
+        &["doctor", "--config-only", "/fixture-file"],
+        &["doctor", "--config-only=fixture-token"],
+    ] {
+        let bad = cli(home.path(), args)
+            .env("PATH", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+        let message = String::from_utf8(bad.stderr).unwrap();
+        assert!(message.contains("Usage:") && !message.contains("fixture-"));
+    }
+    assert_eq!(contents(home.path()), before);
 }
 
 #[test]
 fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".maru-kakao-relay");
-    // Keep even an older binary from attempting scheduled desktop work.
-    maru_kakao_relay::state::set_paused(&dir.join("state"), true).unwrap();
+    trap_desktop_probes(home.path());
+    fs::create_dir(&dir).unwrap();
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     fs::write(
         dir.join("config.yaml"),
@@ -256,17 +285,27 @@ fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
         ),
     )
     .unwrap();
-    let before = contents(home.path());
-    let out = cli(home.path(), &[]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    let error = unwrapped(&String::from_utf8(out.stderr).unwrap());
-    assert!(
-        error.contains("bind UI") && error.contains("change ui.bind"),
-        "{error}"
-    );
-    assert!(!home.path().join("bus").exists());
-    assert_eq!(contents(home.path()), before);
+    for paused in [false, true] {
+        let state = dir.join("state");
+        if paused {
+            maru_kakao_relay::state::set_paused(&state, true).unwrap();
+        }
+        let before = contents(home.path());
+        let out = cli(home.path(), &[])
+            .env("PATH", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error = unwrapped(&String::from_utf8(out.stderr).unwrap());
+        assert!(
+            error.contains("bind UI") && error.contains("change ui.bind"),
+            "{error}"
+        );
+        assert_eq!(state.exists(), paused);
+        assert!(!home.path().join("bus").exists());
+        assert_eq!(contents(home.path()), before);
+    }
 }
 
 #[test]

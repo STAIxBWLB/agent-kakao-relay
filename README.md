@@ -161,7 +161,9 @@ The defaults above apply to a key that is missing. The example config sets some 
 | `repair-messages`, `repair-senders`, `repair-engines` | Find duplicate or wrong records from earlier versions |
 | `help <command>` | Show details |
 
-After editing `config.yaml`, run `maru-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks and port checks. At startup the relay must bind the UI port before collection or sending can start.
+After editing `config.yaml`, run `maru-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks, port checks and pending room renames.
+
+At startup the relay recovers any pending rename and loads or creates the configuration first. If the UI port is occupied, startup stops before creating the data folders or starting collection and sending.
 
 `rooms` needs a running relay. The `repair-*` commands only list what they would do. With `--apply --plan <id>` they move exactly the listed files to a quarantine folder and delete nothing.
 

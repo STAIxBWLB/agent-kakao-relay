@@ -70,11 +70,11 @@ fn main() -> ExitCode {
         "doctor" => match rest {
             [] => doctor(),
             [flag] if flag == "--config-only" => check_config(),
-            _ => {
-                let extra = rest.iter().find(|arg| *arg != "--config-only");
-                let extra = extra.map_or("--config-only", String::as_str);
-                output::usage(Some(command), &format!("unexpected argument: {extra}"))
+            // Do not echo a path or a secret supplied as an option value.
+            _ if rest.iter().any(|arg| arg.starts_with("--config-only")) => {
+                output::usage(Some(command), "use --config-only once, without a value")
             }
+            [extra, ..] => output::usage(Some(command), &format!("unexpected argument: {extra}")),
         },
         "rooms" => rooms_cli::run(rest),
         _ => repair(command, rest),
