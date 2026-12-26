@@ -157,8 +157,11 @@ The defaults above apply to a key that is missing. The example config sets some 
 | `rooms disable TITLE` | Stop reading a room, keep its history |
 | `rooms rename OLD NEW` | Follow a renamed room, keep its folder |
 | `doctor` | Check permissions, config and KakaoTalk |
+| `doctor --config-only` | Validate the saved config offline without writing files or launching apps |
 | `repair-messages`, `repair-senders`, `repair-engines` | Find duplicate or wrong records from earlier versions |
 | `help <command>` | Show details |
+
+After editing `config.yaml`, run `maru-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks and port checks. At startup the relay must bind the UI port before collection or sending can start.
 
 `rooms` needs a running relay. The `repair-*` commands only list what they would do. With `--apply --plan <id>` they move exactly the listed files to a quarantine folder and delete nothing.
 

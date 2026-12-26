@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     if output::wants_help(rest) {
         return help(&args[..1]);
     }
-    if let ("install" | "pause" | "resume" | "doctor", Some(extra)) = (command, rest.first()) {
+    if let ("install" | "pause" | "resume", Some(extra)) = (command, rest.first()) {
         return output::usage(Some(command), &format!("unexpected argument: {extra}"));
     }
     match command {
@@ -67,7 +67,15 @@ fn main() -> ExitCode {
                 output::usage(Some(command), &format!("unexpected argument: {extra}"))
             }
         },
-        "doctor" => doctor(),
+        "doctor" => match rest {
+            [] => doctor(),
+            [flag] if flag == "--config-only" => check_config(),
+            _ => {
+                let extra = rest.iter().find(|arg| *arg != "--config-only");
+                let extra = extra.map_or("--config-only", String::as_str);
+                output::usage(Some(command), &format!("unexpected argument: {extra}"))
+            }
+        },
         "rooms" => rooms_cli::run(rest),
         _ => repair(command, rest),
     }
@@ -139,6 +147,23 @@ async fn run_daemon() -> ExitCode {
         Ok(cfg) => cfg,
         Err(err) => return config_error(&err),
     };
+    // A failed bind must not start a second poller or touch the outbox.
+    let bind = &config.ui.bind;
+    let listener = match tokio::net::TcpListener::bind(bind).await {
+        Ok(l) => l,
+        Err(err) => {
+            output::diagnostic(
+                &format!("bind UI on {bind}"),
+                &err.to_string(),
+                Some(if err.kind() == ErrorKind::AddrInUse {
+                    "Another relay may hold it: stop that one or change ui.bind"
+                } else {
+                    "Check ui.bind in ~/.maru-kakao-relay/config.yaml"
+                }),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let state_dir = state::default_state_dir();
     if let Err(err) = std::fs::create_dir_all(&state_dir) {
         output::diagnostic(
@@ -175,23 +200,7 @@ async fn run_daemon() -> ExitCode {
         })
     };
 
-    let bind = config.ui.bind.clone();
     let app = maru_kakao_relay::ui::router(app_state);
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(l) => l,
-        Err(err) => {
-            output::diagnostic(
-                &format!("bind UI on {bind}"),
-                &err.to_string(),
-                Some(if err.kind() == ErrorKind::AddrInUse {
-                    "Another relay may hold it: stop that one or change ui.bind"
-                } else {
-                    "Check ui.bind in ~/.maru-kakao-relay/config.yaml"
-                }),
-            );
-            return ExitCode::FAILURE;
-        }
-    };
     out!(
         "maru-kakao-relay: UI on http://{bind}  (config: {})",
         config_path.display()
@@ -210,6 +219,48 @@ async fn run_daemon() -> ExitCode {
         }
     }
     drop(poller_handle);
+    ExitCode::SUCCESS
+}
+
+/// Read only the saved file. Parser messages can contain room titles and tokens.
+fn check_config() -> ExitCode {
+    let config = match Config::load(&config_path()) {
+        Ok(config) => config,
+        Err(err) => {
+            let (cause, next) = match err {
+                ConfigError::NotFound(_) => (
+                    "config.yaml is missing",
+                    "Create your config from config.example.yaml",
+                ),
+                ConfigError::NotAccessible(_) | ConfigError::NotWritten(_) => (
+                    "cannot read config.yaml",
+                    "Check that the file is readable by this account",
+                ),
+                ConfigError::Invalid(reason) if reason.starts_with("schedule") => (
+                    "invalid schedule.time",
+                    "Use HH:MM from 00:00 to 23:59 or omit schedule",
+                ),
+                ConfigError::Invalid(reason) if reason.starts_with("renamed_slugs") => (
+                    "invalid renamed_slugs",
+                    "Check that each storage slug is valid and unique",
+                ),
+                ConfigError::Invalid(_) => (
+                    "invalid configuration",
+                    "Check UTF-8, YAML syntax and field types in config.yaml",
+                ),
+            };
+            output::diagnostic("check config", cause, Some(next));
+            return ExitCode::FAILURE;
+        }
+    };
+    out!("Configuration valid (file only)");
+    out!(
+        "Read-enabled rooms: {} of {}",
+        config.managed_chats().len(),
+        config.chats.len()
+    );
+    out!("Schedule: {}", config.schedule_mode());
+    out!("Read limit: {}", config.read_limit);
     ExitCode::SUCCESS
 }
 

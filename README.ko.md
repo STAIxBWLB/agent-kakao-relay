@@ -157,8 +157,11 @@ helpers/maru-kakao-driver/build.sh --no-install
 | `rooms disable TITLE` | 방 읽기 중지, 기록은 유지 |
 | `rooms rename OLD NEW` | 이름이 바뀐 방을 이어서 수집, 폴더는 유지 |
 | `doctor` | 권한, 설정, 카카오톡 점검 |
+| `doctor --config-only` | 파일을 쓰거나 앱을 실행하지 않고 저장된 설정만 점검 |
 | `repair-messages`, `repair-senders`, `repair-engines` | 이전 버전이 남긴 중복 기록과 잘못된 기록 찾기 |
 | `help <command>` | 자세한 설명 |
+
+`config.yaml`을 편집한 뒤 `maru-kakao-relay doctor --config-only`를 실행하면 수집 대상 방 수, 수집 주기 방식, 실제 적용할 읽기 한도를 확인할 수 있습니다. 설정을 읽으면 종료 코드 0, 파일이 없거나 읽을 수 없거나 설정이 잘못됐으면 1, 명령 인자가 잘못됐으면 2를 반환합니다. 권한 요청 창을 띄우지 않으며 방이나 포트도 확인하지 않습니다. 릴레이는 시작할 때 웹 화면용 포트를 확보한 뒤에 수집과 보내기를 시작합니다.
 
 `rooms`는 relay가 실행 중이어야 합니다. `repair-*`는 무엇을 할지 보여 주기만 합니다. `--apply --plan <id>`를 붙이면 목록에 나온 파일만 격리 폴더로 옮기며, 아무것도 지우지 않습니다.
 

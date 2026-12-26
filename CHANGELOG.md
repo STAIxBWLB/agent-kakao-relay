@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Imported the source of the relay and the driver from a private predecessor. The history before this point is not published.
+- Add `doctor --config-only` for offline checks. Bind the UI port before preparing the data store and starting the poller.
 - Preserve option-like room titles and repeated messages at the read limit. Stop sending while paused and reject renamed outbox copies and stale settings.
 - Restrict new and rewritten configuration files to the owner. Explain that manual collection can mark messages as read even while scheduled collection is paused.
 - Refuse incomplete repair scans, escape launch paths and limit signing-key access to the imported item.

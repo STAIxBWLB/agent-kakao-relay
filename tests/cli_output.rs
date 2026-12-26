@@ -179,6 +179,97 @@ fn missing_or_malformed_heartbeat_never_leaks_into_json() {
 }
 
 #[test]
+fn offline_doctor_checks_the_saved_config_without_probes_or_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".maru-kakao-relay");
+    let file = dir.join("config.yaml");
+    let check = |code, expected: &str| {
+        let before = contents(home.path());
+        let out = cli(home.path(), &["doctor", "--config-only"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(contents(home.path()), before);
+        let (message, other) = if code == 0 {
+            (out.stdout, out.stderr)
+        } else {
+            (out.stderr, out.stdout)
+        };
+        assert!(other.is_empty());
+        let text = unwrapped(&String::from_utf8(message).unwrap());
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("fixture-") && !text.contains('/'), "{text}");
+        text
+    };
+    check(1, "missing");
+    assert!(!dir.exists());
+    fs::create_dir_all(&file).unwrap();
+    check(1, "read");
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, "schedule: {time: fixture-invalid}").unwrap();
+    check(1, "schedule.time");
+    fs::write(&file, "read_limit: fixture-value").unwrap();
+    check(1, "YAML");
+    fs::write(
+        &file,
+        "sync_root: ~/fixture-store
+ui: {token: fixture-token}
+chats:
+  - {name: fixture-first, enabled: true}
+  - {name: fixture-second}
+read_limit: 999
+schedule: {time: '06:00'}
+",
+    )
+    .unwrap();
+    let normal = check(0, "Read-enabled rooms: 1 of 2");
+    assert!(normal.contains("daily") && normal.contains("Read limit: 100"));
+    assert!(!dir.join("state").exists() && !home.path().join("fixture-store").exists());
+    // Checking the saved file must not run or install a pending rename.
+    fs::create_dir(dir.join("state")).unwrap();
+    fs::write(dir.join("state/room-rename.json"), "fixture-pending").unwrap();
+    assert_eq!(check(0, "Read-enabled rooms"), normal);
+    let help = run(&mut cli(
+        home.path(),
+        &["doctor", "--config-only", "--help"],
+    ));
+    assert!(help.contains("--config-only") && help.contains("KakaoTalk"));
+    let bad = cli(home.path(), &["doctor", "--config-only", "--config-only"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
+fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".maru-kakao-relay");
+    // Keep even an older binary from attempting scheduled desktop work.
+    maru_kakao_relay::state::set_paused(&dir.join("state"), true).unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "sync_root: ~/bus\nui:\n  bind: '{}'\n",
+            held.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let before = contents(home.path());
+    let out = cli(home.path(), &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error = unwrapped(&String::from_utf8(out.stderr).unwrap());
+    assert!(
+        error.contains("bind UI") && error.contains("change ui.bind"),
+        "{error}"
+    );
+    assert!(!home.path().join("bus").exists());
+    assert_eq!(contents(home.path()), before);
+}
+
+#[test]
 fn help_after_any_command_has_no_side_effect() {
     let home = tempfile::tempdir().unwrap();
     for command in [

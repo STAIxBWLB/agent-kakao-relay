@@ -187,12 +187,12 @@ const SERVICE: &[Topic] = &[
     },
     Topic {
         name: "doctor",
-        args: "",
+        args: "[--config-only]",
         summary: "Check permissions, config and KakaoTalk",
-        description: "Runs every check a deploy needs and names the fix for each failure. It may \
-                      show a macOS permission prompt and starts KakaoTalk when it is not running. \
-                      Exits 1 when a check fails.",
-        flags: &[],
+        description: "By default, checks the relay and may prompt for macOS permissions or start \
+                      KakaoTalk. Use --config-only to validate the saved file without writing \
+                      files or starting apps. Exits 1 when a check fails.",
+        flags: &[("--config-only", "Check only the saved configuration")],
         example: "doctor",
     },
 ];
