@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+- Start fresh profiles with no rooms, downloads or sends. Setup leaves config creation to the daemon. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
+- **Breaking change for local API clients.** All `/api/*` calls require a bearer token and a local Host. Writes also require the matching HTTP Origin. Update existing scripts using the [local access example](README.md#local-access). The daemon generates a private credential when none was configured.
+- Both startup and `doctor --config-only` reject non-loopback UI addresses.
+- Recheck room consent before dispatching queued sends. Restrict permissions on newly created relay data and new downloads.
 - Rename the executables to `agent-kakao-relay` and `agent-kakao-driver`. New messages use the new driver name. Polling, recovery and repair still read both engine names without changing message IDs or schemas.
 - Keep configuration and state in `~/.agent-kakao-relay/`. Stop the previous relay or set a separate `sync_root` before starting. Both versions default to the same outbox with separate locks.
-- Use `com.staix.agent-kakao-relay` for the LaunchAgent and local signing identity, and `com.staix.agent-kakao-relay.driver` for the driver. Setup checks for conflicting `akakao` commands before installing. Supply your own config first to avoid starting with all 12 sample rooms enabled.
+- Use `com.staix.agent-kakao-relay` for the LaunchAgent and local signing identity, and `com.staix.agent-kakao-relay.driver` for the driver. Setup checks for conflicting `akakao` commands before installing. The sample room list is for documentation only.
 - Imported the source of the relay and the driver from a private predecessor. The history before this point is not published.
 - Add `doctor --config-only` for offline checks. Bind the UI port before preparing the data store and starting the poller.
 - Check existing message IDs after a failed state save. Allow only one relay per local state directory to process the outbox at a time and reject requests over 1 MiB.

@@ -23,8 +23,8 @@ Examples of problems worth reporting:
 
 These are known and tracked. A new way to exploit them is still worth a private report.
 
-- The web UI has no token by default. Any program or user on the same Mac that can reach its port can use it ([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)).
-- `ui.bind` accepts an address that is not loopback. The UI speaks plain HTTP. Do not expose it to a network.
+- The static page is public. All API routes require a token. Processes that can read the private profile can act as the user. Keep the profile and credentials out of synced folders and reports.
+- The UI binds only to loopback and uses plain HTTP. Do not forward it to a network. A mutation must supply the matching Origin as well as a valid token and Host.
 - Collected messages are plain files. Anyone who can read the data folder, or a synced copy of it, can read the messages.
-- Whoever can write to `outbox/pending/` in the data folder can ask the relay to send, when `send.enabled` is true, to the rooms that have `send_allowed: true`.
+- Whoever can write to `outbox/pending/` in the data folder can ask the relay to send, when `send.enabled` is true, to enabled rooms that have `send_allowed: true`.
 - The Accessibility permission lets the relay and the driver control other apps on the Mac. Grant it only to binaries that you built or trust.

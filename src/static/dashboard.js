@@ -94,7 +94,12 @@
     success: "성공 여부",
     error: "오류",
     token: "인증 토큰",
-    tokenHint: "인증 토큰 (설정한 경우)",
+    tokenHint: "인증 토큰 입력",
+    tokenHelp: "~/.agent-kakao-relay/ui.token의 내용을 복사하거나 설정에 지정한 ui.token을 입력하세요. 토큰은 이 탭의 메모리에만 보관하며 새로고침하면 다시 입력해야 합니다.",
+    tokenRequired: "API 인증을 위해 토큰을 입력하세요. 토큰은 자동 저장되지 않습니다.",
+    tokenApplied: "토큰을 적용했습니다. 새로고침하면 다시 입력해야 합니다.",
+    tokenRejected: "인증이 거부됐습니다. 토큰 파일 또는 ui.token 설정을 확인해 다시 입력하세요.",
+    sameOriginApi: "API 요청은 이 화면과 같은 출처로만 보낼 수 있습니다.",
     set: "적용",
 
     resultUnknown: '결과 확인 불가', noCycle: '실행 전', latest: '최근 실행 ',
@@ -140,7 +145,7 @@
     settingsChanged: '설정이 바뀌었거나 수집 중입니다. 대화방을 다시 확인하세요.',
     renamed: (a,b) => a + ' → ' + b + ' 이름을 변경하고 기록을 유지했습니다.',
     page: (p,total,n) => p + ' / ' + total + '페이지 · ' + n + '개 방',
-    requiresSend: 'send.enabled가 켜져 있어야 합니다.', discoveredOnly: '미등록', notManaged: '아직 관리하지 않는 방입니다.',
+    requiresSend: 'send.enabled와 해당 방의 수집이 모두 켜져 있어야 합니다.', discoveredOnly: '미등록', notManaged: '아직 관리하지 않는 방입니다.',
     chooseKind: '유형 선택 필요', register: '등록', registerHint: '카카오톡에서 정확한 이름을 확인한 후 관리 목록에 추가합니다.',
     observed: '확인한 유형 · ', ambiguous: ' · 같은 이름의 방은 유형을 선택하세요. 유형까지 같으면 구별할 수 없습니다.',
     discovered: '목록에서 확인', unseen: '최근 목록에 없음', refreshHint: '등록은 유지됩니다. 목록을 갱신해 다시 확인하세요.',
@@ -178,7 +183,7 @@
     unreachable: '릴레이에 연결할 수 없습니다. 릴레이가 실행 중인지, 접속 주소와 포트가 맞는지 확인하세요.',
     testDisabled: '전송이 꺼져 있습니다. 전송을 허용하려면 config.yaml에서 send.enabled를 true로 바꾸고 릴레이를 재시작하세요. 대기 중인 전송에도 적용됩니다.',
     captureFailed: '파일을 저장하지 못했습니다. 카카오톡의 저장 창과 다운로드 폴더를 확인하세요.',
-    unauthorized: '인증이 거부됐습니다. 화면 하단에서 인증 토큰을 확인하세요.',
+    unauthorized: '인증이 거부됐습니다. 화면 하단에서 토큰 파일 또는 ui.token 설정을 확인해 다시 입력하세요.',
     managedRequired: '수집할 방이 관리 목록에 없습니다. 대화방 탭에서 관리 여부를 확인하고 설정을 저장하세요.',
     outboundDenied: '이 방에 전송할 권한이 없습니다. 대화방 탭에서 전송 허용 여부를 확인하세요.',
     invalidSend: '전송 요청의 형식과 필수 항목을 확인하세요. 텍스트만 전송할 수 있습니다.',
@@ -282,7 +287,7 @@
     if (/^(registration|rename|scan|save) operation \S+ is in progress/.test(text)) return ko.causes.automation_busy;
     if (text.startsWith('files.json in the state folder is not usable')) return ko.filesCorrupt;
     if (/^(cannot (read|persist|open|write)|permission denied|no space left)/i.test(text)) return ko.storage;
-    if (/^chat '.*' is not in the send_allowed allowlist$/.test(text)) return ko.outboundDenied;
+    if (/^chat '.*' is (?:not|no longer) in the (?:enabled )?send_allowed allowlist(?:; not sent)?$/.test(text)) return ko.outboundDenied;
     if (/^chat '.*' is ambiguous in the fresh chats scan/.test(text)) return ko.causes.ambiguous_room;
     if (/^chat '.*' not found in the fresh chats scan/.test(text)) return ko.causes.search_miss;
     if (/^chat '.*' cannot be re-resolved: the fresh chats scan failed/.test(text)) return ko.causes.scan_failed;

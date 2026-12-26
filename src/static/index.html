@@ -209,7 +209,12 @@
 </main>
 
 <footer>
-  <span id="token-area"><input id="token" data-aria-label="token" type="password" data-placeholder="tokenHint"> <button id="token-save" data-i18n="set"></button></span>
+  <div id="token-area">
+    <p id="token-help" data-i18n="tokenHelp"></p>
+    <input id="token" data-aria-label="token" type="password" data-placeholder="tokenHint" autocomplete="off">
+    <button id="token-save" data-i18n="set"></button>
+    <p id="token-status" role="status" aria-live="polite"></p>
+  </div>
 </footer>
 <script src="/room-state.js"></script>
 <script src="/dashboard.js"></script>

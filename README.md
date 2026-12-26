@@ -6,7 +6,7 @@ A relay for macOS that reads the KakaoTalk rooms you choose and writes their mes
 
 > **Unofficial.** This project is not affiliated with, endorsed by or supported by Kakao Corp. KakaoTalk is a trademark of its owner.
 >
-> **Early development, not ready for general use.** There is no release. The local controls are not secured yet ([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)), and there is no guided setup or removal ([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7)). Read [Risks](#risks) before you run anything.
+> **Early development, not ready for general use.** There is no release. Guided setup and removal are still planned in [#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7). Read [Risks](#risks) before you run anything.
 
 The Rust service and CLI are built as `agent-kakao-relay`. The Swift Accessibility driver is `agent-kakao-driver`.
 
@@ -35,8 +35,8 @@ This unofficial tool is intended for personal, non-commercial archiving with you
 - **Scope.** The [MIT license](LICENSE) covers the relay code. It gives no permission to use Kakao services or retain other people's data. The relay does not modify the app, read its private database, reverse engineer its protocol or bypass safeguards.
 - **Other people.** The messages, names and files belong to other people too. Follow the privacy law that applies to you, collect only the rooms you need, and never publish what you collect.
 - **Plain files.** Collected messages are not encrypted. If the data folder is inside a folder that a sync service copies, every device and person with access to that folder can read them.
-- **Local web page.** It has no token by default. Any program or user on the same Mac that can reach the port can read its data and change its settings. Keep `ui.bind` on `127.0.0.1` and set `ui.token` until [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4) is done.
-- **Sample rooms.** Rooms are not off by default. If no config file exists, the first start writes the example config, and its 12 invented rooms are all enabled. Write your own config first.
+- **Local web page.** Protect the token like a password. Anyone who can read it and reach the local port can view data and change settings. Keep the profile out of shared folders. See [Local access](#local-access).
+- **Room selection.** A new profile has no rooms. The 12 rooms in the example are invented and enabled. Copying that file into place turns on those entries.
 - **Accessibility and Automation permissions.** They let the programs control other apps on the Mac. Grant them only to binaries that you built yourself or trust.
 
 [SECURITY.md](SECURITY.md) lists the known limits and explains how to report a vulnerability in private.
@@ -77,7 +77,7 @@ The relay writes locally. A sync or backup service can copy the data folder, dow
 | `<sync_root>/status/` | `relay.json` (heartbeat, every 60 seconds) and `last-cycle.json` (result of the last cycle) |
 | `<sync_root>/outbox/` | Send requests (`pending/`) and their results (`done/`), with the message text |
 | `files.download_dir` | The files that KakaoTalk saved |
-| `~/.agent-kakao-relay/` | `config.yaml`, programs (`bin/`), and `state/` with logs, read history and diagnostics |
+| `~/.agent-kakao-relay/` | `config.yaml`, generated credential (`ui.token`), programs (`bin/`) and local state (`state/`) |
 
 Treat `state/` as private. It holds logs, duplicate tracking, read and failure history, diagnostic snapshots and structural dumps. A filename can reveal a room. During recovery, `send-inflight/` can hold outgoing text and `room-rename.json` can include the full config, including a UI token.
 
@@ -107,7 +107,7 @@ The last command places the driver beside `target/release/agent-kakao-relay` so 
 
 This build keeps its own configuration, binaries and state in `~/.agent-kakao-relay/`. It does not import the previous installation. The relay looks for `agent-kakao-driver` beside its executable, then in `~/.agent-kakao-relay/bin`, then on its search path. The setup script reserves `~/.local/bin/akakao` as a link to the relay and refuses to replace another command.
 
-**Before running `deploy/setup.sh`, put your own config at `~/.agent-kakao-relay/config.yaml`.** Check the room list, schedule, storage folder and UI token first. Without this file, setup seeds the example with all 12 invented rooms enabled and starts the service. Work on securing the local controls continues in [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4).
+On a fresh install, `deploy/setup.sh` starts the relay with an empty room list. Existing settings, including any sample rooms from an older install, remain active. Review your room list, schedule and storage before starting an existing profile.
 
 Setup installs the binaries, signs them with a reusable self-signed identity in your login keychain, loads the LaunchAgent and runs `doctor`. The service label and local signing identity are both `com.staix.agent-kakao-relay` (from [deploy/service-id](deploy/service-id)). The driver identifier is `com.staix.agent-kakao-relay.driver`. Signing for public releases remains open in [#8](https://github.com/STAIxBWLB/agent-kakao-relay/issues/8).
 
@@ -124,6 +124,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `chats[]` | see [Risks](#risks) | Rooms. `name` must match the KakaoTalk title exactly. |
 | `chats[].enabled` | `false` | Read this room |
 | `chats[].send_allowed` | `false` | Allow sending to this room |
+| `chats[].files_allowed` | `false` | Allow downloads from this room |
 | `chats[].priority` | `medium` | `high`, `medium` or `low` |
 | `chats[].kind` | not set | `direct` or `group`, to tell apart two rooms with the same title |
 | `schedule.time` | not set (example: `"03:00"`) | Daily run, `HH:MM` in Korean time ([#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5)). If the Mac was asleep, it runs once later the same day. |
@@ -134,9 +135,32 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `send.enabled` | `false` | Master switch for sending |
 | `kakao.self_chat` | not set | Your chat with yourself, the only target of the send test |
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
-| `ui.token` | not set | If set, `/api/*` needs `Authorization: Bearer <token>` |
+| `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
 
-These [defaults](src/config.rs) apply to omitted keys. When the file is missing, `Config::load_or_create` writes [the example](config.example.yaml), which enables 12 sample rooms and sets a daily schedule.
+These [defaults](src/config.rs) apply to omitted keys. When the file is missing, `Config::load_or_create` writes a daily schedule at 03:00 with no rooms, no media cache directories, file downloads off and sending off. Source and bundled installs use the same starter.
+
+## Local access
+
+1. Start the relay and open `http://127.0.0.1:8787/` on the same Mac, adjusting the address if you changed `ui.bind`. The relay accepts loopback addresses and `localhost` only.
+2. Open `~/.agent-kakao-relay/ui.token` locally and paste its contents into the password field. If you set `ui.token` in the config, use that value instead. The daemon creates the private file on first start without an explicit token, including on upgrade, and reuses it after a restart.
+3. Apply the token in each page. Reloading clears it. Keep it out of URLs, screenshots and logs. The `rooms` CLI reads the same credential automatically. `doctor --config-only` creates nothing.
+
+Only the static page and its assets are public. Every `/api/*` request needs `Authorization: Bearer <token>`. The Host must match the local listener and port. Mutations also need the matching HTTP Origin.
+
+An embedded view must load the local page directly or in a same-origin frame. If it cannot preserve that origin, use a standalone browser.
+
+Both `doctor --config-only` and daemon startup reject a non-loopback `ui.bind`.
+
+Existing scripts must add authentication headers. This status check uses the default address and the generated token file. The pipe passes the token to curl without displaying it or putting it in process arguments.
+
+```sh
+sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
+  curl -q --noproxy '*' -fsS -H @- http://127.0.0.1:8787/api/status
+```
+
+For writes, add `-H 'Origin: http://127.0.0.1:8787'`. If you changed the address or port, update both the URL and the Origin.
+
+The relay creates private directories (0700) and files (0600). It restricts the profile directory when generating or reading the token file. Check older files and synced copies separately. KakaoTalk writes attachments itself, so use a private download folder. The relay restricts new downloads once they arrive and leaves the permissions of pre-existing files it adopts unchanged.
 
 ## Commands
 
@@ -198,7 +222,9 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 ## Files
 
-With `files.enabled: true` the relay presses `Save` on file messages in enabled rooms. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
+Reading an enabled room records photo placeholders. The relay does not download the photos or scan `media.cache_dirs`, even if an older config lists directories. There is no separate photo download permission.
+
+The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. On upgrade, downloads stay off until you add `files_allowed: true` to each intended room in `config.yaml` and restart. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
@@ -212,7 +238,7 @@ Files come from other people. Check them before you open them.
 
 Pause also blocks the web page's send test. A queued request must use the same `id` in its JSON and its filename. A renamed copy fails validation. After editing the configuration on disk, restart the relay before saving room changes in the web page.
 
-Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allowed: true`. Put a request in `outbox/pending/<id>.json`:
+Sending requires `send.enabled: true` and both `enabled: true` and `send_allowed: true` for the room. The relay checks again before dispatch. Disabling a room blocks even an already queued send. Put a request in `outbox/pending/<id>.json`.
 
 ```json
 {

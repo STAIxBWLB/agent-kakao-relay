@@ -24,27 +24,36 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+/// Apply the private mode as each missing component is created.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 /// Atomically replace `path` with `content` (tempfile in the same directory,
 /// then rename). Parent directories are created as needed.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    write_atomic_with_create_mode(path, content, 0o666)
+    write_atomic_with_create_mode(path, content, false)
 }
 
 /// On Unix, create sensitive files with mode 0600 and restrict existing
 /// permissions to owner read/write before publishing the replacement.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
-    write_atomic_with_create_mode(path, content, 0o600)
+    write_atomic_with_create_mode(path, content, true)
 }
 
 fn write_atomic_with_create_mode(
     path: &Path,
     content: &[u8],
-    create_mode: u32,
+    restrict_existing: bool,
 ) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("cannot determine parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent)
+    create_private_dir_all(parent)
         .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     let file_name = path
         .file_name()
@@ -54,9 +63,7 @@ fn write_atomic_with_create_mode(
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix);
     #[cfg(unix)]
-    builder.permissions(fs::Permissions::from_mode(create_mode));
-    #[cfg(not(unix))]
-    let _ = create_mode;
+    builder.permissions(fs::Permissions::from_mode(0o600));
     let mut temp = builder
         .tempfile_in(parent)
         .map_err(|err| format!("cannot create temporary file: {err}"))?;
@@ -65,8 +72,8 @@ fn write_atomic_with_create_mode(
     if let Ok(metadata) = fs::metadata(path) {
         let permissions = metadata.permissions();
         #[cfg(unix)]
-        let permissions = if create_mode == 0o600 {
-            fs::Permissions::from_mode(permissions.mode() & create_mode)
+        let permissions = if restrict_existing {
+            fs::Permissions::from_mode(permissions.mode() & 0o600)
         } else {
             permissions
         };

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,7 +32,23 @@ pub struct AppState {
     pub state_dir: PathBuf,
 }
 
-pub fn router(app_state: Arc<AppState>) -> Router {
+pub fn router(app_state: Arc<AppState>, addr: std::net::SocketAddr) -> std::io::Result<Router> {
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::other("UI requires loopback"));
+    }
+    let profile = app_state
+        .config_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing profile"))?;
+    let token = app_state
+        .config
+        .read()
+        .unwrap()
+        .ui
+        .load_or_create_token(profile)?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| std::io::Error::other("invalid UI credential"))?;
+    bearer.set_sensitive(true);
     let api = Router::new()
         .route("/api/status", get(api_status))
         .route("/api/files", get(api_files))
@@ -46,19 +62,17 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         .route("/api/collect", post(api_collect))
         .route("/api/send-test", post(api_send_test))
         .route("/api/outbox", get(api_outbox))
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            bearer_auth,
-        ));
+        .layer(middleware::from_fn_with_state(bearer, bearer_auth));
 
-    Router::new()
+    Ok(Router::new()
         .route("/", get(serve_index))
         .route("/app.js", get(serve_js))
         .route("/room-state.js", get(serve_room_state))
         .route("/dashboard.js", get(serve_dashboard))
         .route("/style.css", get(serve_css))
         .merge(api)
-        .with_state(app_state)
+        .layer(middleware::from_fn_with_state(addr, local_request))
+        .with_state(app_state))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -105,25 +119,80 @@ async fn serve_css() -> impl IntoResponse {
 // ---------------------------------------------------------------------------
 // Auth
 
-async fn bearer_auth(
-    State(state): State<Arc<AppState>>,
+fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+// Apply to the static shell too. Compare the entire authority, including
+// the actual port, without resolving request-supplied names.
+async fn local_request(
+    State(addr): State<std::net::SocketAddr>,
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let token = state.config.read().unwrap().ui.token.clone();
-    let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
-        return Ok(next.run(request).await);
-    };
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
+    let headers = request.headers();
+    let host = single_header(headers, header::HOST)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == format!("Bearer {token}"));
-    if authorized {
-        Ok(next.run(request).await)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let local = crate::config::http_authority(addr);
+    let localhost = if addr.port() == 80 {
+        "localhost".into()
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        format!("localhost:{}", addr.port())
+    };
+    if (host != local && host != localhost)
+        || request
+            .uri()
+            .authority()
+            .is_some_and(|a| a.as_str() != host)
+        || request.uri().scheme_str().is_some_and(|s| s != "http")
+    {
+        return Err(StatusCode::FORBIDDEN);
     }
+    if headers.contains_key(header::ORIGIN)
+        || !matches!(*request.method(), Method::GET | Method::HEAD)
+    {
+        let origin = single_header(headers, header::ORIGIN).ok_or(StatusCode::FORBIDDEN)?;
+        if origin.as_bytes() != format!("http://{host}").as_bytes() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'self'; base-uri 'none'; connect-src 'self'"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+// Check the length first, then visit every byte. Accumulate differences
+// with OR so that two equal bit flips cannot cancel each other out.
+fn bearer_matches(received: &[u8], expected: &[u8]) -> bool {
+    if received.len() != expected.len() {
+        return false;
+    }
+    let difference = received
+        .iter()
+        .zip(expected)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b));
+    std::hint::black_box(difference) == 0
+}
+
+async fn bearer_auth(
+    State(expected): State<HeaderValue>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let received =
+        single_header(request.headers(), header::AUTHORIZATION).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !bearer_matches(received.as_bytes(), expected.as_bytes()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +733,7 @@ fn rooms_revision(config: &Config) -> String {
                 crate::rooms::nfc(&chat.name),
                 chat.enabled,
                 chat.send_allowed,
+                chat.files_allowed,
                 chat.priority.as_str(),
                 chat.kind.map(RoomKind::as_str),
             )
@@ -1369,6 +1439,15 @@ async fn api_rooms_save(
         for flag in &body.rooms {
             let name = crate::rooms::nfc(flag.name.trim());
             let chat = crate::rooms::config_chat(&previous, &name).unwrap();
+            if !flag.managed && !chat.send_allowed && flag.send_allowed {
+                return Err(operation.fail(
+                    "room_disabled",
+                    StatusCode::FORBIDDEN,
+                    "Enable the room before granting outbound permission",
+                    "review_latest_settings",
+                    None,
+                ));
+            }
             if !config.send.enabled && chat.send_allowed != flag.send_allowed {
                 return Err(operation.fail(
                     "sending_disabled",
@@ -1449,6 +1528,7 @@ fn set_room_config(
             enabled: managed,
             priority,
             send_allowed,
+            files_allowed: false,
             kind: None,
         }),
     }
@@ -1552,6 +1632,9 @@ fn validate_send_test_config(config: &Config) -> Result<(), String> {
     let target = config
         .chat(self_chat)
         .ok_or_else(|| "send test blocked: self chat is not configured".to_string())?;
+    if !target.enabled {
+        return Err("send test blocked: self chat is disabled".to_string());
+    }
     if !target.send_allowed {
         return Err("send test blocked: self chat is not send-allowed".to_string());
     }
@@ -1629,6 +1712,10 @@ async fn api_send_test(
         if state::is_paused(&state_dir) {
             return Err("send test blocked: relay is paused".into());
         }
+        {
+            let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+            check_disk_config(&task_state, &config)?;
+        }
         client
             .send(&self_chat, &text, kind)
             .map_err(|e| e.to_string())
@@ -1699,6 +1786,20 @@ async fn api_outbox(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn bearer_comparison_rejects_length_changes_and_each_differing_byte() {
+        let expected = b"Bearer synthetic";
+        assert!(bearer_matches(expected, expected));
+        assert!(!bearer_matches(b"Bearer syntheti", expected));
+        assert!(!bearer_matches(b"Bearer synthetic!", expected));
+        for index in 0..expected.len() {
+            let mut changed = *expected;
+            changed[index] ^= 1;
+            assert!(!bearer_matches(&changed, expected));
+        }
+        assert!(!bearer_matches(b"Bearer syntheuhc", expected));
+    }
 
     #[test]
     fn configured_rooms_are_visible_without_a_scan() {
@@ -1851,6 +1952,11 @@ chats:
             .contains("not send-allowed"));
 
         config.chats[0].send_allowed = true;
+        config.chats[0].enabled = false;
+        assert!(validate_send_test_target(&config, &exact_scan)
+            .unwrap_err()
+            .contains("disabled"));
+        config.chats[0].enabled = true;
         let wrong_scan = crate::rooms::JoinedScan {
             rooms: vec![crate::rooms::ScanRow {
                 title: "Other Room".to_string(),
@@ -3120,6 +3226,35 @@ chats:
             .sync_root()
             .join("rooms/rooms.json")
             .exists());
+    }
+
+    #[tokio::test]
+    async fn save_api_refuses_a_new_grant_for_a_disabled_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let mut config = state.config.read().unwrap().clone();
+        config.send.enabled = true;
+        config.chats[0].enabled = false;
+        config.chats[0].send_allowed = false;
+        config.save(&state.config_path).unwrap();
+        *state.config.write().unwrap() = config.clone();
+        let error = api_rooms_save(
+            State(state.clone()),
+            Json(SaveRoomsPayload::Versioned(SaveRoomsBody {
+                rooms: vec![RoomFlags {
+                    name: config.chats[0].name.clone(),
+                    managed: false,
+                    send_allowed: true,
+                    priority: None,
+                }],
+                revision: Some(rooms_revision(&config)),
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+        assert_eq!(error.1 .0["code"], "room_disabled");
+        assert!(!Config::load(&state.config_path).unwrap().chats[0].send_allowed);
     }
 
     #[tokio::test]

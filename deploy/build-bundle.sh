@@ -25,7 +25,7 @@ install -m 0644 "$ROOT_DIR/deploy/service-id" "$BUNDLE_DIR/service-id"
 for doc in README.md README.ko.md LICENSE THIRD_PARTY_NOTICES.md; do
   install -m 0644 "$ROOT_DIR/$doc" "$BUNDLE_DIR/$doc"
 done
-install -m 0644 "$ROOT_DIR/config.example.yaml" "$BUNDLE_DIR/config.example.yaml"
+# The relay embeds the empty starter. Keep sample rooms out of the bundle.
 
 # agent-kakao-driver package sources: setup.sh builds them on the Mac that runs
 # the relay, through the package's build.sh. Tests ship too: the package

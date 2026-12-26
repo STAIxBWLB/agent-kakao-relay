@@ -154,4 +154,13 @@ for pass in first repeat; do
   grep -Fxq "launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/$label.plist" "$HOME/calls"
   [[ -d "$HOME/test-bus/outbox/pending" ]] || exit 1
 done
+# Even an old bundle containing the example must not seed its rooms or
+# start a second relay to create the config.
+cp config.example.yaml "$test_deploy/config.example.yaml"
+rm "$HOME/.agent-kakao-relay/config.yaml"
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh"
+[[ ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
+[[ -d "$HOME/kakao-relay-data/messages" ]] || exit 1
+if grep -Fxq "agent-kakao-relay " "$HOME/calls"; then exit 1; fi
 echo "sign.sh: synthetic signing, setup and driver checks passed"

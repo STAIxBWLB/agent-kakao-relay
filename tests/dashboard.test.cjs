@@ -24,6 +24,19 @@ test('a room without new messages still counts as news for a file or a truncated
 
 const night = (date, fields = {}) => ({ date, outcome: 'completed', finished_at: date + 'T04:31:00+09:00', rooms_read: 5, rooms_failed: 0, new_messages: 2, files_captured: 1, duration_seconds: 65, ...fields });
 
+test('token guidance explains in-memory entry, reload and rejected credentials without echoing a token', () => {
+  assert.match(View.ko.tokenHelp, /~\/.agent-kakao-relay\/ui[.]token/);
+  assert.match(View.ko.tokenHelp, /ui[.]token/);
+  assert.match(View.ko.tokenHelp, /메모리.*새로고침.*다시 입력/);
+  assert.match(View.ko.tokenRequired, /자동 저장되지 않습니다/);
+  assert.match(View.ko.tokenRejected, /다시 입력/);
+  const refused = View.diagnostic('401');
+  const denied = "chat 'Garden' is no longer in the enabled send_allowed allowlist; not sent";
+  assert.equal(View.diagnostic(denied), View.ko.outboundDenied + '\n' + denied);
+  assert.match(refused, /토큰 파일 또는 ui[.]token 설정/);
+  assert.doesNotMatch(refused, /Bearer |[A-F0-9]{32,}/);
+});
+
 test('the summary falls back to the last night after a restart', () => {
   assert.equal(View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: null, nights: [] }), null);
   const last = View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: null, nights: [night('2026-12-22'), night('2026-12-23', { rooms_failed: 1 })] });

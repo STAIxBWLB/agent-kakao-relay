@@ -85,6 +85,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 enabled: true,
                 priority: agent_kakao_relay::config::Priority::High,
                 send_allowed: false,
+                files_allowed: false,
                 kind: None,
             },
             agent_kakao_relay::config::ChatConfig {
@@ -92,6 +93,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 enabled: false, // disabled rooms are never read
                 priority: agent_kakao_relay::config::Priority::Medium,
                 send_allowed: false,
+                files_allowed: false,
                 kind: None,
             },
         ],
@@ -126,6 +128,32 @@ fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn an_empty_first_run_never_touches_the_driver_or_pending_queue() {
+    let rig = rig();
+    let mut config = Config::load_or_create(&rig.state_dir.join("config.yaml")).unwrap();
+    config.sync_root = rig.sync_root.display().to_string();
+    let pending = rig.sync_root.join("outbox/pending/new.json");
+    fs::write(&pending, "invented").unwrap();
+    let report = poll_once(
+        &config,
+        &rig.client,
+        &rig.state_dir,
+        &mut RuntimeInfo::default(),
+    );
+    agent_kakao_relay::send_queue::process_queue(
+        &config,
+        &rig.client,
+        &rig.state_dir,
+        &rig.state_dir.join("config.yaml"),
+    );
+    assert!(report.rooms.is_empty() && report.new_messages == 0);
+    assert!(!rig.driver.with_extension("args").exists());
+    assert!(envelope_files(&rig.sync_root).is_empty());
+    assert_eq!(fs::read_to_string(pending).unwrap(), "invented");
+    assert!(!rig.sync_root.join("media/captured.jsonl").exists());
+}
+
+#[test]
 fn poll_once_writes_envelopes_and_dedupes() {
     std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
     let rig = rig();
@@ -142,6 +170,20 @@ fn poll_once_writes_envelopes_and_dedupes() {
     let files = envelope_files(&rig.sync_root);
     assert_eq!(files.len(), 3);
     for path in &files {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for dir in path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&rig.sync_root))
+        {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         let rel = path
             .strip_prefix(&rig.sync_root)
             .unwrap()
@@ -407,14 +449,9 @@ fn read_opening_the_wrong_room_is_skipped_and_reported() {
     assert!(envelope_files(&rig.sync_root).is_empty());
 }
 
-// files.enabled with no KakaoTalk window to find (CI, and this room title is
-// never real) drives the real `osascript` binary but must fail harmlessly:
-// message reads are unaffected, no file is captured, and the ring is still
-// persisted. This is the one AppleScript-touching call in this file, and it
-// is safe because `first window whose title is "{{ROOM}}"` cannot match a
-// window that does not exist under this name; see files.rs `capture_room`.
+// Even with global and room file permission, no UI means no file pass.
 #[test]
-fn poll_once_runs_the_file_pass_when_enabled_and_still_saves_the_ring() {
+fn poll_once_skips_files_when_the_ui_is_disabled() {
     std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
     const TEST_ROOM: &str = "zzz-e2e-file-capture-test-room-never-real";
     let dump = NATIVE_DUMP.replace("Sample Buddy", TEST_ROOM);
@@ -435,6 +472,7 @@ fn poll_once_runs_the_file_pass_when_enabled_and_still_saves_the_ring() {
             enabled: true,
             priority: agent_kakao_relay::config::Priority::High,
             send_allowed: false,
+            files_allowed: true,
             kind: None,
         }],
         files: agent_kakao_relay::config::FilesConfig {

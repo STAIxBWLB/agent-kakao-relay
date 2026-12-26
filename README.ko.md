@@ -6,7 +6,7 @@
 
 > **비공식 프로젝트입니다.** 주식회사 카카오와 관련이 없으며, 카카오의 승인이나 지원을 받지 않았습니다. 카카오톡은 해당 권리자의 상표입니다.
 >
-> **개발 초기라 아직 일반 사용에 맞지 않습니다.** 배포판이 없습니다. 로컬 제어 화면의 보안([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4))과 설치와 제거 안내([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7))가 끝나지 않았습니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
+> **개발 초기라 아직 일반 사용에 맞지 않습니다.** 배포판이 없습니다. 설치와 제거 안내는 [#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7)에서 준비합니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
 
 Rust 서비스와 CLI는 `agent-kakao-relay`, Swift 손쉬운 사용 드라이버는 `agent-kakao-driver`로 빌드합니다.
 
@@ -35,8 +35,8 @@ Rust 서비스와 CLI는 `agent-kakao-relay`, Swift 손쉬운 사용 드라이�
 - **범위.** [MIT 라이선스](LICENSE)는 릴레이 코드에 적용됩니다. 카카오 서비스 이용이나 다른 사람의 정보 보관을 허가하지 않습니다. 릴레이는 앱 수정, 비공개 데이터베이스 열람, 프로토콜 역분석, 보호조치 우회를 하지 않습니다.
 - **다른 사람.** 메시지, 이름, 파일은 다른 사람의 것이기도 합니다. 적용되는 개인정보 보호법을 지키고, 필요한 방만 수집하고, 수집한 내용을 공개하지 마세요.
 - **일반 파일.** 수집한 메시지는 암호화되지 않습니다. 데이터 폴더가 동기화 폴더 안에 있으면 그 폴더에 접근할 수 있는 모든 기기와 사람이 읽을 수 있습니다.
-- **로컬 웹 화면.** 기본 상태에는 토큰이 없습니다. 같은 Mac에서 이 포트에 접근할 수 있는 프로그램과 사용자는 누구나 데이터를 읽고 설정을 바꿀 수 있습니다. [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)가 끝날 때까지 `ui.bind`는 `127.0.0.1`로 두고 `ui.token`을 설정하세요.
-- **예시 방.** 방은 기본으로 꺼져 있지 않습니다. 설정 파일이 없으면 첫 실행 때 예시 설정이 만들어지고, 그 안의 지어낸 방 12개가 모두 켜져 있습니다. 설정 파일을 먼저 만드세요.
+- **로컬 웹 화면.** 토큰은 비밀번호처럼 관리하세요. 토큰을 읽고 로컬 포트에 접근할 수 있는 사람은 자료를 보고 설정을 바꿀 수 있습니다. 프로필을 공유 폴더에 두지 마세요. [로컬 접근](#로컬-접근)을 참고하세요.
+- **방 선택.** 새 프로필은 빈 방 목록으로 시작합니다. 예시 설정에 있는 가상의 방 12개는 모두 켜져 있어 파일을 그대로 복사하면 해당 항목이 활성화됩니다.
 - **손쉬운 사용과 자동화 권한.** 이 권한이 있으면 다른 앱을 조작할 수 있습니다. 직접 빌드했거나 믿을 수 있는 실행 파일에만 허용하세요.
 
 알려진 한계와 취약점 비공개 신고 방법은 [SECURITY.md](SECURITY.md)에 있습니다.
@@ -77,7 +77,7 @@ Rust 서비스와 CLI는 `agent-kakao-relay`, Swift 손쉬운 사용 드라이�
 | `<sync_root>/status/` | `relay.json`(60초마다 갱신하는 동작 신호)과 `last-cycle.json`(마지막 수집 결과) |
 | `<sync_root>/outbox/` | 보내기 요청(`pending/`)과 결과(`done/`). 본문이 들어 있습니다. |
 | `files.download_dir` | 카카오톡이 저장한 파일 |
-| `~/.agent-kakao-relay/` | `config.yaml`, 실행 파일(`bin/`), 로그, 읽기 기록, 진단 자료가 든 `state/` |
+| `~/.agent-kakao-relay/` | 설정(`config.yaml`), 자동 생성 토큰(`ui.token`), 실행 파일(`bin/`), 로컬 상태(`state/`) |
 
 `state/`에는 로그, 중복 확인 기록, 읽기·실패 이력, 진단 스냅샷과 구조 덤프가 있습니다. 파일 이름만으로 방을 알아볼 수도 있습니다. 복구 중에는 `send-inflight/`에 발신 본문이, `room-rename.json`에 UI 토큰을 포함한 전체 설정이 남을 수 있습니다.
 
@@ -107,7 +107,7 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 
 이 버전은 `~/.agent-kakao-relay/`에 설정, 실행 파일과 상태를 별도로 두며 이전 설치본의 데이터를 가져오지 않습니다. 릴레이는 실행 파일과 같은 폴더, `~/.agent-kakao-relay/bin`, 검색 경로 순으로 `agent-kakao-driver`를 찾습니다. 설치 스크립트는 `~/.local/bin/akakao`를 릴레이의 심볼릭 링크로 만들며 이미 있는 다른 명령을 덮어쓰지 않습니다.
 
-**`deploy/setup.sh`를 실행하기 전에 `~/.agent-kakao-relay/config.yaml`에 본인 설정을 먼저 저장하세요.** 방 목록, 수집 일정, 저장 폴더, UI 토큰을 확인하세요. 설정 파일이 없으면 설치 스크립트가 가상의 방 12개를 모두 켠 예시 설정을 만들고 서비스를 시작합니다. 로컬 제어 화면의 보안 작업([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4))은 아직 남아 있습니다.
+처음 설치하면 `deploy/setup.sh`가 빈 방 목록으로 릴레이를 시작합니다. 이전에 설치한 예시 방을 포함해 기존 설정은 그대로 유지됩니다. 기존 프로필을 시작하기 전에 방 목록, 수집 일정, 저장 폴더를 확인하세요.
 
 설치 스크립트는 실행 파일을 설치하고 로그인 키체인에 보관하는 자체 서명 인증서로 서명한 뒤 LaunchAgent를 등록하고 `doctor`를 실행합니다. 서비스 레이블과 재사용하는 로컬 서명 인증서 이름은 모두 [deploy/service-id](deploy/service-id)에 적힌 `com.staix.agent-kakao-relay`입니다. 드라이버 식별자는 `com.staix.agent-kakao-relay.driver`입니다. 공개 배포판의 서명 방식은 [#8](https://github.com/STAIxBWLB/agent-kakao-relay/issues/8)에서 별도로 정합니다.
 
@@ -124,6 +124,7 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 | `chats[]` | [위험](#위험) 참고 | 방 목록. `name`은 카카오톡의 방 제목과 정확히 같아야 합니다. |
 | `chats[].enabled` | `false` | 이 방을 읽음 |
 | `chats[].send_allowed` | `false` | 이 방에 보내기 허용 |
+| `chats[].files_allowed` | `false` | 이 방의 파일 다운로드 허용 |
 | `chats[].priority` | `medium` | `high`, `medium`, `low` |
 | `chats[].kind` | 없음 | `direct`(1:1) 또는 `group`(단체). 제목이 같은 두 방을 구분할 때 씁니다. |
 | `schedule.time` | 없음(예시: `"03:00"`) | 매일 실행할 한국 시각 `HH:MM`([#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5)). 그때 Mac이 잠들어 있었으면 같은 날 나중에 한 번 실행합니다. |
@@ -134,9 +135,32 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 | `send.enabled` | `false` | 보내기 전체 스위치 |
 | `kakao.self_chat` | 없음 | 나와의 채팅. 보내기 시험은 이 방에만 보냅니다. |
 | `ui.bind` | `127.0.0.1:8787` | 웹 화면 주소 |
-| `ui.token` | 없음 | 설정하면 `/api/*`에 `Authorization: Bearer <token>`이 필요합니다. |
+| `ui.token` | 파일 자동 생성 | 설정에 직접 지정한 값이 있으면 그 값을 사용합니다. 모든 API 요청에 인증 토큰이 필요합니다. |
 
-항목을 생략하면 [기본값](src/config.rs)을 적용합니다. 설정이 없는 첫 실행에서는 `Config::load_or_create`가 [예시 설정](config.example.yaml)을 저장합니다. 이 파일은 예시 방 12개와 매일 수집 일정을 명시적으로 켭니다.
+항목을 생략하면 [기본값](src/config.rs)을 적용합니다. 설정 파일이 없으면 `Config::load_or_create`가 매일 03:00 일정과 빈 방 목록을 저장합니다. 미디어 캐시 폴더도 비어 있고 파일 다운로드와 보내기는 꺼져 있습니다. 소스와 번들 모두 같은 초기 설정을 사용합니다.
+
+## 로컬 접근
+
+1. 릴레이를 시작하고 같은 Mac에서 `http://127.0.0.1:8787/`을 여세요. `ui.bind`를 바꿨다면 해당 주소를 사용하세요. 루프백 주소와 `localhost`만 허용합니다.
+2. `~/.agent-kakao-relay/ui.token`을 로컬에서 열어 내용을 비밀번호 입력란에 붙여 넣으세요. 설정에 `ui.token`을 직접 지정했다면 그 값을 사용합니다. 토큰을 지정하지 않으면 업그레이드한 경우에도 데몬이 처음 시작할 때 사용자 전용 파일을 만들고 재시작 후에도 같은 값을 사용합니다.
+3. 각 화면에서 토큰을 적용하세요. 새로고침하면 다시 입력해야 합니다. URL, 스크린샷, 로그에 토큰을 남기지 마세요. `rooms` CLI는 같은 토큰을 자동으로 읽습니다. `doctor --config-only`는 파일을 만들지 않습니다.
+
+정적 HTML, JS, CSS만 공개됩니다. API는 읽기와 쓰기 모두 `Authorization: Bearer <token>`을 요구합니다. Host에 적힌 주소와 포트가 릴레이와 일치해야 합니다. 쓰기에는 같은 주소와 포트의 HTTP Origin도 필요합니다.
+
+다른 앱에서 웹 UI를 쓸 때는 로컬 주소를 직접 열거나 동일 출처의 iframe을 사용하세요. 이 조건을 충족하지 못하면 브라우저에서 직접 여세요.
+
+`ui.bind`가 루프백 범위를 벗어나면 `doctor --config-only`가 오류를 알리고 데몬도 시작을 거부합니다.
+
+기존 스크립트도 인증 헤더를 추가해야 합니다. 기본 주소와 자동 생성한 토큰을 쓰는 경우 아래 명령으로 상태를 조회할 수 있습니다. 토큰은 파이프로 curl에 전달되며 명령행 인자나 화면에 표시되지 않습니다.
+
+```sh
+sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
+  curl -q --noproxy '*' -fsS -H @- http://127.0.0.1:8787/api/status
+```
+
+쓰기 요청에는 `-H 'Origin: http://127.0.0.1:8787'`도 추가하세요. 주소나 포트를 바꿨다면 요청 URL과 Origin을 함께 바꾸세요.
+
+릴레이는 새 폴더(0700)와 파일(0600)을 사용자만 접근할 수 있게 만들고 토큰 파일을 만들거나 읽을 때 프로필 폴더의 권한을 제한합니다. 이전 파일과 동기화된 사본은 따로 확인하세요. 첨부 파일은 카카오톡이 직접 쓰므로 비공개 다운로드 폴더를 사용하세요. 릴레이는 새 다운로드를 확인하면 권한을 제한합니다. 이미 있던 파일을 메시지에 연결할 때는 권한을 바꾸지 않습니다.
 
 ## 명령
 
@@ -198,7 +222,9 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 
 ## 파일
 
-`files.enabled: true`이면 켜 둔 방의 파일 메시지에서 `Save`를 누릅니다. `files.download_dir`를 카카오톡 설정의 Settings > Chats > "Download to:"와 **같은 폴더**로 지정하세요. 새 파일은 그 폴더에서만 찾습니다.
+읽기를 켠 방에서는 사진이 있다는 사실만 기록합니다. 기존 설정에 `media.cache_dirs`가 있어도 해당 폴더를 검색하거나 사진을 내려받지 않습니다. 사진 다운로드 권한은 따로 없습니다.
+
+`files.enabled: true`이고 해당 방에 `enabled: true`와 `files_allowed: true`가 모두 있어야 `Save`를 누릅니다. 업그레이드한 경우에도 `config.yaml`에서 파일을 받을 방마다 `files_allowed: true`를 추가하고 재시작해야 다운로드가 켜집니다. `files.download_dir`를 카카오톡 설정의 Settings > Chats > "Download to:"와 **같은 폴더**로 지정하세요. 새 파일은 그 폴더에서만 찾습니다.
 
 파일을 저장할 때마다 `media/captured.jsonl`에 한 줄(`kakao-file/v1`)이 추가됩니다. 항목은 `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at`이며, 알 수 있으면 `message_id`도 들어갑니다. `adopted: true`는 파일과 메시지의 연결을 추정했다는 뜻입니다. 해석할 수 없는 줄은 건너뛰세요.
 
@@ -212,7 +238,7 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 
 일시 정지하면 웹 화면의 보내기 테스트도 차단됩니다. 요청 파일의 이름과 JSON의 `id`는 확장자를 제외하고 같아야 합니다. 이름이 바뀐 복사본은 검증에 실패합니다. 설정 파일을 직접 편집한 뒤에는 릴레이를 재시작하고 웹 화면에서 방 설정을 저장하세요.
 
-`send.enabled`가 `true`이고 **동시에** 그 방이 `send_allowed: true`일 때만 보냅니다. 요청 파일을 `outbox/pending/<id>.json`에 넣으세요.
+`send.enabled: true`이고 해당 방에 `enabled: true`와 `send_allowed: true`가 모두 있어야 보냅니다. 릴레이가 발송 직전에 다시 확인하므로 방을 끄면 이미 대기 중인 요청도 전송되지 않습니다. 요청 파일을 `outbox/pending/<id>.json`에 넣으세요.
 
 ```json
 {

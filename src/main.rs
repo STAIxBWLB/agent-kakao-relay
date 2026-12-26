@@ -34,6 +34,8 @@ macro_rules! out {
 
 mod rooms_cli;
 fn main() -> ExitCode {
+    // Set once, before threads, workers or child processes create any data.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let args = match output::arguments(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(err) => return output::usage(None, &err),
@@ -148,7 +150,14 @@ async fn run_daemon() -> ExitCode {
         Err(err) => return config_error(&err),
     };
     // A failed bind must not start a second poller or touch the outbox.
-    let bind = &config.ui.bind;
+    let Some(bind) = config.ui.loopback_addr() else {
+        output::diagnostic(
+            "bind UI",
+            "ui.bind must be a loopback address",
+            Some("Set ui.bind to 127.0.0.1:8787 in config.yaml"),
+        );
+        return ExitCode::FAILURE;
+    };
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(err) => {
@@ -165,6 +174,37 @@ async fn run_daemon() -> ExitCode {
         }
     };
     let state_dir = state::default_state_dir();
+    let runtime = Arc::new(RwLock::new(RuntimeInfo::default()));
+    let app_state = Arc::new(AppState {
+        room_operation: RwLock::new(None),
+        config_path: config_path.clone(),
+        config: RwLock::new(config.clone()),
+        runtime: runtime.clone(),
+        state_dir: state_dir.clone(),
+    });
+
+    let bind = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            output::diagnostic(
+                "inspect UI listener",
+                &err.to_string(),
+                Some("Check ui.bind and restart"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let app = match agent_kakao_relay::ui::router(app_state, bind) {
+        Ok(app) => app,
+        Err(err) => {
+            output::diagnostic(
+                "prepare UI credential",
+                &err.to_string(),
+                Some("Check ui.token and the owner and permissions of the relay profile"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(err) = std::fs::create_dir_all(&state_dir) {
         output::diagnostic(
             &format!("create {}", state_dir.display()),
@@ -180,15 +220,6 @@ async fn run_daemon() -> ExitCode {
     }
     state::log_line(&state_dir, "agent-kakao-relay starting");
 
-    let runtime = Arc::new(RwLock::new(RuntimeInfo::default()));
-    let app_state = Arc::new(AppState {
-        room_operation: RwLock::new(None),
-        config_path: config_path.clone(),
-        config: RwLock::new(config.clone()),
-        runtime: runtime.clone(),
-        state_dir: state_dir.clone(),
-    });
-
     // Blocking poller + send queue on its own thread; the async runtime
     // only serves the UI.
     let poller_handle = {
@@ -200,7 +231,6 @@ async fn run_daemon() -> ExitCode {
         })
     };
 
-    let app = agent_kakao_relay::ui::router(app_state);
     out!(
         "agent-kakao-relay: UI on http://{bind}  (config: {})",
         config_path.display()
@@ -230,7 +260,7 @@ fn check_config() -> ExitCode {
             let (cause, next) = match err {
                 ConfigError::NotFound(_) => (
                     "config.yaml is missing",
-                    "Create your config from config.example.yaml",
+                    "Start the relay to create a config with no rooms",
                 ),
                 ConfigError::NotAccessible(_) | ConfigError::NotWritten(_) => (
                     "cannot read config.yaml",
@@ -253,6 +283,14 @@ fn check_config() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if config.ui.loopback_addr().is_none() {
+        output::diagnostic(
+            "check config",
+            "ui.bind must be a loopback address",
+            Some("Use 127.0.0.1:8787"),
+        );
+        return ExitCode::FAILURE;
+    }
     out!("Configuration valid (file only)");
     out!(
         "Read-enabled rooms: {} of {}",
@@ -296,6 +334,7 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
     let exe = xml_text(&exe.display().to_string());
     let out = xml_text(&state_dir.join("launchd.out.log").display().to_string());
     let err_log = xml_text(&state_dir.join("launchd.err.log").display().to_string());
+    // launchd opens the log files before main sets its umask. 63 is 0o077.
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -316,6 +355,8 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
     <string>{out}</string>
     <key>StandardErrorPath</key>
@@ -783,7 +824,8 @@ fn doctor() -> ExitCode {
         sync,
         managed_rooms: config.managed_chats().len(),
         automation,
-        files_enabled: config.files.enabled,
+        files_enabled: config.files.enabled
+            && config.chats.iter().any(|c| c.enabled && c.files_allowed),
         files,
         driver: driver.map(|path| path.display().to_string()),
         trusted,

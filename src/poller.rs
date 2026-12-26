@@ -435,13 +435,22 @@ fn poll_once_with_guard(
     runtime.truncated_last_cycle = 0;
     runtime.sync_root_writable = Some(state::sync_root_writable(&sync_root));
 
-    let files_requested =
-        config.files.enabled && config.files_download_dir().is_some() && !ui_disabled();
+    let mut report = CycleReport::default();
+    if rooms.is_empty() {
+        runtime.kakao_ready = None;
+        runtime.kakao_detail = Some("No managed rooms; KakaoTalk was not checked".into());
+        runtime.last_cycle_finished = Some(state::now_kst_string());
+        note_unblocked(state_dir, runtime);
+        return report;
+    }
+
+    let files_enabled = config.files.enabled && rooms.iter().any(|c| c.enabled && c.files_allowed);
+    let files_requested = files_enabled && config.files_download_dir().is_some() && !ui_disabled();
     let mut files_on = files_requested;
     // Whether the close path can close a room window: only the driver
     // backend (or a test's file UI) can.
     let mut can_close = true;
-    if config.files.enabled && !files_on {
+    if files_enabled && config.files_download_dir().is_none() {
         state::log_line(
             state_dir,
             "files: enabled but files.download_dir is not set; skipping",
@@ -469,9 +478,6 @@ fn poll_once_with_guard(
     // An expansion needs the window its read kept open, and only the
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
-    // Rooms whose read keeps its window, for files or for expansions; the
-    // close path closes them.
-    let windows_kept = files_on || expand_on;
 
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
@@ -484,14 +490,8 @@ fn poll_once_with_guard(
     runtime.kakao_ready = probe.ready;
     runtime.kakao_detail = Some(probe.detail);
 
-    let mut report = CycleReport::default();
     if let Some(reason) = probe.block {
         block_collection(&mut report, runtime, state_dir, reason);
-        return report;
-    }
-    if rooms.is_empty() {
-        runtime.last_cycle_finished = Some(state::now_kst_string());
-        note_unblocked(state_dir, runtime);
         return report;
     }
     // Before the first guard: an awaiting Save confirmation turns off its
@@ -585,6 +585,11 @@ fn poll_once_with_guard(
             &sync_root,
             today,
             config.files.room_folders,
+            |name| {
+                config
+                    .chat(name)
+                    .is_some_and(|c| c.enabled && c.files_allowed)
+            },
         );
         report.files_captured += reconciled.promoted;
         if reconciled.promoted + reconciled.expired + reconciled.declined + reconciled.still_pending
@@ -719,6 +724,8 @@ fn poll_once_with_guard(
         // match below whatever the outcome was: a `--keep-window` read
         // leaves one behind on success, on a room-title mismatch and on a
         // read error alike, and an open window is what corrupts later scans.
+        let room_files = chat.enabled && chat.files_allowed;
+        let windows_kept = (files_on && room_files) || expand_on;
         let mut open_windows = windows_to_close(windows_kept, &chat.name, None);
         // Recheck between rooms: a previous read or a user action may have
         // closed the main window. Never continue with an unusable UI.
@@ -1069,7 +1076,7 @@ fn poll_once_with_guard(
                         ),
                     );
                     open_windows.clear();
-                } else if files_on {
+                } else if files_on && room_files {
                     let pass_started = std::time::Instant::now();
                     let mut file_report = files::capture_room(
                         file_ui.as_ref(),
@@ -1149,7 +1156,7 @@ fn poll_once_with_guard(
                 if read_complete(
                     transcript_read,
                     envelopes_written,
-                    config.files.enabled,
+                    config.files.enabled && room_files,
                     files_collected,
                 ) {
                     last_read.record(&slug, &chat.name, read_day);
@@ -1332,7 +1339,7 @@ fn save_stale_dumps(
     if !crate::rooms::valid_slug(slug) {
         return Err(format!("refusing the room slug {slug:?} as a file name"));
     }
-    std::fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    crate::atomic_file::create_private_dir_all(state_dir).map_err(|e| e.to_string())?;
     save_dump_pool(&state_dir.join("stale-dumps"), Some(slug), dumps)
 }
 
@@ -2027,7 +2034,13 @@ pub fn run_loop(
                                     &format!("claimed daily KST run for {today}"),
                                 );
                             }
-                            let report = run_cycle(&config, &client, &state_dir, &runtime, None);
+                            let report = run_cycle(
+                                &config,
+                                &client,
+                                &state_dir,
+                                &runtime,
+                                Cycle::Scheduled(&config_path),
+                            );
                             if should_unclaim_interrupted_daily(&config, &report, &state_dir) {
                                 if !state::unclaim_daily_run(&state_dir, today)
                                     && state::is_daily_claimed(&state_dir, today)
@@ -2072,7 +2085,13 @@ pub fn run_loop(
             mark_cycle_started(&config, &runtime, "scheduled");
             let delay = match KakaoClient::resolve(&config) {
                 Ok(client) => {
-                    let report = run_cycle(&config, &client, &state_dir, &runtime, None);
+                    let report = run_cycle(
+                        &config,
+                        &client,
+                        &state_dir,
+                        &runtime,
+                        Cycle::Scheduled(&config_path),
+                    );
                     ran_cycle = true;
                     last_legacy_cycle = Some(std::time::Instant::now());
                     after_scheduled_cycle(&report, &mut backoff)
@@ -2104,7 +2123,7 @@ pub fn run_loop(
         if send_due {
             last_send_attempt = Some(std::time::Instant::now());
             if let Ok(client) = KakaoClient::resolve(&config) {
-                crate::send_queue::process_queue(&config, &client, &state_dir);
+                crate::send_queue::process_queue(&config, &client, &state_dir, &config_path);
             }
         }
 
@@ -2128,7 +2147,12 @@ pub fn run_manual_cycle(
     state_dir: &Path,
     runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
 ) -> CycleReport {
-    run_cycle(config, client, state_dir, runtime, Some(rooms))
+    run_cycle(config, client, state_dir, runtime, Cycle::Manual(rooms))
+}
+
+enum Cycle<'a> {
+    Manual(&'a [&'a ChatConfig]),
+    Scheduled(&'a Path),
 }
 
 fn run_cycle(
@@ -2136,31 +2160,28 @@ fn run_cycle(
     client: &KakaoClient,
     state_dir: &Path,
     runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
-    manual: Option<&[&ChatConfig]>,
+    cycle: Cycle<'_>,
 ) -> CycleReport {
     // Held for the whole cycle, including the trailing process_queue below,
     // so no UI-driven scan/add/send-test can interleave with a running cycle.
     let _workflow = crate::kakao::WORKFLOW
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let kind = if manual.is_some() {
-        "manual"
-    } else {
-        "scheduled"
-    };
+    let manual = matches!(cycle, Cycle::Manual(_));
+    let kind = if manual { "manual" } else { "scheduled" };
     mark_cycle_started(config, runtime, kind);
     runtime.write().unwrap().room_counts.clear();
     let managed = config.managed_chats();
-    let (rooms, honor_pause): (&[&ChatConfig], bool) = match manual {
-        Some(rooms) => (rooms, false),
-        None => (&managed, true),
+    let (rooms, honor_pause): (&[&ChatConfig], bool) = match cycle {
+        Cycle::Manual(rooms) => (rooms, false),
+        Cycle::Scheduled(_) => (&managed, true),
     };
     let names = rooms
         .iter()
         .map(|chat| chat.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    if manual.is_some() {
+    if manual {
         state::log_line(state_dir, &format!("manual collection started: {names}"));
     }
     let mut cycle_runtime = runtime.read().unwrap().clone();
@@ -2176,17 +2197,11 @@ fn run_cycle(
     );
     // Every envelope and manifest line of the cycle is on disk; the send
     // queue has not run yet.
-    publish_cycle_record(
-        config,
-        state_dir,
-        &mut cycle_runtime,
-        manual.is_some(),
-        &report,
-    );
+    publish_cycle_record(config, state_dir, &mut cycle_runtime, manual, &report);
     cycle_runtime.cycle_in_progress = false;
     refresh_schedule_runtime(config, state_dir, &mut cycle_runtime);
     *runtime.write().unwrap() = cycle_runtime;
-    if manual.is_some() {
+    if manual {
         state::log_line(
             state_dir,
             &format!(
@@ -2197,8 +2212,10 @@ fn run_cycle(
                 report.collection_blocked
             ),
         );
-    } else if !report.collection_blocked && !state::is_paused(state_dir) {
-        crate::send_queue::process_queue(config, client, state_dir);
+    } else if let Cycle::Scheduled(config_path) = cycle {
+        if !report.collection_blocked && !state::is_paused(state_dir) {
+            crate::send_queue::process_queue(config, client, state_dir, config_path);
+        }
     }
     report
 }
@@ -2619,6 +2636,7 @@ mod tests {
             chats: vec![crate::config::ChatConfig {
                 name: CHAT.to_string(),
                 enabled: true,
+                files_allowed: true,
                 ..Default::default()
             }],
             files: crate::config::FilesConfig {
@@ -2997,6 +3015,7 @@ esac
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let (mut config, client, driver) = native_rig(dir, &["Work"]);
+        config.chats[0].files_allowed = true;
         config.files.enabled = true;
         config.files.helper = "system-events".into();
         config.files.download_dir = Some(dir.display().to_string());
@@ -4102,6 +4121,41 @@ esac
         )
     }
 
+    #[test]
+    fn no_managed_rooms_skips_driver_probe_and_chat_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[]);
+        let mut runtime = RuntimeInfo::default();
+        let mut guard_calls = 0;
+
+        let report = poll_once_with_guard(
+            &config,
+            &config.managed_chats(),
+            &client,
+            dir,
+            &mut runtime,
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| {
+                guard_calls += 1;
+                Ok(false)
+            },
+            true,
+            &mut |_| {},
+            None,
+        );
+
+        assert!(report.rooms.is_empty());
+        assert!(!report.collection_blocked);
+        assert_eq!(guard_calls, 0);
+        assert!(
+            driver_args(&driver).is_empty(),
+            "driver must not be launched"
+        );
+        assert!(!driver.with_extension("chats.n").exists());
+    }
+
     /// KakaoTalk not running after the launch, a failed or
     /// unreadable `status`, `locked` true and `logged_in` false each block
     /// before any room is opened, leave the daily run to be released, and
@@ -4530,13 +4584,12 @@ esac
         assert!(!cycle_record::record_path(&config.sync_root()).exists());
     }
 
-    /// A blocking `status` blocks even with no managed room: the empty cycle
-    /// must not end a logged block.
+    /// A blocking `status` still blocks a cycle with a managed room.
     #[test]
-    fn a_blocking_status_blocks_with_no_managed_room() {
+    fn a_blocking_status_blocks_with_a_managed_room() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let (config, client, driver) = native_rig(dir, &[]);
+        let (config, client, driver) = native_rig(dir, &[BUDDY]);
         set_status_reply(
             &driver,
             r#"{"ok":true,"granted":true,"running":false,"launched":true}"#,
@@ -4870,6 +4923,9 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (mut config, client, driver) = native_rig(dir, &[BUDDY]);
+        for chat in &mut config.chats {
+            chat.files_allowed = true;
+        }
         config.files = crate::config::FilesConfig {
             enabled: true,
             download_dir: Some(dir.display().to_string()),
@@ -5055,12 +5111,29 @@ esac
         let (mut config, client, _) = native_rig(dir, rooms);
         let downloads = dir.join("downloads");
         std::fs::create_dir_all(&downloads).unwrap();
+        for chat in &mut config.chats {
+            chat.files_allowed = true;
+        }
         config.files = crate::config::FilesConfig {
             enabled: true,
             download_dir: Some(downloads.display().to_string()),
             ..Default::default()
         };
         (config, client, downloads)
+    }
+
+    #[test]
+    fn files_need_consent_for_the_specific_room_even_with_the_master_switch_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, _) = dialog_rig(dir, &[BUDDY, "Quiet"]);
+        config.chats[0].files_allowed = false;
+        let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
+        assert!(room.read > 0);
+        assert_eq!(room.files, 0);
+        // The second room still gets its file pass.
+        assert_eq!(calls.iter().filter(|s| s.as_str() == "save").count(), 1);
+        assert_eq!(runtime.files_awaiting_confirmation[0].room, "Quiet");
     }
 
     /// A press whose dialog is its own window marks the file awaiting
@@ -8070,6 +8143,9 @@ esac
         let (mut config, client, driver) = long_rig(dir, &[LONG_ROOM, BUDDY]);
         let downloads = dir.join("downloads");
         std::fs::create_dir_all(&downloads).unwrap();
+        for chat in &mut config.chats {
+            chat.files_allowed = true;
+        }
         config.files = crate::config::FilesConfig {
             enabled: true,
             download_dir: Some(downloads.display().to_string()),
@@ -8150,6 +8226,9 @@ esac
         let (mut config, client, driver) = long_rig(dir, &[LONG_ROOM, BUDDY]);
         let downloads = dir.join("downloads");
         std::fs::create_dir_all(&downloads).unwrap();
+        for chat in &mut config.chats {
+            chat.files_allowed = true;
+        }
         config.files = crate::config::FilesConfig {
             enabled: true,
             download_dir: Some(downloads.display().to_string()),

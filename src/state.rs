@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
@@ -56,7 +57,8 @@ pub fn is_paused(state_dir: &Path) -> bool {
 pub fn set_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
     let flag = paused_flag_path(state_dir);
     if paused {
-        fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+        crate::atomic_file::create_private_dir_all(state_dir)
+            .map_err(|err| format!("cannot create state dir: {err}"))?;
         return crate::atomic_file::write_atomic(&flag, now_kst_string().as_bytes());
     }
     if flag.exists() {
@@ -97,10 +99,12 @@ pub fn claim_daily_run(state_dir: &Path, date: NaiveDate) -> Result<bool, String
     if is_daily_claimed(state_dir, date) {
         return Ok(false);
     }
-    fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+    crate::atomic_file::create_private_dir_all(state_dir)
+        .map_err(|err| format!("cannot create state dir: {err}"))?;
     let marker = daily_claim_marker_path(state_dir, date);
     use std::io::ErrorKind;
     match fs::OpenOptions::new()
+        .mode(0o600)
         .write(true)
         .create_new(true)
         .open(&marker)
@@ -243,7 +247,7 @@ pub fn log_line(state_dir: &Path, message: &str) {
 pub fn try_log_line(state_dir: &Path, message: &str) -> std::io::Result<()> {
     #[cfg(test)]
     forbid_real_home_state_dir(state_dir);
-    let _ = fs::create_dir_all(state_dir);
+    let _ = crate::atomic_file::create_private_dir_all(state_dir);
     let log_path = state_dir.join("relay.log");
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() > LOG_MAX_BYTES {
@@ -251,6 +255,7 @@ pub fn try_log_line(state_dir: &Path, message: &str) -> std::io::Result<()> {
         }
     }
     let mut file = fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .append(true)
         .open(&log_path)?;
@@ -490,7 +495,8 @@ impl RoomsFailing {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+        crate::atomic_file::create_private_dir_all(state_dir)
+            .map_err(|err| format!("cannot create state dir: {err}"))?;
         let json = serde_json::to_vec_pretty(self).map_err(|err| err.to_string())?;
         crate::atomic_file::write_atomic(&Self::path(state_dir), &json)
     }
@@ -690,7 +696,7 @@ pub fn ensure_bus_dirs(sync_root: &Path) -> Result<(), String> {
         "outbox/attachments",
         "outbox/done",
     ] {
-        fs::create_dir_all(sync_root.join(sub))
+        crate::atomic_file::create_private_dir_all(&sync_root.join(sub))
             .map_err(|err| format!("cannot create {}: {err}", sync_root.join(sub).display()))?;
     }
     Ok(())
