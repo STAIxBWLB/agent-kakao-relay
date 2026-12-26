@@ -337,7 +337,9 @@ impl UiConfig {
 
         let invalid = || std::io::Error::other("invalid or insecure UI credential");
         if let Some(token) = self.token.as_deref().filter(|s| !s.trim().is_empty()) {
-            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            // Existing header values can contain spaces. Preserve them exactly,
+            // except trailing whitespace that HTTP strips from the field.
+            if token.ends_with(' ') || !token.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
                 return Err(invalid());
             }
             return Ok(token.to_owned());
@@ -795,8 +797,10 @@ mod tests {
         assert!(ui.load_or_create_token(&profile).is_err());
         ui.token = Some("explicit".into());
         assert_eq!(ui.load_or_create_token(&profile).unwrap(), "explicit");
-        ui.token = Some("invalid\r\nheader".into());
-        assert!(ui.load_or_create_token(&profile).is_err());
+        for invalid in ["invalid\r\nheader", "tab\tinside", "trailing "] {
+            ui.token = Some(invalid.into());
+            assert!(ui.load_or_create_token(&profile).is_err());
+        }
     }
 
     #[test]

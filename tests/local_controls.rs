@@ -153,17 +153,23 @@ async fn only_local_authenticated_requests_reach_handlers_across_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_credential_preserves_existing_rooms_and_skips_sidecar() {
     let root = tempfile::tempdir().unwrap();
-    let config = "ui: {token: invented}\nchats: [{name: Garden, enabled: true}]\n";
+    let config = "ui: {token: 'invented  value'}\nchats: [{name: Garden, enabled: true}]\n";
     fs::write(root.path().join("config.yaml"), config).unwrap();
     let (addr, server) = serve(root.path()).await;
     let rooms = request(
         addr,
         "GET /api/rooms",
-        &format!("Host: {addr}\r\nAuthorization: Bearer invented\r\n"),
+        &format!("Host: {addr}\r\nAuthorization: Bearer invented  value\r\n"),
         200,
     );
     assert!(rooms.contains("Garden") && !rooms.contains("invented"));
-    for wrong in ["xnvented", "inventex", "invent", "invented!"] {
+    for wrong in [
+        "xnvented  value",
+        "invented  valux",
+        "invented value",
+        "inventedvalue",
+        "invented  value!",
+    ] {
         request(
             addr,
             "GET /api/rooms",

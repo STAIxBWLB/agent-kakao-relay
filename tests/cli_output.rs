@@ -1278,9 +1278,12 @@ fn exercise_room_client(explicit: bool) {
     let profile = home.path().join(".agent-kakao-relay");
     let mut config = agent_kakao_relay::config::Config::default();
     config.ui.bind = listener.local_addr().unwrap().to_string();
-    config.ui.token = explicit.then(|| "synthetic".to_owned());
+    config.ui.token = explicit.then(|| "synthetic bearer value".to_owned());
     config.save(&profile.join("config.yaml")).unwrap();
     let secret = config.ui.load_or_create_token(&profile).unwrap();
+    if explicit {
+        assert!(secret == "synthetic bearer value");
+    }
     let server = std::thread::spawn(move || {
         let mut renamed = false;
         for expected in [
