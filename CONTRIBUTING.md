@@ -8,6 +8,8 @@ This repository is public and Git keeps everything that is pushed. A value that 
 
 **Never put real KakaoTalk data into an issue, a pull request, a commit or a commit message.** That covers accessibility dumps, message files, logs, screenshots, room names, person names, organisation names, file names, tokens and home paths. Replace them with invented ones. If you pushed something by mistake, treat it as public: say so through a [private report](SECURITY.md) and do not point to it in public.
 
+For a bug report, include the commit, macOS version, interface language and a minimal invented reproduction. Keep credentials and recovery files out of public and private reports. For vulnerabilities, follow [SECURITY.md](SECURITY.md).
+
 ## Build and test
 
 You need macOS 13 or later, a Rust toolchain with `rustfmt` and `clippy`, Swift 5.9 or later (Xcode or its command line tools) and Node.js. CI runs these commands on an Apple silicon runner with macOS 15:
@@ -30,33 +32,17 @@ swift test --package-path helpers/maru-kakao-driver --jobs 2 \
 
 ## Make an invented fixture
 
-The message rules in `src/native.rs` are tested against files in `fixtures/native/`. The layout of a real dump matters. Its text does not, and must not be published.
+Start with a synthetic JSON file in [fixtures/native](fixtures/native/) or create a small one by hand. The parser runs without KakaoTalk. Never import or edit a real dump for a report.
 
-1. Pause the relay (`maru-kakao-relay pause`) and wait until no cycle is running. The next commands bring KakaoTalk to the front and can mark the chat as read.
-2. Save a dump **outside the repository**. Use a chat whose members would not object, best of all your own chat with yourself.
-
-   ```bash
-   maru-kakao-driver open "Room title"
-   maru-kakao-driver read "Room title" --limit 30 > ~/private/dump.json
-   maru-kakao-driver close "Room title"
-   ```
-
-3. Write a new file by hand, or edit a copy that also stays outside the repository until it is clean.
-   - **Keep** every `frame`, the row and item order, the `role` of each item, and which fields are missing, empty or null.
-   - **Keep the structure of labels**: the format of times and dates, a narrow no-break space (U+202F) before AM or PM, an unread count and its line break in front of a time, words of the KakaoTalk interface such as `Save` or `Edited`, and the size and expiry labels of a file.
-   - **Invent** the chat title, every sender, every message, link and file name, and the description of every button and image that holds a name.
-   - **Change** dates, times, sizes and counts too. Keep their format and order.
-   - **Match** the script (Korean or Latin), the line count and the rough length of the text. A cut message keeps its 500 characters and the final `…`.
-   - **Remove** `rows_sha256`. It is a hash of the real rows. A test that needs one uses an invented value.
-   - Delete the rows that the case does not need.
-4. Compare the results. The invented file must give the same count, sides, times and attachment counts as the real one.
+1. Keep only the rows that demonstrate the problem. Preserve the frame layout, order, roles and distinctions between empty, missing and null fields.
+2. Invent all titles, senders, message bodies, links, file names, button labels, image descriptions, dates, counts and paths. Match the language, label formats and line breaks you need. Omit `rows_sha256` unless the test generates it from synthetic rows.
+3. Run the parser offline, for example with the existing fixture below.
 
    ```bash
-   cargo run --example native_extract -- fixtures/native/my-case.json
+   cargo run --example native_extract -- fixtures/native/one-to-one-en.json
    ```
 
-5. Read the new file once more from top to bottom, then add a test that fails without your change.
-6. Delete the real dump, and run `maru-kakao-relay resume`.
+4. Check the extracted count, sender side, time and attachments. Add an assertion for the behavior you need. Review every field before sharing even a private report.
 
 ## Check for private values
 

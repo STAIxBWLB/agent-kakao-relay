@@ -4,11 +4,11 @@ This project is in early development. Only the current `main` branch gets fixes.
 
 ## Report a problem
 
-Use GitHub private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue for a vulnerability, and do not publish details before a fix is available.
+Open [Report a vulnerability](https://github.com/STAIxBWLB/agent-kakao-relay/security/advisories/new) in GitHub's **Security** tab. Sign in to GitHub if the form is unavailable. Keep vulnerability details out of public issues and pull requests.
 
 Say what you did, what happened, what an attacker gains, and which commit you used.
 
-**Never attach real KakaoTalk data**, in a private report either: no accessibility dumps, message files, logs, screenshots, room names, person names or tokens. Rebuild the case with invented names and text. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+**Never attach real KakaoTalk data**, in a private report either: no accessibility dumps, message files, logs, screenshots, room names, person names, filenames, account details, paths, tokens or recovery markers. Rebuild the case with invented names and text. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
 
 ## What counts
 
