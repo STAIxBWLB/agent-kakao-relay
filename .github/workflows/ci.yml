@@ -134,7 +134,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Tests
         if: needs.decision.outputs.run_full == 'true'
-        run: cargo test --all-targets -- --test-threads=1
+        run: bash tests/driver-isolation.sh
       # agent-kakao-driver's pure decisions (DriverCore); KakaoTalk is not involved.
       - name: Driver tests
         if: needs.decision.outputs.run_full == 'true'
