@@ -281,6 +281,9 @@ fn plan_room(
     let Some(first) = records.iter().find(|r| kakao::is_native_engine(&r.engine)) else {
         return Ok((report, vec![]));
     };
+    // A dump has minute precision. A capture partway through the first
+    // minute can still have missed other messages from that minute.
+    let first_minute = first.captured_at.timestamp().div_euclid(60);
     let plan = poller::filing::filing_plan(
         &output.messages,
         crate::config::MAX_READ_LIMIT as usize,
@@ -300,7 +303,7 @@ fn plan_room(
             .map_err(|_| "Invalid timestamp. Check the date and time in the dump.")?;
         let candidate = !msg.sent_at_estimated
             && !raw.is_photo_only()
-            && sent >= first.captured_at
+            && sent.timestamp().div_euclid(60) >= first_minute
             && sent < *mark;
         report.candidates += usize::from(candidate);
         rows.push(Row {
@@ -628,6 +631,51 @@ mod tests {
         assert_eq!((r.ambiguous, r.missing), (1, 0));
         dump.rows[4].items[1].value = Some("Chapter".into());
         assert_eq!(check(dump).missing, 1);
+    }
+
+    #[test]
+    fn first_capture_minute_is_recovered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = dir.path();
+        let mut dump = sample();
+        // Two earlier bubbles at 09:59, then two at 10:00. Only the first
+        // 10:00 bubble was stored when collection began at 10:00:30.
+        dump.rows[1].items[0].help = Some("9/11/26".into());
+        dump.rows[1].items[0].value = Some("9:59 AM".into());
+        dump.rows[4].items[0].value = Some("10:00 AM".into());
+        let read = native::extract_messages(&dump, 30);
+        let mut stored = kakao::build_envelope(
+            &dump.chat,
+            "sample",
+            &read.messages[2],
+            &state::now_kst(),
+            1,
+            kakao::ENGINE_NATIVE,
+        );
+        stored.message.captured_at = "2026-09-11T10:00:30+09:00".into();
+        let path = poller::write_envelope(bus, &stored).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mark = stamp("2026-09-11T10:00:45+09:00");
+        let recover = |apply| {
+            let (report, missing) =
+                plan_room(dump.clone(), "sample", bus, Some(&mark), None).unwrap();
+            publish_plans(bus, vec![("sample".into(), report, missing)], apply)
+                .unwrap()
+                .remove(0)
+                .1
+        };
+        let preview = recover(false);
+        assert_eq!(
+            (preview.candidates, preview.missing, preview.written),
+            (2, 1, 0)
+        );
+        assert_eq!(recover(true).written, 1);
+        assert_eq!(recover(true).written, 0);
+        let records = history(&bus.join("messages/sample")).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|r| r.text == read.messages[3].body));
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]
