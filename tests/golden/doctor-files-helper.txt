@@ -2,7 +2,9 @@
 
 ▸ Attention (2)
   ✗  Driver: agent-kakao-driver is not installed
-    →  Run helpers/agent-kakao-driver/build.sh in the relay checkout
+    →  From the checkout, run helpers/agent-kakao-driver/build.sh --no-install
+       and copy helpers/agent-kakao-driver/target/agent-kakao-driver beside the
+       relay executable
   ✗  File collection: files.helper
      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
      xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" is not supported

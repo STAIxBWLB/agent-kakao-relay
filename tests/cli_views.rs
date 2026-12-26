@@ -193,7 +193,11 @@ fn every_status_finding_fits_its_source() {
     // kakao.ready with each detail the probe, the guard and the reads give.
     let doctor_step = "agent-kakao-relay doctor";
     for (why, step, probed) in [
-        ("agent-kakao-driver not installed", "Run helpers/", false),
+        (
+            "agent-kakao-driver not installed",
+            "From the checkout, run helpers/",
+            false,
+        ),
         (
             "agent-kakao-driver is not granted Accessibility",
             "System Settings",
@@ -376,7 +380,9 @@ fn doctor_views() {
     bad.trusted = None;
     bad.files = Err("files: no agent-kakao-driver binary found".into());
     bad.kakao = blocked("agent-kakao-driver not installed");
-    check("doctor-no-driver", false, &bad);
+    let missing = check("doctor-no-driver", false, &bad);
+    assert!(missing.contains("helpers/agent-kakao-driver/build.sh --no-install"));
+    assert!(missing.contains("helpers/agent-kakao-driver/target/agent-kakao-driver"));
 
     let mut bad = facts();
     bad.files = Err("files.helper \"other\" is not supported".into());

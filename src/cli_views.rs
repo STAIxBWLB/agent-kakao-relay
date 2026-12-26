@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const TOOL: &str = "agent-kakao-relay";
+pub const RESTORE_SERVICE_ID: &str = "Restore deploy/service-id and rebuild the relay";
 /// Shared with the installer. Never fall back to another relay's service.
 pub fn service_id() -> &'static str {
     include_str!("../deploy/service-id").trim()
@@ -149,8 +150,8 @@ const SERVICE: &[Topic] = &[
         name: "install",
         args: "",
         summary: "Write the LaunchAgent plist",
-        description: "Writes a plist under ~/Library/LaunchAgents when this build has a service ID. \
-                      It does not load the agent; the output names the command that does.",
+        description: "Writes com.staix.agent-kakao-relay.plist under ~/Library/LaunchAgents. \
+                      Run the printed next steps to load the agent.",
         flags: &[],
         example: "install",
     },
@@ -320,7 +321,10 @@ pub struct StatusView<'a> {
     pub now: DateTime<FixedOffset>,
 }
 
-const BUILD_DRIVER: &str = "Run helpers/agent-kakao-driver/build.sh in the relay checkout";
+const BUILD_DRIVER: &str =
+    "From the checkout, run helpers/agent-kakao-driver/build.sh --no-install \
+     and copy helpers/agent-kakao-driver/target/agent-kakao-driver \
+     beside the relay executable";
 const GRANT_DRIVER: &str = "System Settings > Privacy & Security > Accessibility: turn on \
                             agent-kakao-driver, or remove it and add it again if it is on";
 
@@ -726,9 +730,9 @@ fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
         // No answer is not a denial.
         (Some(path), Some(Err(err))) => {
             let detail = format!("cannot tell whether Accessibility is granted to {path}: {err}");
-            let next = "Run doctor again; if it still fails, rebuild the driver with \
-                        helpers/agent-kakao-driver/build.sh";
-            checks.push(check("Driver", Fail, detail, say(next)));
+            let next =
+                format!("Run doctor again. If it still fails, rebuild the driver. {BUILD_DRIVER}");
+            checks.push(check("Driver", Fail, detail, say(&next)));
             false
         }
         (Some(path), _) => {
@@ -776,10 +780,9 @@ fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
         (Some(why), _) => {
             // Else the driver's status command failed or gave no usable answer.
             let next = kakao_step(why).or_else(|| {
-                say(
-                    "Open KakaoTalk on this Mac and run doctor again; if it still fails, rebuild \
-                     the driver with helpers/agent-kakao-driver/build.sh",
-                )
+                say(&format!(
+                    "Open KakaoTalk and run doctor again. If it still fails, rebuild the driver. {BUILD_DRIVER}"
+                ))
             });
             check("KakaoTalk", Fail, format!("blocks collection: {why}"), next)
         }

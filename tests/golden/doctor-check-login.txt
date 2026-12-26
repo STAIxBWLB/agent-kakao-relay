@@ -4,8 +4,10 @@
   ✗  Driver: cannot tell whether Accessibility is granted to
      /Users/me/.agent-kakao-relay/bin/agent-kakao-driver: agent-kakao-driver
      check timed out
-    →  Run doctor again; if it still fails, rebuild the driver with
-       helpers/agent-kakao-driver/build.sh
+    →  Run doctor again. If it still fails, rebuild the driver. From the
+       checkout, run helpers/agent-kakao-driver/build.sh --no-install and copy
+       helpers/agent-kakao-driver/target/agent-kakao-driver beside the relay
+       executable
   ✗  KakaoTalk: blocks collection: KakaoTalk shows its login form
     →  Log in to KakaoTalk on this Mac
 

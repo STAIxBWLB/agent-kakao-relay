@@ -55,7 +55,11 @@ fn main() -> ExitCode {
         return output::usage(Some(command), &format!("unexpected argument: {extra}"));
     }
     match command {
-        "install" => install(),
+        "install" => install(
+            views::service_id(),
+            &state::home_agents_dir(),
+            &state::default_state_dir(),
+        ),
         "pause" => set_pause(true),
         "resume" => set_pause(false),
         "status" => match rest {
@@ -98,12 +102,8 @@ fn help(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn plist_path() -> PathBuf {
-    state::home_agents_dir().join(format!("{}.plist", views::service_id()))
-}
-
-fn service() -> Service {
-    Service::probe(&plist_path(), &agent_kakao_relay::config::home_dir())
+fn service(plist: &Path) -> Service {
+    Service::probe(plist, &agent_kakao_relay::config::home_dir())
 }
 
 /// Report a config that does not load, with the step for its kind.
@@ -264,13 +264,12 @@ fn check_config() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn install() -> ExitCode {
-    let label = views::service_id();
+fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
     if label.is_empty() {
         output::diagnostic(
             "install",
             "this build has no service ID",
-            Some("Use a release with a configured LaunchAgent"),
+            Some(views::RESTORE_SERVICE_ID),
         );
         return ExitCode::FAILURE;
     }
@@ -285,8 +284,7 @@ fn install() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let agents_dir = state::home_agents_dir();
-    if let Err(err) = std::fs::create_dir_all(&agents_dir) {
+    if let Err(err) = std::fs::create_dir_all(agents_dir) {
         output::diagnostic(
             &format!("create {}", agents_dir.display()),
             &err.to_string(),
@@ -294,8 +292,7 @@ fn install() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let state_dir = state::default_state_dir();
-    let _ = std::fs::create_dir_all(&state_dir);
+    let _ = std::fs::create_dir_all(state_dir);
     let exe = xml_text(&exe.display().to_string());
     let out = xml_text(&state_dir.join("launchd.out.log").display().to_string());
     let err_log = xml_text(&state_dir.join("launchd.err.log").display().to_string());
@@ -331,8 +328,8 @@ fn install() -> ExitCode {
         out = out,
         err_log = err_log,
     );
-    let plist_path = plist_path();
-    let service = service();
+    let plist_path = agents_dir.join(format!("{label}.plist"));
+    let service = service(&plist_path);
     if let Err(err) = std::fs::write(&plist_path, plist) {
         output::diagnostic(
             &format!("write {}", plist_path.display()),
@@ -424,7 +421,9 @@ fn print_status(json: bool) -> ExitCode {
             sync_root: &config.sync_root().display().to_string(),
             awaiting: pending.len() - unknown_presses,
             unknown_presses,
-            service: &service(),
+            service: &service(
+                &state::home_agents_dir().join(format!("{}.plist", views::service_id())),
+            ),
             now: state::now_kst(),
         };
         output::view(|report| views::status(report, &view));
@@ -850,6 +849,18 @@ fn has_bus_layout(root: &Path) -> bool {
 
 #[cfg(test)]
 mod doctor_tests {
+    #[test]
+    fn install_refuses_an_empty_service_id_before_creating_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("Library/LaunchAgents");
+        let state = home.path().join("state");
+        assert_eq!(
+            super::install("", &agents, &state),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    }
+
     #[test]
     fn plist_paths_escape_xml_text() {
         assert_eq!(

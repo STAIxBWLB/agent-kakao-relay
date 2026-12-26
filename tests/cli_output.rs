@@ -6,6 +6,7 @@ fn cli(home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-kakao-relay"));
     cmd.env_clear()
         .env("HOME", home)
+        .env("AGENT_KAKAO_RELAY_NO_LAUNCHD", "1")
         .env("LANG", "ko_KR.UTF-8")
         .env("COLUMNS", "80")
         .current_dir(home)
@@ -419,19 +420,25 @@ fn install_and_pause_say_whether_anything_changed() {
         .join("Library/LaunchAgents/com.maru.kakao-relay.plist");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     fs::write(&legacy, "original").unwrap();
-    if agent_kakao_relay::cli_views::service_id().is_empty() {
-        let before = contents(home.path());
-        let out = cli(home.path(), &["install"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("no service ID"));
-        assert_eq!(contents(home.path()), before);
-    } else {
-        let first = go("install");
-        assert!(first.contains("Wrote") && !first.contains("replaced"));
-        assert!(first.contains("launchctl "), "{first}");
-        assert!(go("install").contains("replaced the existing one"));
-    }
-    assert_eq!(fs::read_to_string(legacy).unwrap(), "original");
+    let label = "com.staix.agent-kakao-relay";
+    assert_eq!(agent_kakao_relay::cli_views::service_id(), label);
+    let plist = legacy.with_file_name(format!("{label}.plist"));
+    let first = go("install");
+    assert!(
+        first.contains("Wrote") && !first.contains("replaced"),
+        "{first}"
+    );
+    assert!(
+        first.contains("launchctl print") && first.contains(label),
+        "{first}"
+    );
+    let original = fs::read_to_string(&plist).unwrap();
+    assert!(original.contains(&format!("<key>Label</key>\n    <string>{label}</string>")));
+    assert_eq!(fs::read(&legacy).unwrap(), b"original");
+    fs::write(&plist, "old definition").unwrap();
+    assert!(go("install").contains("replaced the existing one"));
+    assert_eq!(fs::read_to_string(&plist).unwrap(), original);
+    assert_eq!(fs::read(&legacy).unwrap(), b"original");
     let legacy_flag = home.path().join(".maru-kakao-relay/state/paused");
     fs::create_dir_all(legacy_flag.parent().unwrap()).unwrap();
     fs::write(&legacy_flag, "original").unwrap();
