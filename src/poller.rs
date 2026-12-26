@@ -139,7 +139,10 @@ impl DedupeStore {
             return Self::default();
         };
         let Ok(file) = serde_json::from_str::<DedupeFile>(&raw) else {
-            state::log_line(state_dir, "dedupe.json is corrupt; starting fresh");
+            state::log_line(
+                state_dir,
+                "dedupe.json is corrupt; checking existing messages before filing",
+            );
             return Self::default();
         };
         // Preserve historical retry evidence moved by a rename. Live retry
@@ -941,16 +944,28 @@ fn poll_once_with_guard(
                 }
                 let mut files_collected: Option<bool> = None;
                 let mut files_news = 0;
+                let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
                     // Stop new writes after a failure, but keep checking earlier
                     // captures for the file pass, which still runs.
                     let skipped = !envelopes_written || !row.should_write(&mut dedupe, &chat.name);
+                    // The envelope may have reached the bus before a failed
+                    // dedupe save. Restore its keys without expanding it again
+                    // or advancing the mark to a later estimated date.
+                    let published = if skipped {
+                        Ok(None)
+                    } else {
+                        row.published_at(&sync_root, &estimates)
+                    };
                     let envelope = &mut row.envelope;
                     // A long message about to be filed gets its whole
                     // text; the id stays the preview's. A failed or refused
                     // expansion files the preview, marked, and is not tried
                     // again: its id is filed.
-                    if let Some(row) = raw.long_preview_row.filter(|_| expand_on && !skipped) {
+                    if let Some(row) = raw
+                        .long_preview_row
+                        .filter(|_| expand_on && !skipped && matches!(published, Ok(None)))
+                    {
                         let expanded = if dialog_left_open.is_some() {
                             Err("not tried: an earlier expansion in this room may have left its dialog open".to_string())
                         } else if let Some(rows) = output.rows_sha256.as_deref() {
@@ -997,24 +1012,30 @@ fn poll_once_with_guard(
                     let filed = if skipped {
                         !raw.attachment_names.is_empty() && row.find_existing(&sync_root)
                     } else {
-                        match write_envelope(&sync_root, envelope) {
-                            Ok(_) => {
-                                let msg = &row.envelope.message;
-                                count.truncated |= i == 0
-                                    && !msg.sent_at_estimated
-                                    && dedupe
-                                        .high_water
-                                        .get(&chat.name)
-                                        .is_some_and(|mark| msg.sent_at > *mark);
+                        let result = match published {
+                            Ok(Some(sent)) => Ok((sent, false)),
+                            Ok(None) => write_envelope(&sync_root, envelope)
+                                .map(|_| (envelope.message.sent_at.clone(), true)),
+                            Err(err) => Err(format!("cannot verify existing message: {err}; check the message store and retry")),
+                        };
+                        match result {
+                            Ok((sent, new)) => {
+                                if new {
+                                    count.truncated |= i == 0
+                                        && !envelope.message.sent_at_estimated
+                                        && dedupe
+                                            .high_water
+                                            .get(&chat.name)
+                                            .is_some_and(|mark| sent > *mark);
+                                    count.new += 1;
+                                    report.new_messages += 1;
+                                }
                                 row.record(&mut dedupe, &chat.name);
-                                count.new += 1;
-                                report.new_messages += 1;
-                                let sent = &msg.sent_at;
                                 if newest_sent_at
                                     .as_ref()
                                     .is_none_or(|current| sent.as_str() > current.as_str())
                                 {
-                                    newest_sent_at = Some(sent.clone());
+                                    newest_sent_at = Some(sent);
                                 }
                                 true
                             }
@@ -5593,6 +5614,100 @@ esac
         assert_eq!(after.difference(&before).count(), 1);
     }
 
+    #[test]
+    fn published_messages_survive_a_failed_dedupe_save_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        let state = dir.join("dedupe.json");
+        // Filing succeeds, but the end-of-cycle rename cannot replace a directory.
+        std::fs::create_dir(&state).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 2);
+        assert_eq!(log_count(dir, "cannot persist dedupe store"), 1);
+        let originals = filed(&config, "captured_at");
+        std::fs::remove_dir(&state).unwrap();
+        for _ in 0..2 {
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            assert_eq!(filed(&config, "captured_at"), originals);
+            let store = DedupeStore::load(dir);
+            assert_eq!(store.ring_len(RETRY_ROOM), 4);
+            assert_eq!(store.high_water[RETRY_ROOM], "2026-09-02T09:00:00+09:00");
+        }
+    }
+
+    #[test]
+    fn a_conflicting_file_is_neither_counted_nor_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 2);
+        let root = config.sync_root();
+        let day = root
+            .join("messages")
+            .join(&build_slug_map(&config, &root)[RETRY_ROOM])
+            .join("2026-09-01");
+        let path = std::fs::read_dir(day)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let id = saved["message"]["id"].as_str().unwrap();
+        saved["message"]["id"] = format!("{}different", &id[..15]).into();
+        let conflict = saved.to_string();
+        std::fs::write(&path, &conflict).unwrap();
+        std::fs::remove_file(dir.join("dedupe.json")).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), conflict);
+        assert_eq!(DedupeStore::load(dir).ring_len(RETRY_ROOM), 0);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+    }
+
+    #[test]
+    fn an_estimate_on_another_date_survives_corrupt_dedupe_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        let show = |items: &[(&str, &str, &str, Option<&str>)]| {
+            std::fs::write(dir.join("read-dump.json"), read_dump(RETRY_ROOM, items)).unwrap();
+        };
+        let previous = ("Ari", "estimated", "09:00", None);
+        show(&[previous]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        // Move the capture to an earlier inferred day without changing its ID.
+        let root = config.sync_root();
+        let room = root
+            .join("messages")
+            .join(&build_slug_map(&config, &root)[RETRY_ROOM]);
+        let day = std::fs::read_dir(&room)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let file = std::fs::read_dir(&day)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["message"]["sent_at_estimated"], true);
+        data["message"]["sent_at"] = "2001-01-01T09:00:00+09:00".into();
+        std::fs::write(&file, data.to_string()).unwrap();
+        std::fs::rename(day, room.join("2001-01-01")).unwrap();
+        std::fs::write(dir.join("dedupe.json"), "broken").unwrap();
+        show(&[previous, ("Ari", "different", "09:00", None)]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        assert_eq!(filed_texts(&config), ["different", "estimated"]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+    }
+
     /// A message whose write fails on one cycle is written on
     /// the next, and its hash enters the ring only then.
     #[test]
@@ -7931,6 +8046,17 @@ esac
         let (quiet, _) = long_cycle(dir, &config, &client, &mut runtime);
         assert_eq!(quiet.new_messages, 0);
         assert_eq!(expand_calls(&driver), 3);
+
+        // Even with the local ring gone, the published preview IDs still
+        // identify the expanded messages. Do not reopen either dialog.
+        std::fs::remove_file(dir.join("dedupe.json")).unwrap();
+        let (recovered, _) = long_cycle(dir, &config, &client, &mut runtime);
+        assert_eq!(recovered.new_messages, 0);
+        assert_eq!(expand_calls(&driver), 3);
+        assert_eq!(
+            filed_at(&first, &config).unwrap()["message"]["text"],
+            whole(&first)
+        );
     }
 
     /// `[DIALOG_LEFT_OPEN]` files that message's preview marked, tries

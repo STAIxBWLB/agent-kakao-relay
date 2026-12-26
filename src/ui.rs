@@ -1657,12 +1657,9 @@ async fn api_outbox(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
     let pending: Vec<serde_json::Value> = crate::send_queue::pending_files(&sync_root)
         .iter()
         .map(|path| {
-            let raw = std::fs::read_to_string(path).unwrap_or_default();
-            let parsed: serde_json::Value =
-                serde_json::from_str(&raw).unwrap_or(serde_json::json!({"unparsed": true}));
             serde_json::json!({
                 "file": path.file_name().map(|n| n.to_string_lossy()),
-                "request": parsed,
+                "request": crate::send_queue::pending_preview(path),
             })
         })
         .collect();

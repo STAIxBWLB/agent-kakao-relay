@@ -193,6 +193,8 @@ The defaults above apply to a key that is missing. The example config sets some 
 - `text_truncated: true` appears only when a long message could not be opened. `text` is then the 500-character preview.
 - `id` is made from room, minute, sender and text. Identical messages in one minute get different ids.
 
+If the relay cannot save its duplicate tracking state, the next read checks existing message files before writing. It compares full IDs across date folders for estimated timestamps. If a different message occupies the destination, the relay leaves it intact and logs the conflict.
+
 [docs/native-reader.md](docs/native-reader.md) describes how these values are read from the screen.
 
 ## Files
@@ -226,6 +228,8 @@ Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allow
 ```
 
 The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": true, "error": null, "sent_at": "..."}`. The title must match exactly one room. A failed or unverified send is never repeated, because the first try may have arrived. Look at the chat before you send again with a new `id`.
+
+Use regular JSON files up to 1 MiB each. The relay rejects larger requests without copying the body to the failure record. Only one relay process sharing the same local state directory can process the queue at a time. Use a single sending Mac for each synced outbox.
 
 Leave `result` out of requests. The relay rejects it even when it is `null`. If the relay records a refusal locally but cannot write to `done/`, it restores the refusal on a later pass without sending. If both locations are unwritable, no refusal can be saved. Pause the relay and inspect the pending request before restoring access. A later pass can evaluate it again.
 

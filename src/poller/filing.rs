@@ -2,7 +2,10 @@
 use super::{occurrence_counts, read_window, DedupeStore, RawMessage};
 use crate::kakao;
 use chrono::{DateTime, FixedOffset};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufReader};
+use std::path::Path;
 
 pub(crate) struct FilingRow {
     pub envelope: kakao::Envelope,
@@ -15,7 +18,137 @@ pub(crate) struct FilingRow {
     mark: Option<String>,
 }
 
+// Read the full identity, never just the eight hex digits in the filename.
+// Ignore the message body, which may have been expanded since hashing.
+#[derive(serde::Deserialize)]
+struct Capture {
+    schema: String,
+    message: CapturedMessage,
+}
+
+#[derive(serde::Deserialize)]
+struct CapturedMessage {
+    id: String,
+    sent_at: DateTime<FixedOffset>,
+}
+
+fn capture(path: &Path) -> io::Result<CapturedMessage> {
+    let file = crate::atomic_file::open_regular(path)?;
+    // A parser diagnostic can quote private data from a corrupt envelope.
+    let saved: Capture = serde_json::from_reader(BufReader::new(file))
+        .map_err(|_| io::Error::other("invalid stored message"))?;
+    if saved.schema != kakao::ENVELOPE_SCHEMA {
+        return Err(io::Error::other("unexpected message schema"));
+    }
+    Ok(saved.message)
+}
+
+/// An estimate's date (and sometimes its clock time) may change on a
+/// subsequent read. Search the room once, only for estimates missing from
+/// the ring, and decode only files whose short hash could match this read.
+pub(super) fn published_estimates(
+    root: &Path,
+    slug: &str,
+    plan: &[FilingRow],
+    store: &DedupeStore,
+) -> io::Result<HashMap<String, String>> {
+    let mut found = HashMap::new();
+    let (wanted, prefixes): (HashSet<_>, HashSet<_>) = plan
+        .iter()
+        .filter(|r| {
+            let msg = &r.envelope.message;
+            msg.sent_at_estimated && r.in_window && !r.anchored && !store.seen(&msg.chat, &r.legacy)
+        })
+        .map(|r| (r.envelope.message.id.as_str(), kakao::hash8(&r.envelope)))
+        .unzip();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let room = root.join("messages").join(slug);
+    if room.is_symlink() || root.join("messages").is_symlink() {
+        return Err(io::Error::other("unexpected link to message history"));
+    }
+    let days = match fs::read_dir(room) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        other => other?,
+    };
+    for day in days {
+        let day = day?;
+        let kind = day.file_type()?;
+        if kind.is_symlink() {
+            return Err(io::Error::other("unexpected link in message history"));
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(day.path())? {
+            let file = file?;
+            let name = file.file_name();
+            let Some((_, short)) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| s.rsplit_once('-'))
+            else {
+                continue;
+            };
+            if prefixes.contains(short) {
+                let msg = capture(&file.path())?;
+                if wanted.contains(msg.id.as_str()) {
+                    found.insert(
+                        msg.id,
+                        crate::state::fmt_kst(&msg.sent_at.with_timezone(&crate::state::kst())),
+                    );
+                    if found.len() == wanted.len() {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 impl FilingRow {
+    pub(super) fn published_at(
+        &self,
+        root: &Path,
+        estimates: &io::Result<HashMap<String, String>>,
+    ) -> io::Result<Option<String>> {
+        let msg = &self.envelope.message;
+        if msg.sent_at_estimated {
+            let found = estimates
+                .as_ref()
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            if let Some(sent_at) = found.get(&msg.id) {
+                return Ok(Some(sent_at.clone()));
+            }
+        }
+        let path = super::envelope_path(root, &self.envelope);
+        if path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != root)
+            .any(Path::is_symlink)
+        {
+            return Err(io::Error::other("unexpected link to message history"));
+        }
+        match capture(&path) {
+            // A non-directory parent cannot contain the destination either.
+            // Let the write report that failure and set the normal retry point.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+            Ok(saved) if saved.id == msg.id => Ok(Some(msg.sent_at.clone())),
+            Ok(_) => Err(io::Error::other("another message occupies the same path")),
+        }
+    }
+
     pub fn find_existing(&mut self, root: &std::path::Path) -> bool {
         if super::envelope_path(root, &self.envelope).is_file() {
             return true;
