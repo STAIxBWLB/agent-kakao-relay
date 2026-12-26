@@ -141,7 +141,7 @@ test('page labels and scripted copy all have catalog entries', () => {
 
 test('diagnostics preserve the entire line and do not classify a room title', () => {
   const prefix = '2026-12-23T04:31:00+09:00 read failed for [AI] SAMPLE_ROOM: ';
-  const line = prefix + 'maru-kakao-driver read: [SEARCH_MISS] no match';
+  const line = prefix + 'agent-kakao-driver read: [SEARCH_MISS] no match';
   assert.match(View.diagnostic(line), /^SEARCH_MISS .*이름/);
   assert.match(View.diagnostic(prefix + 'driver refused: [SEARCH_MISS] no match'), /^SEARCH_MISS .*이름/);
   assert.equal(View.diagnostic('read failed for [SEARCH_MISS] Sample: no match'), 'read failed for [SEARCH_MISS] Sample: no match');
@@ -225,7 +225,8 @@ test('an older history entry cannot replace a newer completed cycle with blocked
 
 test('queue and permission hints work outside the dashboard and retain the raw error', () => {
   for (const [raw, hint] of [
-    ['send failed: driver refused: maru-kakao-driver send: [SEARCH_MISS] no match', /이름/],
+    ['send failed: driver refused: agent-kakao-driver send: [SEARCH_MISS] no match', /이름/],
+    ['agent-kakao-driver is not granted Accessibility', /현황/],
     ['maru-kakao-driver is not granted Accessibility', /현황/],
     ['chats-tab guard: execution error: System Events (-1743)', /현황/],
     ['cannot open the capture manifest: Permission denied', /권한/],
@@ -247,7 +248,7 @@ test('a later blocked night leaves the previous daily retry totals intact', () =
 });
 
 test('missing driver guidance calls for installation, not an Accessibility grant', () => {
-  const raw = 'maru-kakao-driver not installed';
+  const raw = 'agent-kakao-driver not installed';
   for (const shown of [View.diagnostic(raw), View.causeText('driver_unavailable')]) {
     assert.match(shown, /설치|재배포/);
     assert.doesNotMatch(shown, /손쉬운 사용/);

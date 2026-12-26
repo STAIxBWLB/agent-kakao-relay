@@ -2222,6 +2222,7 @@ mod tests {
 
         // Native original, afternoon: kmsg dropped the meridiem, so its
         // estimated copy sits exactly 12 hours off.
+        // Pair both generations with kmsg, without changing the native files.
         let keep_native_12h = write_engine_envelope(
             &messages,
             "room-a",
@@ -2229,7 +2230,7 @@ mod tests {
             "씨앗 목록 올립니다",
             "2026-09-30T15:05:00+09:00",
             false,
-            native,
+            "maru-kakao-driver",
         );
         let paired_12h = write_engine_envelope(
             &messages,
@@ -2379,7 +2380,11 @@ mod tests {
         let (tmp, paired, kept) = engines_fixture();
         let quarantine = tmp.path().join("quarantine/engines-1");
 
+        let originals: Vec<_> = kept.iter().map(|p| std::fs::read(p).unwrap()).collect();
         apply_engines(&plan_engines(tmp.path()).unwrap(), &quarantine).unwrap();
+        for (path, bytes) in kept.iter().zip(originals) {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
 
         for kmsg in &paired {
             assert!(!kmsg.exists(), "{kmsg:?} must be quarantined");

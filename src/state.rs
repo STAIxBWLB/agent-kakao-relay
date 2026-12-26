@@ -1,4 +1,4 @@
-//! Relay-local state under `~/.maru-kakao-relay/state/` plus the sync-bus
+//! Relay-local state under `~/.agent-kakao-relay/state/` plus the sync-bus
 //! heartbeat writer (`status/relay.json`).
 
 use std::collections::{BTreeMap, VecDeque};
@@ -218,7 +218,7 @@ pub fn next_schedule_at(
 // Log
 
 /// Test-only guard: no test may resolve a state dir under the developer's
-/// real `~/.maru-kakao-relay/state`: a defaulted state dir in a
+/// real `~/.agent-kakao-relay/state`: a defaulted state dir in a
 /// test writes its log lines into the live relay log. Every
 /// state-dir-consuming test must build its own path (typically a
 /// `tempfile::TempDir` join) instead of falling back to `default_state_dir`.
@@ -282,7 +282,7 @@ pub struct RoomCycleCount {
     /// listed once.
     #[serde(default)]
     pub files_scroll_failed: u32,
-    /// Which reader produced this room's messages (`maru-kakao-driver`).
+    /// Which reader produced this room's messages (`agent-kakao-driver`).
     /// Empty when the room was never read.
     #[serde(default)]
     pub engine: String,

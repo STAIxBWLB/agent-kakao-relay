@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use agent_kakao_relay::config::{Config, Priority};
+use agent_kakao_relay::{files, kakao, rooms, state, ui};
 use axum::extract::State;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use maru_kakao_relay::config::{Config, Priority};
-use maru_kakao_relay::{files, kakao, rooms, state, ui};
 
 async fn scope(
     State(allowed): State<String>,
@@ -72,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.files.enabled = false;
     config.kakao.self_chat = Some(name.clone());
     if !native {
-        config.chats.push(maru_kakao_relay::config::ChatConfig {
+        config.chats.push(agent_kakao_relay::config::ChatConfig {
             name: name.clone(),
             enabled: true,
             priority: Priority::Medium,

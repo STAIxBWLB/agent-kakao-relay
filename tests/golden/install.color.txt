@@ -1,8 +1,8 @@
-  <ESC>[1;32m✓ <ESC>[0m Wrote /Users/me/Library/LaunchAgents/com.maru.kakao-relay.plist
+  <ESC>[1;32m✓ <ESC>[0m Wrote /Users/me/Library/LaunchAgents/test.agent-kakao-relay.plist
 
 <ESC>[1;35m▸ Next steps<ESC>[0m
     <ESC>[36m→  launchctl bootstrap gui/501 \<ESC>[0m
-       <ESC>[36m/Users/me/Library/LaunchAgents/com.maru.kakao-relay.plist<ESC>[0m
-    <ESC>[36m→  maru-kakao-relay doctor<ESC>[0m
+       <ESC>[36m/Users/me/Library/LaunchAgents/test.agent-kakao-relay.plist<ESC>[0m
+    <ESC>[36m→  agent-kakao-relay doctor<ESC>[0m
   doctor checks the two grants macOS asks for: Accessibility for
-  maru-kakao-driver and Automation (System Events) for maru-kakao-relay.
+  agent-kakao-driver and Automation (System Events) for agent-kakao-relay.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sign.sh <binary>: sign a maru-kakao-relay release binary with a stable,
+# sign.sh <binary>: sign a relay binary with a stable,
 # reusable self-signed code-signing identity (idempotent).
 #
 # Why the identity must stay the SAME across every build (never regenerate):
@@ -13,14 +13,14 @@
 # instead gets a designated requirement anchored to the *certificate*
 # (issuer + leaf hash) plus `--identifier`, both of which are constant
 # across rebuilds as long as every release is signed with this same
-# "maru-kakao-relay" identity. Losing or rotating this identity throws away
+# approved identity. Losing or rotating this identity throws away
 # every prior grant, and each one must be approved by hand again. Treat the
 # keychain item it creates as a durable asset of the Mac that runs the relay,
 # not as build output.
 #
 # The identifier is part of that designated requirement, so each binary that
-# needs its own TCC grant gets its own: the relay is com.maru.kakao-relay and
-# maru-kakao-driver is com.maru.kakao-relay.driver. They share the identity (one
+# needs its own TCC grant gets its own: the relay uses the service ID and
+# agent-kakao-driver uses the service ID plus `.driver`. They share the identity (one
 # keychain item, one certificate) and each keeps its own Accessibility grant
 # across rebuilds.
 #
@@ -30,8 +30,10 @@ set -euo pipefail
 BINARY="${1:?usage: sign.sh <path-to-binary> [bundle-identifier]}"
 [[ -f "$BINARY" ]] || { echo "sign.sh: no such file: $BINARY" >&2; exit 1; }
 
-IDENTITY_NAME="maru-kakao-relay"
-BUNDLE_ID="${2:-com.maru.kakao-relay}"
+SERVICE_ID="$(cat "$(dirname "${BASH_SOURCE[0]}")/service-id")"
+[[ -n "$SERVICE_ID" ]] || { echo "service ID is undecided; signing is disabled" >&2; exit 78; }
+BUNDLE_ID="${2:-$SERVICE_ID}"
+IDENTITY_NAME="$SERVICE_ID"
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 log()  { printf '\033[1;34m[sign]\033[0m %s\n' "$*"; }
@@ -49,7 +51,7 @@ identity_hashes() {
 }
 # The certificate hash the installed relay binary was signed with, if any.
 installed_cert_hash() {
-  local installed="$HOME/.maru-kakao-relay/bin/maru-kakao-relay"
+  local installed="$HOME/.agent-kakao-relay/bin/agent-kakao-relay"
   [[ -x "$installed" ]] || return 0
   codesign -d -r- "$installed" 2>/dev/null \
     | sed -n 's/.*certificate root = H"\([0-9a-fA-F]*\)".*/\1/p' | tr 'a-f' 'A-F' | head -1
@@ -75,7 +77,7 @@ if [[ -n "$IDENTITY_HASH" ]]; then
 else
   log "no '$IDENTITY_NAME' codesigning identity found; creating one, one time only"
 
-  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/maru-kakao-relay-sign.XXXXXX")"
+  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-kakao-relay-sign.XXXXXX")"
   chmod 700 "$WORKDIR"
   cleanup() {
     # Best-effort overwrite-then-unlink of the private key material. On SSDs
@@ -89,7 +91,7 @@ else
   openssl req -x509 -newkey rsa:2048 \
     -keyout "$WORKDIR/key.pem" -out "$WORKDIR/cert.pem" \
     -days 3650 -nodes \
-    -subj "/CN=$IDENTITY_NAME/O=STAIxBWLB" \
+    -subj "/CN=$IDENTITY_NAME" \
     -addext "extendedKeyUsage=codeSigning" \
     -addext "keyUsage=digitalSignature"
 

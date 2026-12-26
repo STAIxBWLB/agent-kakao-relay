@@ -1,4 +1,4 @@
-<ESC>[1;34m maru-kakao-relay Repair senders<ESC>[0m
+<ESC>[1;34m agent-kakao-relay Repair senders<ESC>[0m
   <ESC>[90mdry run, nothing is moved<ESC>[0m
 
 <ESC>[1;35m▸ Summary<ESC>[0m
@@ -12,6 +12,6 @@
   <ESC>[90m- <ESC>[0m keep  messages/room-a/2026-08-17/d.json (sender: 1 11:20 AM)
 
 <ESC>[1;35m▸ Next step<ESC>[0m
-    <ESC>[36m→  maru-kakao-relay repair-senders --apply --plan 0123456789ab --root \<ESC>[0m
+    <ESC>[36m→  agent-kakao-relay repair-senders --apply --plan 0123456789ab --root \<ESC>[0m
        <ESC>[36m/Users/me/bus --quarantine \<ESC>[0m
        <ESC>[36m/Users/me/bus/quarantine/repair-senders-2026-08-18T090000+0900<ESC>[0m

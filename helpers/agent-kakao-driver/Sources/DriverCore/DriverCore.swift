@@ -1,6 +1,6 @@
 // The decisions the driver takes before any input, as pure functions over
 // plain snapshots. The AX shell in
-// Sources/maru-kakao-driver reads the snapshots and acts on the answer;
+// Sources/agent-kakao-driver reads the snapshots and acts on the answer;
 // nothing here touches the accessibility API, so `swift test` covers it.
 
 import CryptoKit

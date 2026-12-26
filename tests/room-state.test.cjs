@@ -448,7 +448,7 @@ test('a shared slug calls for one room scan and keeps the English refusal', asyn
 
 test('permission card lists causes without pointing back to itself', () => {
   const { page, get } = roomPage();
-  const detail = 'maru-kakao-driver is not granted Accessibility';
+  const detail = 'agent-kakao-driver is not granted Accessibility';
   const guard = 'chats-tab guard: execution error: System Events (-1743)';
   page.updateTccAlert({ kakao: { detail }, errors: [guard] });
   const text = get('tcc-alert-detail').textContent;

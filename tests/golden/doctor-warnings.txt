@@ -1,16 +1,16 @@
- maru-kakao-relay Doctor
+ agent-kakao-relay Doctor
 
 ▸ Attention (1)
   ⚠  Rooms: 0 managed rooms
     →  Add a room in the web UI, or under chats in the config
 
 ▸ Checks
-  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Config: /Users/me/.agent-kakao-relay/config.yaml
   ✓  Sync root: /Users/me/bus (writable)
   ⚠  Rooms: needs attention
   ✓  Automation: System Events granted (85 processes visible)
   ✓  Driver: Accessibility granted,
-     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+     /Users/me/.agent-kakao-relay/bin/agent-kakao-driver
   -  File collection: off in the config
   ?  KakaoTalk: running unknown, main window
 

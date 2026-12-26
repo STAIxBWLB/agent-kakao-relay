@@ -19,13 +19,13 @@ node --test tests/room-state.test.cjs tests/dashboard.test.cjs
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets -- --test-threads=1
-swift test --package-path helpers/maru-kakao-driver --jobs 2
+swift test --package-path helpers/agent-kakao-driver --jobs 2
 ```
 
 None of them needs KakaoTalk. With the command line tools only, `swift test` may not find the testing plugin. Add its folder:
 
 ```bash
-swift test --package-path helpers/maru-kakao-driver --jobs 2 \
+swift test --package-path helpers/agent-kakao-driver --jobs 2 \
   -Xswiftc -plugin-path \
   -Xswiftc "$(xcode-select -p)/usr/lib/swift/host/plugins/testing"
 ```

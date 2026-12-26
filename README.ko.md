@@ -8,7 +8,7 @@
 >
 > **개발 초기라 아직 일반 사용에 맞지 않습니다.** 배포판이 없습니다. 로컬 제어 화면의 보안([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4))과 설치와 제거 안내([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7))가 끝나지 않았습니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
 
-실행 파일 이름은 아직 `maru-kakao-relay`(서비스와 명령줄, Rust)와 `maru-kakao-driver`(카카오톡을 조작하는 부분, Swift)입니다. [#3](https://github.com/STAIxBWLB/agent-kakao-relay/issues/3)에서 `agent-kakao-relay`와 `agent-kakao-driver`로 바꿉니다.
+Rust 서비스와 CLI는 `agent-kakao-relay`, Swift 손쉬운 사용 드라이버는 `agent-kakao-driver`로 빌드합니다.
 
 ## 하는 일
 
@@ -62,8 +62,8 @@
 
 ```text
 카카오톡 창
-  -> maru-kakao-driver      창의 글자, 위치, 표시를 읽음
-  -> maru-kakao-relay       보낸 사람, 시각, 본문, 첨부를 찾음
+  -> agent-kakao-driver      창의 글자, 위치, 표시를 읽음
+  -> agent-kakao-relay       보낸 사람, 시각, 본문, 첨부를 찾음
   -> <sync_root>/messages/  메시지마다 JSON 파일 하나
 ```
 
@@ -77,9 +77,11 @@
 | `<sync_root>/status/` | `relay.json`(60초마다 갱신하는 동작 신호)과 `last-cycle.json`(마지막 수집 결과) |
 | `<sync_root>/outbox/` | 보내기 요청(`pending/`)과 결과(`done/`). 본문이 들어 있습니다. |
 | `files.download_dir` | 카카오톡이 저장한 파일 |
-| `~/.maru-kakao-relay/` | `config.yaml`, 실행 파일(`bin/`), 로그, 읽기 기록, 진단 자료가 든 `state/` |
+| `~/.agent-kakao-relay/` | `config.yaml`, 실행 파일(`bin/`), 로그, 읽기 기록, 진단 자료가 든 `state/` |
 
-`state/`에는 로그, 중복 확인 기록, 읽기·실패 이력, 진단 스냅샷과 구조 덤프가 있습니다. 파일 이름만으로 방을 알아볼 수도 있습니다. 복구 중에는 `send-inflight/`에 발신 본문이, `room-rename.json`에 UI 토큰을 포함한 전체 설정이 남을 수 있습니다. 복구 명령은 사본을 `<sync_root>/quarantine/`이나 `--quarantine`으로 지정한 별도 폴더로 옮길 수 있습니다.
+`state/`에는 로그, 중복 확인 기록, 읽기·실패 이력, 진단 스냅샷과 구조 덤프가 있습니다. 파일 이름만으로 방을 알아볼 수도 있습니다. 복구 중에는 `send-inflight/`에 발신 본문이, `room-rename.json`에 UI 토큰을 포함한 전체 설정이 남을 수 있습니다.
+
+복구 계획을 적용하면 목록에 있는 원본 파일이 `<sync_root>/quarantine/`이나 `--quarantine`으로 지정한 폴더로 이동합니다. 원래 경로에는 파일이 남지 않습니다.
 
 ### 기록 제거
 
@@ -93,56 +95,23 @@
 git clone https://github.com/STAIxBWLB/agent-kakao-relay
 cd agent-kakao-relay
 cargo build --release
-helpers/maru-kakao-driver/build.sh --no-install
+helpers/agent-kakao-driver/build.sh --no-install
 ```
 
-`target/release/maru-kakao-relay`와 `helpers/maru-kakao-driver/target/maru-kakao-driver`가 만들어집니다. 테스트 명령은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있으며 카카오톡이 없어도 됩니다.
+`target/release/agent-kakao-relay`와 `helpers/agent-kakao-driver/target/agent-kakao-driver`가 만들어집니다. 테스트 명령은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있으며 카카오톡이 없어도 됩니다.
 
-## 실행해 보기
+## 설치 상태
 
-정식 설치 방법은 아직 없습니다. 아래 순서는 개발자용입니다.
+**이 릴레이를 시작하기 전에** 이전 릴레이를 중지하고 자동 재시작을 끄거나, `~/.agent-kakao-relay/config.yaml`에서 `sync_root`를 별도 폴더로 지정하세요. 두 버전 모두 기본 데이터 폴더는 `~/kakao-relay-data`이지만 `send-queue.lock`은 각자의 상태 폴더에 따로 둡니다. 두 릴레이가 같은 발신함을 처리하면 같은 요청이 두 번 전송될 수 있습니다.
 
-1. **처음 실행하기 전에** 설정 파일을 만듭니다. 예시를 복사해 예시 방을 지우고 내 방을 넣으세요. 나와의 채팅으로 시작하는 것이 좋습니다.
+이 버전은 `~/.agent-kakao-relay/`에 설정, 실행 파일과 상태를 별도로 두며 이전 설치본의 데이터를 가져오지 않습니다. 릴레이는 실행 파일과 같은 폴더, `~/.agent-kakao-relay/bin`, 검색 경로 순으로 `agent-kakao-driver`를 찾습니다. 설치 스크립트는 `~/.local/bin/akakao`를 릴레이의 심볼릭 링크로 만들며 이미 있는 다른 명령을 덮어쓰지 않습니다.
 
-   ```bash
-   mkdir -p ~/.maru-kakao-relay/bin
-   install -m 600 config.example.yaml ~/.maru-kakao-relay/config.yaml
-   ```
-
-2. 두 실행 파일을 같은 폴더에 둡니다.
-
-   ```bash
-   cp target/release/maru-kakao-relay ~/.maru-kakao-relay/bin/
-   cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
-   ```
-
-3. 서명합니다. macOS는 손쉬운 사용 권한을 서명에 연결하므로, 서명하지 않고 다시 빌드하면 권한이 사라집니다. `deploy/sign.sh`는 처음 실행할 때 로그인 키체인에 자체 서명 인증서를 만듭니다. macOS가 접근 권한을 요청하면 `codesign`과 새로 만든 릴레이 키가 표시되는지 확인하세요. 스크립트는 다른 키의 권한을 변경하지 않습니다.
-
-   ```bash
-   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
-   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-driver com.maru.kakao-relay.driver
-   ```
-
-4. 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 두 프로그램을 허용하고, 자동화에서 `maru-kakao-relay`가 System Events를 제어하도록 허용한 뒤 점검합니다. `doctor`는 권한 요청 창을 띄울 수 있고, 카카오톡이 꺼져 있으면 실행합니다.
-
-   ```bash
-   ~/.maru-kakao-relay/bin/maru-kakao-relay doctor
-   ```
-
-5. 터미널에서 실행하고 <http://127.0.0.1:8787>을 엽니다. Ctrl-C로 멈춥니다.
-
-   ```bash
-   ~/.maru-kakao-relay/bin/maru-kakao-relay
-   ```
-
-`maru-kakao-relay install`은 로그인할 때 자동으로 실행되도록 LaunchAgent 파일을 만듭니다. 바로 불러오지는 않고, 불러오는 명령을 알려 줍니다. `deploy/setup.sh`는 모든 단계를 한 번에 하고 **서비스를 바로 시작합니다**. 내 설정 파일이 이미 있을 때만 쓰세요.
-
-제거하려면 서비스를 불러온 경우 먼저 내리고(`launchctl bootout gui/$(id -u)/com.maru.kakao-relay`), `~/Library/LaunchAgents/com.maru.kakao-relay.plist`, `~/.maru-kakao-relay/`, 데이터 폴더를 지운 뒤 손쉬운 사용 목록에서 두 프로그램을 빼세요.
+`deploy/service-id`의 서비스 식별자는 미정입니다. 설치 스크립트, 서명, LaunchAgent 등록은 시스템을 변경하기 전에 중단됩니다. 오프라인 점검에는 `target/release/agent-kakao-relay help` 또는 `target/release/agent-kakao-relay doctor --config-only`를 사용하세요. 일반 `doctor`는 카카오톡을 실행하거나 권한 요청 창을 띄울 수 있습니다.
 
 ## 설정
 
-설정 파일은 `~/.maru-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](config.example.yaml)에 있습니다.
-기존 설정 파일은 `chmod 600 ~/.maru-kakao-relay/config.yaml`로 권한을 제한해 UI 토큰을 보호하세요. 파일을 읽을 때는 권한이 바뀌지 않습니다.
+설정 파일은 `~/.agent-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](config.example.yaml)에 있습니다.
+기존 설정 파일은 `chmod 600 ~/.agent-kakao-relay/config.yaml`로 권한을 제한해 UI 토큰을 보호하세요. 파일을 읽을 때는 권한이 바뀌지 않습니다.
 
 | 항목 | 기본값 | 뜻 |
 | --- | --- | --- |
@@ -168,8 +137,8 @@ helpers/maru-kakao-driver/build.sh --no-install
 
 | 명령 | 하는 일 |
 | --- | --- |
-| `maru-kakao-relay` | 서비스와 웹 화면 실행 |
-| `install` | LaunchAgent 파일 만들기 |
+| `agent-kakao-relay` | 서비스와 웹 화면 실행 |
+| `install` | 서비스 식별자가 설정된 경우 LaunchAgent 파일 만들기 |
 | `pause`, `resume` | 예약 수집과 보내기를 멈추고 다시 시작합니다. 일시 정지 중에도 웹 화면에서 수동 수집을 실행하면 메시지가 읽음 처리될 수 있습니다. |
 | `status [--json]` | 수집이 되고 있는지 표시 |
 | `rooms add TITLE` | 정확한 제목으로 방 등록 |
@@ -180,7 +149,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 | `repair-messages`, `repair-senders`, `repair-engines` | 이전 버전이 남긴 중복 기록과 잘못된 기록 찾기 |
 | `help <command>` | 자세한 설명 |
 
-`config.yaml`을 편집한 뒤 `maru-kakao-relay doctor --config-only`를 실행하면 수집 대상 방 수, 수집 주기 방식, 실제 적용할 읽기 한도를 확인할 수 있습니다. 설정이 유효하면 종료 코드 0, 파일이 없거나 읽을 수 없거나 설정이 잘못됐으면 1, 명령 인자가 잘못됐으면 2를 반환합니다. 권한 요청 창을 띄우거나 방과 포트를 확인하지 않으며, 보류 중인 방 이름 변경도 처리하지 않습니다.
+`config.yaml`을 편집한 뒤 `agent-kakao-relay doctor --config-only`를 실행하면 수집 대상 방 수, 수집 주기 방식, 실제 적용할 읽기 한도를 확인할 수 있습니다. 설정이 유효하면 종료 코드 0, 파일이 없거나 읽을 수 없거나 설정이 잘못됐으면 1, 명령 인자가 잘못됐으면 2를 반환합니다. 권한 요청 창을 띄우거나 방과 포트를 확인하지 않으며, 보류 중인 방 이름 변경도 처리하지 않습니다.
 
 릴레이는 시작할 때 보류 중인 방 이름 변경을 복구한 뒤 설정을 읽거나 새로 만듭니다. 웹 화면용 포트가 이미 사용 중이면 데이터 폴더를 만들거나 수집과 보내기를 시작하기 전에 종료합니다.
 
@@ -205,7 +174,7 @@ helpers/maru-kakao-driver/build.sh --no-install
     "sent_at": "2026-03-02T19:30:00+09:00",
     "sent_at_estimated": false,
     "captured_at": "2026-03-03T03:00:41+09:00",
-    "engine": "maru-kakao-driver",
+    "engine": "agent-kakao-driver",
     "attachments": []
   }
 }
@@ -215,6 +184,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 - `sent_at`은 분 단위입니다. `sent_at_estimated`가 `true`이면 날짜나 시각을 추정한 것이므로 확인된 값으로 쓰지 마세요.
 - `attachments`에는 `{"type": "photo" | "file", "name": ..., "path": null}`이 들어갑니다. 파일이 저장된 경로는 `media/captured.jsonl`에 있습니다.
 - `text_truncated: true`는 긴 메시지를 열지 못했을 때만 나옵니다. 이때 `text`는 500자 미리보기입니다.
+- 새 네이티브 메시지는 `agent-kakao-driver`를 사용합니다. 기존 `maru-kakao-driver` 메시지도 수집, 오프라인 복구, 정리 명령에서 읽을 수 있습니다. 메시지 ID와 `kakao-msg/v1`, `kakao-send/v1`은 그대로 유지합니다.
 - `id`는 방, 분, 보낸 사람, 본문으로 만듭니다. 같은 분에 온 똑같은 메시지는 서로 다른 id를 받습니다.
 
 중복 확인 기록을 저장하지 못하면 다음 수집 때 기존 메시지 파일을 확인합니다. 시각을 추정한 메시지는 날짜별 폴더를 살펴 전체 ID를 비교합니다. 저장할 위치에 다른 메시지가 있으면 파일을 그대로 두고 충돌을 로그에 남깁니다.
@@ -253,7 +223,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 
 처리가 끝나면 파일을 `outbox/done/<id>.json`으로 옮기고 `"result": {"ok": true, "error": null, "sent_at": "..."}`를 덧붙입니다. 제목은 정확히 한 방과 일치해야 합니다. 첫 시도가 이미 전달됐을 수 있으므로, 실패했거나 확인하지 못한 보내기는 다시 시도하지 않습니다. 새 `id`로 다시 보내기 전에 대화를 직접 확인하세요.
 
-요청은 1 MiB 이하의 일반 JSON 파일로 만드세요. 더 큰 요청은 거부하고 실패 기록에 본문을 복사하지 않습니다. 같은 로컬 상태 폴더를 쓰는 릴레이 중 한 프로세스만 전송 대기열을 처리할 수 있습니다. 동기화한 대기열 하나당 한 대의 Mac에서만 보내기를 켜세요.
+요청은 1 MiB 이하의 일반 JSON 파일로 만드세요. 더 큰 요청은 거부하고 실패 기록에 본문을 복사하지 않습니다. 대기열 잠금은 같은 로컬 상태 폴더를 쓰는 프로세스 사이에서만 작동합니다. 같은 Mac에서도 발신함 하나당 릴레이 하나에서만 보내기를 켜세요.
 
 요청에 `result`를 넣지 마세요. 값이 `null`이어도 거절합니다. 거절 결과를 로컬에 기록한 뒤 `done/`에 쓰지 못하면 다음 회차에 발송 없이 거절 결과를 복구합니다. 두 곳 모두 쓸 수 없으면 거절 기록이 남지 않아 다음 회차에 요청을 다시 평가할 수 있습니다. 이때는 릴레이를 일시 정지하고 대기 중인 요청을 확인한 뒤 쓰기 권한을 복구하세요.
 
@@ -263,7 +233,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 
 ## 문제 해결
 
-먼저 `maru-kakao-relay status`와 `maru-kakao-relay doctor`를 실행하세요. 로그는 `~/.maru-kakao-relay/state/relay.log`에 있습니다.
+먼저 `agent-kakao-relay status`와 `agent-kakao-relay doctor`를 실행하세요. 로그는 `~/.agent-kakao-relay/state/relay.log`에 있습니다.
 
 다음 세 기준은 설정을 다시 읽어도 동일하게 적용됩니다.
 
@@ -273,7 +243,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 
 | 증상 | 할 일 |
 | --- | --- |
-| 다시 빌드한 뒤 손쉬운 사용 권한이 없음 | 새 실행 파일을 `deploy/sign.sh`로 서명하세요. 그래도 안 되면 손쉬운 사용 목록에서 지우고 다시 추가하세요. |
+| 다시 빌드한 뒤 손쉬운 사용 권한이 없음 | 서명 없이 다시 빌드하면 권한이 사라질 수 있습니다. 서비스 식별자가 정해질 때까지 서명은 비활성화됩니다. |
 | 아무것도 수집되지 않음 | 카카오톡 로그인, 화면 잠금, 일시 정지 상태를 확인하세요. |
 | `[SEARCH_MISS]` | 제목이 정확히 같은 방이 없습니다. 띄어쓰기, 이모지, 문장 부호를 비교하고, 방 이름이 바뀌었으면 `rooms rename`을 쓰세요. |
 | `[AMBIGUOUS]` | 제목이 같은 방이 둘입니다. `kind`를 지정하거나 카카오톡에서 한쪽 이름을 바꾸세요. |

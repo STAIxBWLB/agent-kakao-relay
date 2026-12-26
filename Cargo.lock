@@ -3,6 +3,25 @@
 version = 4
 
 [[package]]
+name = "agent-kakao-relay"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "staix-cli-output",
+ "tempfile",
+ "terminal_size",
+ "thiserror",
+ "tokio",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -412,25 +431,6 @@ name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
-
-[[package]]
-name = "maru-kakao-relay"
-version = "0.2.0"
-dependencies = [
- "axum",
- "chrono",
- "rustix",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "staix-cli-output",
- "tempfile",
- "terminal_size",
- "thiserror",
- "tokio",
- "unicode-normalization",
-]
 
 [[package]]
 name = "matchit"

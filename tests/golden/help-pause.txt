@@ -1,7 +1,7 @@
- maru-kakao-relay Help: pause
+ agent-kakao-relay Help: pause
 
 ▸ Usage
-  maru-kakao-relay pause
+  agent-kakao-relay pause
 
 ▸ Description
   Stops scheduled collection and sending. The daemon checks the flag within a
@@ -14,4 +14,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay pause
+  agent-kakao-relay pause

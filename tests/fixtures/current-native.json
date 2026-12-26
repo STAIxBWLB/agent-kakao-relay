@@ -1,0 +1,18 @@
+{
+  "schema": "kakao-msg/v1",
+  "provider": "kakao",
+  "kind": "message",
+  "message": {
+    "id": "sha256:ec5fe7676b3029be4c012487ed5d6bda77da453717e05bec8205117f612e3299",
+    "chat": "Sample Buddy",
+    "room_slug": "sample-buddy",
+    "sender": "Robin",
+    "is_me": false,
+    "text": "Last part",
+    "sent_at": "2026-09-10T16:15:00+09:00",
+    "sent_at_estimated": false,
+    "captured_at": "2026-09-10T17:00:00+09:00",
+    "engine": "agent-kakao-driver",
+    "attachments": []
+  }
+}

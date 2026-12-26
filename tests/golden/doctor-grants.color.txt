@@ -1,4 +1,4 @@
-<ESC>[1;34m maru-kakao-relay Doctor<ESC>[0m
+<ESC>[1;34m agent-kakao-relay Doctor<ESC>[0m
 
 <ESC>[1;35m▸ Attention<ESC>[0m<ESC>[90m (3)<ESC>[0m
   <ESC>[1;31m✗ <ESC>[0m Sync root: cannot create /Users/me/bus/status: Permission denied
@@ -6,15 +6,16 @@
        free space, or set sync_root in the config to another folder
   <ESC>[1;31m✗ <ESC>[0m Automation: System Events did not answer: osascript exceeded 60s (TCC
      prompt not answered in time?)
-    <ESC>[36m→ <ESC>[0m System Settings > Privacy & Security > Automation: allow maru-kakao-relay
-       to control System Events; if it is allowed already, run doctor again
+    <ESC>[36m→ <ESC>[0m System Settings > Privacy & Security > Automation: allow
+       agent-kakao-relay to control System Events; if it is allowed already, run
+       doctor again
   <ESC>[1;31m✗ <ESC>[0m Driver: Accessibility is not granted to
-     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+     /Users/me/.agent-kakao-relay/bin/agent-kakao-driver
     <ESC>[36m→ <ESC>[0m System Settings > Privacy & Security > Accessibility: turn on
-       maru-kakao-driver, or remove it and add it again if it is on
+       agent-kakao-driver, or remove it and add it again if it is on
 
 <ESC>[1;35m▸ Checks<ESC>[0m
-  <ESC>[1;32m✓ <ESC>[0m Config: /Users/me/.maru-kakao-relay/config.yaml
+  <ESC>[1;32m✓ <ESC>[0m Config: /Users/me/.agent-kakao-relay/config.yaml
   <ESC>[1;31m✗ <ESC>[0m Sync root: failed
   <ESC>[1;32m✓ <ESC>[0m Rooms: 12 managed rooms
   <ESC>[1;31m✗ <ESC>[0m Automation: failed

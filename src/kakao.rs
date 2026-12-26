@@ -1,5 +1,5 @@
 //! The relay's KakaoTalk client: every KakaoTalk interaction (status, chats,
-//! open + read, send) goes through the signed `maru-kakao-driver`, plus the
+//! open + read, send) goes through the signed `agent-kakao-driver`, plus the
 //! pure parsers and the `kakao-msg/v1` envelope builder. There is no other
 //! reader: the kmsg engine, its fallback and compare mode were removed, and
 //! `resolve` fails without the driver.
@@ -310,7 +310,7 @@ fn classify_output(detail: &str) -> Option<KakaoError> {
 /// `files::run_driver` gave or a reply without text. Only two outcomes are
 /// certain to have left no window open: `[REFUSED]` (refused before any
 /// input) and `[EXPAND_MISMATCH]` (the dialog was seen and seen closed),
-/// each the driver's tag right after the `maru-kakao-driver expand: `
+/// each the driver's tag right after the `agent-kakao-driver expand: `
 /// prefix. Everything else (`[DIALOG_LEFT_OPEN]`, `[EXPAND_UNCERTAIN]`, a
 /// timeout, a crash, a spawn or I/O failure, a reply that does not parse,
 /// any other tag or none) is `DialogLeftOpen`, which blocks the cycle; the
@@ -341,7 +341,13 @@ fn expand_failure(err: &str) -> KakaoError {
 /// duplicate pairing; nothing writes it any more.
 pub const ENGINE_KMSG: &str = "kmsg";
 /// Envelope `engine` value for a read that came from the native driver.
-pub const ENGINE_NATIVE: &str = "maru-kakao-driver";
+pub const ENGINE_NATIVE: &str = crate::files::DRIVER_NAME;
+pub(crate) const LEGACY_ENGINE_NATIVE: &str = "maru-kakao-driver";
+
+/// The first native capture bounds recovery, even across a driver rename.
+pub(crate) fn is_native_engine(engine: &str) -> bool {
+    matches!(engine, ENGINE_NATIVE | LEGACY_ENGINE_NATIVE)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadOutput {
@@ -436,7 +442,7 @@ pub struct DriverStatus {
     pub snapshot: Option<String>,
 }
 
-/// `maru-kakao-driver status`, saving any snapshot under `snapshot_dir`.
+/// `agent-kakao-driver status`, saving any snapshot under `snapshot_dir`.
 pub fn driver_status(driver: &Path, snapshot_dir: &Path) -> Result<DriverStatus, String> {
     let dir = snapshot_dir.to_string_lossy();
     let raw = crate::files::run_driver(
@@ -1026,7 +1032,7 @@ impl KakaoClient {
         &self.driver
     }
 
-    /// One `maru-kakao-driver chats` pass over the main window's chat list,
+    /// One `agent-kakao-driver chats` pass over the main window's chat list,
     /// extracted into a [`crate::rooms::JoinedScan`] with `last_activity`
     /// included. One snapshot needs no cross-pass
     /// alignment work. Also the cycle-start pass that marks ambiguous rooms.
@@ -1041,7 +1047,7 @@ impl KakaoClient {
         crate::native::extract_chats(&dump, crate::rooms::today_kst())
     }
 
-    /// Read a room: `maru-kakao-driver open <chat>` to bring the room's
+    /// Read a room: `agent-kakao-driver open <chat>` to bring the room's
     /// window up, then `read` to dump its transcript, extracted into a
     /// `ReadOutput`. `keep_window` leaves the window open for
     /// the file-capture pass.
@@ -1372,7 +1378,7 @@ mod tests {
         assert_eq!(msg["room_slug"], "garden-club");
         assert_eq!(msg["sender"], "테스터C");
         assert_eq!(msg["is_me"], false);
-        assert_eq!(msg["engine"], "maru-kakao-driver");
+        assert_eq!(msg["engine"], "agent-kakao-driver");
         assert!(msg["sent_at"].as_str().unwrap().ends_with("+09:00"));
         assert!(msg["captured_at"].as_str().unwrap().ends_with("+09:00"));
         let attachments = msg["attachments"].as_array().unwrap();
@@ -1871,13 +1877,13 @@ mod tests {
     fn a_missing_or_ungranted_driver_blocks_the_cycle() {
         // There is no other reader left to stand in, so both block.
         for (status, reason) in [
-            (None, "maru-kakao-driver not installed"),
+            (None, "agent-kakao-driver not installed"),
             (
                 Some(Ok(DriverStatus {
                     granted: false,
                     ..Default::default()
                 })),
-                "maru-kakao-driver is not granted Accessibility",
+                "agent-kakao-driver is not granted Accessibility",
             ),
         ] {
             let probe = kakao_probe(status.clone());
@@ -1890,7 +1896,7 @@ mod tests {
     #[test]
     fn a_driver_without_a_status_command_and_null_fields_never_block() {
         let probe = kakao_probe(Some(Err(
-            "maru-kakao-driver status: unknown command \"status\"; expected rows, press-save, close or check".to_string(),
+            "agent-kakao-driver status: unknown command \"status\"; expected rows, press-save, close or check".to_string(),
         )));
         assert_eq!(probe.ready, None);
         assert!(probe.block.is_none());
@@ -1937,14 +1943,14 @@ esac
 "#,
             dump = dump.display()
         );
-        write_script(&dir.join("maru-kakao-driver"), &body)
+        write_script(&dir.join("agent-kakao-driver"), &body)
     }
 
     /// A driver whose `open` fails the way a window that never appears does.
     #[cfg(unix)]
     fn failing_driver(dir: &Path) -> PathBuf {
         write_script(
-            &dir.join("maru-kakao-driver"),
+            &dir.join("agent-kakao-driver"),
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n\
              printf '{\"error\":\"[WINDOW_NOT_READY] chat window for Exact Room did not open\"}\\n'\nexit 1\n",
         )
@@ -1967,7 +1973,7 @@ esac
     fn expand_passes_the_reads_row_and_fingerprint_and_no_text() {
         let temp = tempfile::tempdir().unwrap();
         let driver = write_script(
-            &temp.path().join("maru-kakao-driver"),
+            &temp.path().join("agent-kakao-driver"),
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.reply\"\ngrep -q '\"error\"' \"$0.reply\" && exit 1\nexit 0\n",
         );
         std::fs::write(
@@ -2009,20 +2015,20 @@ esac
     fn only_a_refusal_or_a_mismatch_leaves_no_window_open() {
         let step = "close any KakaoTalk window titled 'Window'";
         let table: &[(&str, &str)] = &[
-            ("maru-kakao-driver expand: [REFUSED] the room's rows changed since the read ('Sample Room')", "refused"),
-            ("maru-kakao-driver expand: [REFUSED] expand needs <room> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX", "refused"),
-            ("maru-kakao-driver expand: [EXPAND_MISMATCH] the dialog's text does not start with the preview; it was closed and nothing is returned ('Sample Room'); the relay files the preview", "failed"),
-            ("maru-kakao-driver expand: [DIALOG_LEFT_OPEN] the long message's window (titled 'Window') was not seen gone within 1 s of pressing its close button ('Sample Room'): close any KakaoTalk window titled 'Window'; the relay blocks collection until no KakaoTalk dialog is open", "open"),
-            ("maru-kakao-driver expand: [EXPAND_UNCERTAIN] the long message's window was not seen within 2 s of the press (a window read failed); nothing more was pressed, and a window may still open ('Sample Room'): close any KakaoTalk window titled 'Window'; the relay blocks collection until no KakaoTalk dialog is open", "open"),
-            ("maru-kakao-driver expand: [TIMEOUT] no reply within 30s", "open"),
-            ("maru-kakao-driver expand: No such file or directory (os error 2)", "open"),
-            ("maru-kakao-driver expand: maru-kakao-driver exited with signal: 11 (SIGSEGV)", "open"),
-            ("maru-kakao-driver expand: Fatal error: Index out of range", "open"),
-            ("maru-kakao-driver expand: [NOT_FRONTMOST] KakaoTalk is not frontmost", "open"),
-            ("maru-kakao-driver expand: [SOMETHING_NEW] x", "open"),
-            ("maru-kakao-driver expand: no text in its reply (11 bytes)", "open"),
+            ("agent-kakao-driver expand: [REFUSED] the room's rows changed since the read ('Sample Room')", "refused"),
+            ("agent-kakao-driver expand: [REFUSED] expand needs <room> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX", "refused"),
+            ("agent-kakao-driver expand: [EXPAND_MISMATCH] the dialog's text does not start with the preview; it was closed and nothing is returned ('Sample Room'); the relay files the preview", "failed"),
+            ("agent-kakao-driver expand: [DIALOG_LEFT_OPEN] the long message's window (titled 'Window') was not seen gone within 1 s of pressing its close button ('Sample Room'): close any KakaoTalk window titled 'Window'; the relay blocks collection until no KakaoTalk dialog is open", "open"),
+            ("agent-kakao-driver expand: [EXPAND_UNCERTAIN] the long message's window was not seen within 2 s of the press (a window read failed); nothing more was pressed, and a window may still open ('Sample Room'): close any KakaoTalk window titled 'Window'; the relay blocks collection until no KakaoTalk dialog is open", "open"),
+            ("agent-kakao-driver expand: [TIMEOUT] no reply within 30s", "open"),
+            ("agent-kakao-driver expand: No such file or directory (os error 2)", "open"),
+            ("agent-kakao-driver expand: agent-kakao-driver exited with signal: 11 (SIGSEGV)", "open"),
+            ("agent-kakao-driver expand: Fatal error: Index out of range", "open"),
+            ("agent-kakao-driver expand: [NOT_FRONTMOST] KakaoTalk is not frontmost", "open"),
+            ("agent-kakao-driver expand: [SOMETHING_NEW] x", "open"),
+            ("agent-kakao-driver expand: no text in its reply (11 bytes)", "open"),
             // A tag inside a room title is not the driver's tag.
-            ("maru-kakao-driver expand: no window ('[REFUSED] Room')", "open"),
+            ("agent-kakao-driver expand: no window ('[REFUSED] Room')", "open"),
         ];
         for (err, want) in table {
             let got = expand_failure(err);
@@ -2153,7 +2159,7 @@ esac
             stale = stale.display(),
             dump = dump.display()
         );
-        write_script(&dir.join("maru-kakao-driver"), &body)
+        write_script(&dir.join("agent-kakao-driver"), &body)
     }
 
     /// The stale-dump guard: the intermittent
@@ -2224,7 +2230,7 @@ esac
         .unwrap();
         // The first open is the one before the stale read takes the marker.
         let driver = write_script(
-            &dir.join("maru-kakao-driver"),
+            &dir.join("agent-kakao-driver"),
             &format!(
                 r#"#!/bin/sh
 case "$1" in
@@ -2297,7 +2303,7 @@ esac
 "#,
             stale.display()
         );
-        let driver = write_script(&temp.path().join("maru-kakao-driver"), &body);
+        let driver = write_script(&temp.path().join("agent-kakao-driver"), &body);
         let mut client = KakaoClient::new(driver);
         client.stale_retry_delay = Duration::ZERO;
 
@@ -2345,7 +2351,7 @@ esac
     fn a_read_failure_keeps_the_scan_of_the_open_before_it() {
         let temp = tempfile::tempdir().unwrap();
         let driver = write_script(
-            &temp.path().join("maru-kakao-driver"),
+            &temp.path().join("agent-kakao-driver"),
             r#"#!/bin/sh
 case "$1" in
   open) printf '{"ok":true,"title":"%s","opened":true,"scan_ms":19000}\n' "$2" ;;
@@ -2385,7 +2391,7 @@ esac
         )
         .unwrap();
         let driver = write_script(
-            &dir.join("maru-kakao-driver"),
+            &dir.join("agent-kakao-driver"),
             &format!(
                 r#"#!/bin/sh
 case "$1" in
@@ -2409,7 +2415,7 @@ esac
             err.to_string().contains(
                 "stale dump (1 rows, 0 of 1 viewport rows readable, framed 1, populated 1, \
                  dead 0, ready false, waited 4000 ms, after open scan 30000 ms); \
-                 retry failed: maru-kakao-driver open: [REFUSED]"
+                 retry failed: agent-kakao-driver open: [REFUSED]"
             ),
             "{err}"
         );
@@ -2492,7 +2498,7 @@ esac
             reply = reply_path.display(),
             dump = dump.display()
         );
-        write_script(&dir.join("maru-kakao-driver"), &body)
+        write_script(&dir.join("agent-kakao-driver"), &body)
     }
 
     /// `open`'s strategy is carried for the poller to log; an
@@ -2689,7 +2695,7 @@ esac
     fn an_open_cut_off_at_its_bound_is_final() {
         let temp = tempfile::tempdir().unwrap();
         let driver = write_script(
-            &temp.path().join("maru-kakao-driver"),
+            &temp.path().join("agent-kakao-driver"),
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\nexec sleep 5\n",
         );
         let mut client = KakaoClient::new(driver.clone());
@@ -2745,7 +2751,7 @@ esac
         let dump = temp.path().join("dump.json");
         std::fs::write(&dump, NATIVE_DUMP).unwrap();
         let driver = write_script(
-            &temp.path().join("maru-kakao-driver"),
+            &temp.path().join("agent-kakao-driver"),
             &format!(
                 r#"#!/bin/sh
 start=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
@@ -2817,7 +2823,7 @@ esac
 "#,
             dump = dump.display()
         );
-        write_script(&dir.join("maru-kakao-driver"), &body)
+        write_script(&dir.join("agent-kakao-driver"), &body)
     }
 
     /// The native path answers `chats` with one dump: one pass, argv
@@ -2857,7 +2863,7 @@ esac
     fn a_chats_failure_surfaces_as_an_error() {
         let temp = tempfile::tempdir().unwrap();
         let failing = write_script(
-            &temp.path().join("maru-kakao-driver"),
+            &temp.path().join("agent-kakao-driver"),
             "#!/bin/sh\nprintf '{\"error\":\"[DRIVER_DOWN] no chat list\"}\\n'\nexit 1\n",
         );
         let client = KakaoClient::new(failing);

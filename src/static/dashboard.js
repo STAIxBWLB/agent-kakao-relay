@@ -13,7 +13,7 @@
     renamePending: "이름 변경이 저장됐지만 수집과 전송이 중단됐습니다. 저장소 접근 권한을 복구하고 릴레이를 재시작해 변경을 완료하세요. 완료 전에는 config.yaml을 수정하지 마세요.",
     tcc: "카카오톡 자동화 권한 필요",
     access: "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에 다음 파일을 추가하세요.",
-    automation: "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 maru-kakao-relay의 System Events 제어를 허용하세요.",
+    automation: "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 agent-kakao-relay의 System Events 제어를 허용하세요.",
     signing: "고정된 인증서로 서명하지 않으면 다시 빌드할 때마다 권한이 필요합니다. 서명 방법은 다음 파일을 참고하세요.",
     repeated: "계속 실패하는 대화방",
     lastCycle: "최근 수집 결과 (한국 시간)",
@@ -224,7 +224,7 @@
       invalid_priority: '우선순위는 높음, 보통, 낮음 중에서 선택하세요.',
       file_confirmation_pending: '카카오톡에서 파일 저장 여부를 먼저 선택하세요.',
       registry_inconsistent: '설정과 관리 목록이 다릅니다. 관리 목록을 복구하세요.',
-      driver_unavailable: '도우미를 찾을 수 없습니다. maru-kakao-driver를 설치하거나 릴레이를 다시 배포하세요.',
+      driver_unavailable: '도우미를 찾을 수 없습니다. agent-kakao-driver를 설치하거나 릴레이를 다시 배포하세요.',
       window_unavailable: '대화방 목록을 열 수 없습니다. 카카오톡을 확인하세요.',
       ambiguous_room: '같은 이름의 방이 있습니다. 유형을 지정하거나 이름을 바꾸세요.',
       stale_read: '이전 대화 내용이 남아 있습니다. 카카오톡 창을 확인하세요.',
@@ -261,17 +261,17 @@
     const text = raw.replace(/^\d{4}-\d\d-\d\dT\S+ /, '')
       .replace(/^[45]\d\d /, '').replace(/^send failed: /, '');
     if (/^files .*: \d+ file\(s\) failed to capture$/.test(text)) return ko.captureFailed;
-    const payload = text.replace(/^(?:read failed for |files ).*: (?=maru-kakao-driver |driver refused: |the driver |\[)/, '');
+    const payload = text.replace(/^(?:read failed for |files ).*: (?=(?:agent|maru)-kakao-driver |driver refused: |the driver |\[)/, '');
     const driver = payload.replace(/^(?:driver refused|the driver failed|the driver could not focus KakaoTalk): /, '')
-      .replace(/^maru-kakao-driver [a-z-]+: /, '');
+      .replace(/^(?:agent|maru)-kakao-driver [a-z-]+: /, '');
     const tag = driver.match(/^(?:\[([A-Z][A-Z0-9_]+)\]|([a-zA-Z]+_[a-zA-Z0-9_]+)\b)/);
     const code = tag && (tag[1] || tag[2]);
     if (code && Object.hasOwn(ko.causes, code.toLowerCase())) return causeText(code);
-    if (/^maru-kakao-driver is not granted Accessibility/.test(text)) return ko.accessDenied;
+    if (/^(?:agent|maru)-kakao-driver is not granted Accessibility/.test(text)) return ko.accessDenied;
     if (/^KakaoTalk is locked/.test(text)) return ko.unlock;
     if (/^KakaoTalk shows its login form/.test(text)) return ko.signIn;
     if (/^(KakaoTalk is not running|running, |launched, )/.test(text)) return ko.openKakao;
-    if (/^maru-kakao-driver not installed/.test(text)) return ko.causes.driver_unavailable;
+    if (/^(?:agent|maru)-kakao-driver not installed/.test(text)) return ko.causes.driver_unavailable;
     if (text.startsWith('chats-tab guard') && text.includes('[DIALOG_OPEN]')) return causeText('DIALOG_OPEN');
     if (/^chats-tab guard/.test(text)) return /-1743|assistive access|signal: 9/.test(text) ? ko.automationDenied : ko.openKakao;
     if (text === 'send test blocked: send.enabled is false') return ko.testDisabled;

@@ -1,17 +1,17 @@
- maru-kakao-relay Doctor
+ agent-kakao-relay Doctor
 
 ▸ Attention (1)
-  ✗  KakaoTalk: blocks collection: maru-kakao-driver status timed out
+  ✗  KakaoTalk: blocks collection: agent-kakao-driver status timed out
     →  Open KakaoTalk on this Mac and run doctor again; if it still fails,
-       rebuild the driver with helpers/maru-kakao-driver/build.sh
+       rebuild the driver with helpers/agent-kakao-driver/build.sh
 
 ▸ Checks
-  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Config: /Users/me/.agent-kakao-relay/config.yaml
   ✓  Sync root: /Users/me/bus (writable)
   ✓  Rooms: 12 managed rooms
   ✓  Automation: System Events granted (85 processes visible)
   ✓  Driver: Accessibility granted,
-     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+     /Users/me/.agent-kakao-relay/bin/agent-kakao-driver
   ✓  File collection: on
   ✗  KakaoTalk: failed
 

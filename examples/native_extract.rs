@@ -1,6 +1,6 @@
-//! Dev tool: run the native extractor on a saved `maru-kakao-driver read` dump.
+//! Dev tool: run the native extractor on a saved `agent-kakao-driver read` dump.
 //! `cargo run --example native_extract -- <dump.json> [limit]`
-use maru_kakao_relay::native::{extract_messages, parse_dump};
+use agent_kakao_relay::native::{extract_messages, parse_dump};
 
 fn main() {
     let mut args = std::env::args().skip(1);
