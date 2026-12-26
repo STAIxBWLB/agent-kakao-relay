@@ -745,12 +745,14 @@ fn send_one(
         );
     };
 
-    // Rail 2: exactly one room in a fresh chats scan, not an ambiguous title.
+    // Match the title grouping used by rooms::by_title. Keep the original
+    // request title for the driver and the archived record.
+    let wanted = crate::rooms::nfc(&chat);
     let resolved = match fresh {
         Err(error) => Err(format!(
             "chat '{chat}' cannot be re-resolved: the fresh chats scan failed ({error}); never guessing"
         )),
-        Ok(rooms) => match rooms.iter().find(|(name, _)| name == &chat) {
+        Ok(rooms) => match rooms.iter().find(|(name, _)| crate::rooms::nfc(name) == wanted) {
             None => Err(format!(
                 "chat '{chat}' not found in the fresh chats scan; never guessing"
             )),
@@ -1005,6 +1007,54 @@ mod tests {
     fn future_now() -> SystemTime {
         // Well past any file mtime created during the test.
         SystemTime::now() + Duration::from_secs(3600)
+    }
+
+    #[test]
+    fn queued_send_requires_one_canonical_title_match_and_preserves_the_request() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let nfc = "가든 모임";
+        let nfd: String = nfc.nfd().collect();
+        assert_ne!(nfc, nfd);
+        for (configured, scanned) in [(nfc, nfd.as_str()), (nfd.as_str(), nfc)] {
+            let mut fx = Fixture::new(true);
+            fx.config.chats[0].name = configured.into();
+            let sender = MockSender::new();
+            let send = |id, titles: &[&str]| {
+                let rows: Vec<_> = titles
+                    .iter()
+                    .enumerate()
+                    .map(|(index, title)| {
+                        serde_json::json!({"index": index, "items": [
+                            {"role":"AXStaticText","value":title},
+                            {"role":"AXStaticText","value":"Sep 15"}
+                        ]})
+                    })
+                    .collect();
+                let dump = serde_json::json!({"rows":rows}).to_string();
+                let (client, _) = send_rig(fx._tmp.path(), SENT, &dump);
+                let fresh = fresh_rooms(&client, &fx.config, &fx.state_dir);
+                let path = fx.write_pending(id, &valid_request(id, configured));
+                process_one(
+                    &fx.config,
+                    &fx.sync_root,
+                    &path,
+                    &fresh,
+                    &sender,
+                    &fx.state_dir,
+                    future_now(),
+                )
+            };
+            assert_eq!(send("single", &[scanned]), QueueOutcome::Sent);
+            assert_eq!(sender.texts.lock().unwrap()[0].0, configured);
+            assert_eq!(fx.done("single").unwrap()["chat"], configured);
+
+            let missing = send("missing", &["다른 모임"]);
+            assert!(matches!(missing, QueueOutcome::Failed(why) if why.contains("not found")));
+            let collision = send("collision", &[scanned, configured]);
+            assert!(matches!(collision, QueueOutcome::Failed(why) if why.contains("ambiguous")));
+            assert_eq!(sender.texts.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
