@@ -1,5 +1,5 @@
-# maru-kakao-relay configuration
-# Location: ~/.maru-kakao-relay/config.yaml
+# agent-kakao-relay configuration
+# Location: ~/.agent-kakao-relay/config.yaml
 # All paths support ~ expansion.
 
 kakao:
@@ -103,8 +103,9 @@ files:
   # Accepted but unused: the pass lists every loaded transcript row once
   # and no longer pages.
   max_pages: 5
-  # Accessibility backend: auto (the native maru-kakao-driver when installed,
-  # else disabled), maru-kakao-driver (or its legacy alias axhelper).
+  # Accessibility backend: auto (the native agent-kakao-driver when installed,
+  # else disabled), agent-kakao-driver (legacy settings maru-kakao-driver and
+  # axhelper also select the current binary).
   # system-events disables file UI collection: it cannot detect Save dialogs.
   helper: auto
   # Wall-clock budget for one room's file pass, in seconds (0 disables it).

@@ -1,7 +1,7 @@
- maru-kakao-relay Help: resume
+ agent-kakao-relay Help: resume
 
 ▸ Usage
-  maru-kakao-relay resume
+  agent-kakao-relay resume
 
 ▸ Description
   Clears the pause flag. The daemon reads the change within a second.
@@ -12,4 +12,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay resume
+  agent-kakao-relay resume

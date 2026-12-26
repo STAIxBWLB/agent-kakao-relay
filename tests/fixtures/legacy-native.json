@@ -1,0 +1,18 @@
+{
+  "schema": "kakao-msg/v1",
+  "provider": "kakao",
+  "kind": "message",
+  "message": {
+    "id": "sha256:f7532b93084fcc10e6063309f32aaae3070a3c879754c870ac9cf01c9d5bbaad",
+    "chat": "Sample Buddy",
+    "room_slug": "sample-buddy",
+    "sender": "Robin",
+    "is_me": false,
+    "text": "First part",
+    "sent_at": "2026-09-10T16:15:00+09:00",
+    "sent_at_estimated": false,
+    "captured_at": "2026-09-10T17:00:00+09:00",
+    "engine": "maru-kakao-driver",
+    "attachments": []
+  }
+}

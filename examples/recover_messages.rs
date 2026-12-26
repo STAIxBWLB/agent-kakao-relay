@@ -1,5 +1,5 @@
 //! One-time offline recovery. Preview unless --apply is explicit.
-use maru_kakao_relay::{
+use agent_kakao_relay::{
     config,
     recover::{self, Report},
     state,

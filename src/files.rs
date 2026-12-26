@@ -78,9 +78,9 @@ pub const AWAITING_CONFIRMATION: &str = "confirmation";
 pub const AWAITING_PRESS_UNKNOWN: &str = "press-result-unknown";
 /// The driver's refusal while the room's window has a dialog on it.
 const DIALOG_OPEN: &str = "a dialog is open on the room's window";
-/// Native accessibility driver (`helpers/maru-kakao-driver`), looked up by
+/// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
-pub const DRIVER_NAME: &str = "maru-kakao-driver";
+pub const DRIVER_NAME: &str = "agent-kakao-driver";
 /// Marks a driver call the relay cut off at its time bound.
 pub const DRIVER_TIMEOUT: &str = "[TIMEOUT]";
 /// The same binary's earlier name. Still accepted as a
@@ -1099,7 +1099,7 @@ pub fn recent_files(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(format!(
-                "cannot read files.json: {err}; check permissions on ~/.maru-kakao-relay/state"
+                "cannot read files.json: {err}; check permissions on ~/.agent-kakao-relay/state"
             ));
         }
     }
@@ -1794,14 +1794,14 @@ impl RoomFileUi for SystemEventsUi<'_> {
     }
 }
 
-/// Native accessibility implementation: one `maru-kakao-driver` process per
+/// Native accessibility implementation: one `agent-kakao-driver` process per
 /// call.
 ///
 /// `SystemEventsUi` reaches every element through its own Apple event, which
 /// measured at over four minutes for a ~40-row table; the
 /// driver does the same walk through `AXUIElementCopyAttributeValue` and
-/// finishes in seconds. See `helpers/maru-kakao-driver`
-/// (`Sources/maru-kakao-driver/main.swift`).
+/// finishes in seconds. See `helpers/agent-kakao-driver`
+/// (`Sources/agent-kakao-driver/main.swift`).
 pub struct AxHelperUi {
     pub binary: PathBuf,
     /// `press-save --snapshot-dir`: where the driver saves a redacted
@@ -2058,7 +2058,7 @@ fn driver_dirs() -> Vec<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .into_iter()
-        .chain([crate::config::home_dir().join(".maru-kakao-relay/bin")])
+        .chain([crate::config::config_dir().join("bin")])
         .collect()
 }
 
@@ -2076,8 +2076,8 @@ fn find_driver(dirs: &[PathBuf]) -> Option<PathBuf> {
     driver_named(DRIVER_NAME, dirs)
 }
 
-/// The driver to run: `maru-kakao-driver` next to the relay, in
-/// `~/.maru-kakao-relay/bin` or on PATH. An ungranted one is run anyway: its
+/// The driver to run: `agent-kakao-driver` next to the relay, in
+/// `~/.agent-kakao-relay/bin` or on PATH. An ungranted one is run anyway: its
 /// `status` reports the missing grant, and every other command fails with it.
 pub fn driver_path() -> Option<PathBuf> {
     find_driver(&driver_dirs())
@@ -2097,13 +2097,15 @@ fn resolve_file_backend(cfg: &FilesConfig, driver: Option<PathBuf>) -> FileUiBac
     };
     match cfg.helper.trim().to_ascii_lowercase().as_str() {
         "system-events" => FileUiBackend::Disabled(
-            "files: System Events cannot detect Save dialogs; file UI collection disabled (no Save presses or window closes); use files.helper: auto with maru-kakao-driver".into()
+            "files: System Events cannot detect Save dialogs; file UI collection disabled (no Save presses or window closes); use files.helper: auto with agent-kakao-driver".into()
         ),
         LEGACY_DRIVER_NAME => {
             warn_legacy_helper_alias_once();
             driver.map_or_else(missing, FileUiBackend::AxHelper)
         }
-        "auto" | "" | DRIVER_NAME => driver.map_or_else(missing, FileUiBackend::AxHelper),
+        "auto" | "" | DRIVER_NAME | crate::kakao::LEGACY_ENGINE_NATIVE => {
+            driver.map_or_else(missing, FileUiBackend::AxHelper)
+        }
         other => FileUiBackend::Disabled(format!(
             "files.helper {other:?} is not supported; file UI collection disabled (no Save presses or window closes)"
         )),
@@ -5439,11 +5441,11 @@ pub(crate) mod tests {
     fn capture_room_ends_the_pass_on_a_scroll_refusal_but_not_on_a_scroll_failure() {
         let cases = [
             (
-                "maru-kakao-driver scroll-bottom: [REFUSED] 2 windows have the room's title ('방')",
+                "agent-kakao-driver scroll-bottom: [REFUSED] 2 windows have the room's title ('방')",
                 &["scroll"][..],
             ),
             (
-                "maru-kakao-driver scroll-bottom: the transcript has no vertical scroll bar",
+                "agent-kakao-driver scroll-bottom: the transcript has no vertical scroll bar",
                 &["scroll", "list", "save:0"][..],
             ),
         ];
@@ -6497,7 +6499,13 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
 
     #[test]
     fn missing_driver_disables_every_driver_alias() {
-        for alias in ["auto", "", DRIVER_NAME, LEGACY_DRIVER_NAME] {
+        for alias in [
+            "auto",
+            "",
+            DRIVER_NAME,
+            LEGACY_DRIVER_NAME,
+            "maru-kakao-driver",
+        ] {
             let cfg = FilesConfig {
                 helper: alias.into(),
                 ..FilesConfig::default()
@@ -6505,7 +6513,7 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
             match resolve_file_backend(&cfg, None) {
                 FileUiBackend::Disabled(reason) => {
                     assert!(
-                        reason.contains("no maru-kakao-driver binary found"),
+                        reason.contains("no agent-kakao-driver binary found"),
                         "{reason}"
                     );
                     assert!(
@@ -6597,10 +6605,16 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
     }
 
     #[test]
-    fn files_helper_accepts_both_driver_names() {
+    fn files_helper_accepts_current_and_legacy_driver_names() {
         // Whether a driver is installed on this machine decides which arm
         // comes back; what must never happen is the "unknown value" arm.
-        for alias in ["auto", "", DRIVER_NAME, LEGACY_DRIVER_NAME] {
+        for alias in [
+            "auto",
+            "",
+            DRIVER_NAME,
+            LEGACY_DRIVER_NAME,
+            "maru-kakao-driver",
+        ] {
             let cfg = FilesConfig {
                 helper: alias.to_string(),
                 ..FilesConfig::default()

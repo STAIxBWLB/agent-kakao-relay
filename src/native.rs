@@ -1,4 +1,4 @@
-//! Message extraction from the `maru-kakao-driver read` dump.
+//! Message extraction from the `agent-kakao-driver read` dump.
 //!
 //! The Swift helper stays a dumb, fast AX dump; every recognition rule
 //! lives here so it can be unit-tested against `fixtures/native/*.json`
@@ -789,7 +789,7 @@ fn non_decreasing(anchor: Option<u32>, current: Option<u32>) -> bool {
 // ---------------------------------------------------------------------------
 // Extraction
 
-/// Turn one `maru-kakao-driver read` dump into the `ReadOutput` the relay already
+/// Turn one `agent-kakao-driver read` dump into the `ReadOutput` the relay already
 /// consumes, keeping the last `limit` messages in transcript order.
 pub fn extract_messages(dump: &ReadDump, limit: u32) -> ReadOutput {
     extract_at(dump, limit, crate::rooms::today_kst())
@@ -849,7 +849,7 @@ pub fn row_kind(items: &[DumpItem]) -> Option<RoomKind> {
     )
 }
 
-/// One `maru-kakao-driver chats` dump into the single-pass scan the room list is
+/// One `agent-kakao-driver chats` dump into the single-pass scan the room list is
 /// built from. One snapshot needs no cross-pass
 /// alignment checks and cannot reorder, so this builds the [`JoinedScan`]
 /// directly — a monotonic recency check would reject the pinned room at the

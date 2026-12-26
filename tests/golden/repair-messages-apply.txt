@@ -1,4 +1,4 @@
- maru-kakao-relay Repair messages
+ agent-kakao-relay Repair messages
   moves the listed records
 
 ▸ Summary

@@ -1,7 +1,7 @@
- maru-kakao-relay Help: rooms
+ agent-kakao-relay Help: rooms
 
 ▸ Usage
-  maru-kakao-relay rooms add TITLE | disable TITLE | rename OLD NEW
+  agent-kakao-relay rooms add TITLE | disable TITLE | rename OLD NEW
 
 ▸ Description
   Quote titles that contain spaces. Add and rename validate the exact title in
@@ -14,4 +14,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay rooms rename "Old title" "New title"
+  agent-kakao-relay rooms rename "Old title" "New title"

@@ -1,4 +1,4 @@
- maru-kakao-relay Status
+ agent-kakao-relay Status
   daemon state unknown, heartbeat in 3h, /Users/me/bus
 
 ▸ Attention (1)

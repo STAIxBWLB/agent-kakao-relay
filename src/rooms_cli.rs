@@ -42,8 +42,8 @@ fn refused(value: &Value) -> Problem {
             Some("finish_file_confirmation_then_retry") => "Answer the file save dialog in KakaoTalk, then retry",
             Some("review_and_repair_registry") => "Review and repair the room registry in the web UI room list before retrying",
             Some("scan_room_list_then_retry") => "Scan the room list once in the web UI and retry the rename. If the slug is invalid or still shared, check rooms/rooms.json and renamed_slugs in config.yaml",
-            Some("install_driver") => "Install maru-kakao-driver or redeploy the relay before retrying",
-            Some("review_kakao_and_permissions") if value["code"] == "driver_unavailable" => "Install maru-kakao-driver or redeploy the relay before retrying",
+            Some("install_driver") => "Install agent-kakao-driver or redeploy the relay before retrying",
+            Some("review_kakao_and_permissions") if value["code"] == "driver_unavailable" => "Install agent-kakao-driver or redeploy the relay before retrying",
             Some("review_kakao_and_permissions") => "Check KakaoTalk and the relay's Accessibility and Automation permissions before retrying",
             Some("review_exact_name_kind_and_kakao") if value["code"] == "permission_or_accessibility" => "Check Accessibility and Automation permissions before retrying",
             _ => "Review the room settings and the reported cause in the relay",
@@ -141,7 +141,7 @@ fn request(config: &Config, suffix: &str, payload: Option<Value>) -> Result<Valu
 }
 
 fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Result<(), Problem> {
-    let name = maru_kakao_relay::rooms::nfc(name.trim());
+    let name = agent_kakao_relay::rooms::nfc(name.trim());
     if action == "add" {
         let result = request(config, "/add", Some(json!({"name":name})))?;
         if result["registration"]["status"] == "already_registered" {
@@ -150,7 +150,7 @@ fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Resul
                     && r["managed"] == false
                     && r["name"]
                         .as_str()
-                        .is_some_and(|s| maru_kakao_relay::rooms::nfc(s) == name)
+                        .is_some_and(|s| agent_kakao_relay::rooms::nfc(s) == name)
             });
             if disabled {
                 output::line("Room already registered. Collection is off. Search for the room in the web UI, enable management and save the settings to resume collection.");
@@ -171,7 +171,7 @@ fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Resul
             r["configured"] == true
                 && r["name"]
                     .as_str()
-                    .is_some_and(|s| maru_kakao_relay::rooms::nfc(s) == name)
+                    .is_some_and(|s| agent_kakao_relay::rooms::nfc(s) == name)
         })
         .ok_or("Unknown registered room")?;
     let revision = &current["revision"];
@@ -307,7 +307,7 @@ mod tests {
             ("install_driver", "rename_refused"),
         ] {
             let problem = refused(&json!({"action":action, "code":code, "message":"Refused"}));
-            assert!(problem.next.contains("Install maru-kakao-driver"));
+            assert!(problem.next.contains("Install agent-kakao-driver"));
         }
     }
 

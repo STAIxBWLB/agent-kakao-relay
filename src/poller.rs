@@ -1,4 +1,4 @@
-//! Poll loop: read managed rooms through the `maru-kakao-driver`, dedupe,
+//! Poll loop: read managed rooms through the `agent-kakao-driver`, dedupe,
 //! and write one `kakao-msg/v1` envelope file per new message onto the sync
 //! bus.
 
@@ -272,11 +272,12 @@ pub struct CycleReport {
 /// Run one poll cycle. Per-room errors are recorded and skipped, never
 /// fatal. The pause flag is checked before and between rooms. The caller is
 /// responsible for writing the heartbeat afterwards.
-/// Set `MARU_KAKAO_RELAY_NO_UI=1` to skip every System Events / driver call
+/// Set `AGENT_KAKAO_RELAY_NO_UI=1` to skip every System Events / driver call
 /// in a cycle (the e2e tests set it so `cargo test` on the relay's own Mac
 /// never drives the live KakaoTalk or races the daemon's automation lock).
 fn ui_disabled() -> bool {
-    std::env::var_os("MARU_KAKAO_RELAY_NO_UI").is_some()
+    std::env::var_os("AGENT_KAKAO_RELAY_NO_UI").is_some()
+        || std::env::var_os("MARU_KAKAO_RELAY_NO_UI").is_some()
 }
 
 /// Retries a failing `guard` up to `GUARD_ATTEMPTS` times, `retry_delay`
@@ -2598,7 +2599,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dump_path = tmp.path().join("dump.json");
         std::fs::write(&dump_path, DUMP).unwrap();
-        let driver = tmp.path().join("maru-kakao-driver");
+        let driver = tmp.path().join("agent-kakao-driver");
         std::fs::write(
             &driver,
             format!(
@@ -2852,7 +2853,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dump = dir.join("dump.json");
         std::fs::write(&dump, include_str!("../fixtures/native/one-to-one-en.json")).unwrap();
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         std::fs::write(
             &driver,
             format!(
@@ -3103,7 +3104,7 @@ esac
             None,
         );
         assert!(!report.collection_blocked);
-        let args = driver_args(&dir.join("maru-kakao-driver"));
+        let args = driver_args(&dir.join("agent-kakao-driver"));
         let buddy_read = args
             .iter()
             .find(|line| line.starts_with("read Sample Buddy "))
@@ -3639,7 +3640,7 @@ esac
         assert_eq!(
             log_count(
                 dir,
-                "read failed for Sample Buddy: driver refused: maru-kakao-driver open: [AMBIGUOUS]"
+                "read failed for Sample Buddy: driver refused: agent-kakao-driver open: [AMBIGUOUS]"
             ),
             1
         );
@@ -3971,7 +3972,7 @@ esac
 
         // A pre-claim resolve failure is another state: logged once, and it
         // keeps doubling the same backoff.
-        let error = "maru-kakao-driver not installed";
+        let error = "agent-kakao-driver not installed";
         for expected in [480, 900] {
             let delay = blocked_before_cycle(error, &mut backoff, dir, &mut runtime);
             assert_eq!(delay, Duration::from_secs(expected));
@@ -4043,7 +4044,7 @@ esac
         let error =
             kakao::KakaoError::MissingBinary(format!("{} not installed", kakao::ENGINE_NATIVE))
                 .to_string();
-        assert_eq!(error, "maru-kakao-driver not installed");
+        assert_eq!(error, "agent-kakao-driver not installed");
         let mut backoff = BlockBackoff::default();
         let mut runtime = RuntimeInfo::default();
         for expected in [60, 120, 240] {
@@ -4114,9 +4115,9 @@ esac
             ),
             (
                 r#"{"error":"cannot read the KakaoTalk windows"}"#,
-                "maru-kakao-driver status: cannot read the KakaoTalk windows",
+                "agent-kakao-driver status: cannot read the KakaoTalk windows",
             ),
-            ("not json", "maru-kakao-driver status: bad reply"),
+            ("not json", "agent-kakao-driver status: bad reply"),
             (
                 r#"{"ok":true,"granted":true,"running":true,"main_window":true,"chat_ui":false,"locked":true}"#,
                 "KakaoTalk is locked",
@@ -4127,7 +4128,7 @@ esac
             ),
             (
                 r#"{"ok":true,"granted":false}"#,
-                "maru-kakao-driver is not granted Accessibility",
+                "agent-kakao-driver is not granted Accessibility",
             ),
         ];
         for (reply, reason) in cases {
@@ -4566,7 +4567,7 @@ esac
             (
                 r#"{"error":"unknown command \"status\"; expected rows, press-save, scroll-bottom, page-up, close, close-strays, tab, press-chats, open, read, chats or check"}"#,
                 null.clone(),
-                "maru-kakao-driver has no status command; update it",
+                "agent-kakao-driver has no status command; update it",
             ),
             (
                 r#"{"ok":true,"granted":true,"running":true,"launched":false,"main_window":false,"chat_ui":null,"logged_in":null,"locked":null,"snapshot":null}"#,
@@ -5150,7 +5151,7 @@ esac
 
         fn close_window(&self, room: &str) -> Result<(), String> {
             Err(format!(
-                "maru-kakao-driver close: [REFUSED] a dialog is open on the room's window \
+                "agent-kakao-driver close: [REFUSED] a dialog is open on the room's window \
                  ('{room}')"
             ))
         }
@@ -5262,7 +5263,7 @@ esac
         let dir = tmp.path();
         let (config, client, _) = dialog_rig(dir, &[BUDDY]);
         let refusal = format!(
-            "maru-kakao-driver press-save: [REFUSED] a dialog is open on the room's window \
+            "agent-kakao-driver press-save: [REFUSED] a dialog is open on the room's window \
              ('{BUDDY}')"
         );
 
@@ -5283,7 +5284,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, _) = dialog_rig(dir, &[BUDDY, PAL]);
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         set_open_reply(
             &driver,
             BUDDY,
@@ -5329,7 +5330,7 @@ esac
         let (config, client, _) = dialog_rig(dir, &[BUDDY]);
 
         let refusal = format!(
-            "maru-kakao-driver scroll-bottom: [REFUSED] 2 windows have the room's title ('{BUDDY}')"
+            "agent-kakao-driver scroll-bottom: [REFUSED] 2 windows have the room's title ('{BUDDY}')"
         );
         let (calls, room, _) = dialog_cycle(dir, &config, &client, Some(refusal), None);
 
@@ -5390,7 +5391,7 @@ esac
         )
         .unwrap();
         set_chats_reply_at(dir, &[(RETRY_ROOM, "Sep 15")]);
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         std::fs::write(
             &driver,
             format!(
@@ -7797,7 +7798,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, downloads) = dialog_rig(dir, &["Quiet"]);
-        let driver = dir.join("maru-kakao-driver");
+        let driver = dir.join("agent-kakao-driver");
         seed_last_read(dir);
         seed_pending(dir, "lost.pdf", 4);
         let undated = || {
@@ -7991,7 +7992,7 @@ esac
         assert_eq!(
             log_count(
                 dir,
-                "expand Sample Long Notes: row 1: driver refused: maru-kakao-driver expand: [REFUSED] 0 buttons"
+                "expand Sample Long Notes: row 1: driver refused: agent-kakao-driver expand: [REFUSED] 0 buttons"
             ),
             1
         );
@@ -8125,7 +8126,7 @@ esac
         let block = runtime.block_logged.clone().unwrap();
         assert!(
             block.starts_with(
-                "expand Sample Long Notes: maru-kakao-driver expand: [DIALOG_LEFT_OPEN] "
+                "expand Sample Long Notes: agent-kakao-driver expand: [DIALOG_LEFT_OPEN] "
             ),
             "{block}"
         );

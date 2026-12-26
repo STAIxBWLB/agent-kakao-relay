@@ -1,7 +1,7 @@
- maru-kakao-relay Help: repair-engines
+ agent-kakao-relay Help: repair-engines
 
 ▸ Usage
-  maru-kakao-relay repair-engines [--apply [--plan <id>]] [--root <dir>]
+  agent-kakao-relay repair-engines [--apply [--plan <id>]] [--root <dir>]
   [--quarantine <dir>]
 
 ▸ Description
@@ -18,4 +18,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay repair-engines --root ~/bus
+  agent-kakao-relay repair-engines --root ~/bus

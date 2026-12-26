@@ -1,9 +1,9 @@
- maru-kakao-relay Doctor
+ agent-kakao-relay Doctor
 
 ▸ Attention (1)
-  ✗  Config: cannot parse /Users/me/.maru-kakao-relay/config.yaml: bad
+  ✗  Config: cannot parse /Users/me/.agent-kakao-relay/config.yaml: bad
      indentation
-    →  Fix ~/.maru-kakao-relay/config.yaml
+    →  Fix ~/.agent-kakao-relay/config.yaml
 
 ▸ Checks
   ✗  Config: failed
@@ -12,7 +12,7 @@
   ?  File collection: not checked, the config did not load
   ✓  Automation: System Events granted (85 processes visible)
   ✓  Driver: Accessibility granted,
-     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+     /Users/me/.agent-kakao-relay/bin/agent-kakao-driver
   ✓  KakaoTalk: ready, running, chat UI
 
 ✗ 1 failed  ? 3 unknown  ✓ 3 ok

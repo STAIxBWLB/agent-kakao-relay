@@ -3,7 +3,7 @@ use staix_cli_output::cell_width;
 use std::{fs, path::Path, process::Command};
 
 fn cli(home: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-kakao-relay"));
     cmd.env_clear()
         .env("HOME", home)
         .env("LANG", "ko_KR.UTF-8")
@@ -13,14 +13,14 @@ fn cli(home: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-const HEARTBEAT: &str = r#"{"state":"running","heartbeat_at":"2026-12-01T08:15:00+09:00","last_cycle_finished":null,"next_run_at":"2026-12-02T03:00:00+09:00","rooms":[],"extra":{"count":7}}"#;
+const HEARTBEAT: &str = r#"{"state":"running","heartbeat_at":"2026-12-01T08:15:00+09:00","last_cycle_finished":null,"next_run_at":"2026-12-02T03:00:00+09:00","rooms":[{"slug":"first","engine":"maru-kakao-driver"},{"slug":"second","engine":"agent-kakao-driver"}],"extra":{"count":7}}"#;
 
 fn setup() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
-    fs::create_dir(root.join(".maru-kakao-relay")).unwrap();
+    fs::create_dir(root.join(".agent-kakao-relay")).unwrap();
     fs::write(
-        root.join(".maru-kakao-relay/config.yaml"),
+        root.join(".agent-kakao-relay/config.yaml"),
         "sync_root: ~/bus\n",
     )
     .unwrap();
@@ -122,20 +122,20 @@ fn failures_and_usage_use_stderr() {
         assert_eq!(out.status.code(), Some(code));
         assert!(out.stdout.is_empty());
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.starts_with("maru-kakao-relay: "), "{err}");
+        assert!(err.starts_with("agent-kakao-relay: "), "{err}");
         assert!(
             err.contains(if code == 2 { "Usage:" } else { "→" }),
             "{err}"
         );
     }
-    assert!(!home.path().join(".maru-kakao-relay/state/paused").exists());
+    assert!(!home.path().join(".agent-kakao-relay/state/paused").exists());
 }
 
 #[test]
 fn missing_heartbeat_keeps_the_relative_path_copyable_under_a_long_sync_root() {
     let home = setup();
     fs::write(
-        home.path().join(".maru-kakao-relay/config.yaml"),
+        home.path().join(".agent-kakao-relay/config.yaml"),
         format!("sync_root: ~/{}\n", "long-directory/".repeat(10)),
     )
     .unwrap();
@@ -181,7 +181,7 @@ fn missing_or_malformed_heartbeat_never_leaks_into_json() {
 // Make a desktop probe visible in the home snapshot, even if it fails.
 fn trap_desktop_probes(home: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    for name in ["osascript", "open", "maru-kakao-driver"] {
+    for name in ["osascript", "open", "agent-kakao-driver"] {
         let trap = home.join(name);
         fs::write(&trap, "#!/bin/sh\n: > \"$HOME/probe-called\"\nexit 1\n").unwrap();
         fs::set_permissions(&trap, PermissionsExt::from_mode(0o700)).unwrap();
@@ -189,10 +189,53 @@ fn trap_desktop_probes(home: &Path) {
 }
 
 #[test]
+fn relocated_relay_resolves_the_installed_driver_without_a_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = setup();
+    let bin = home.path().join(".agent-kakao-relay/bin");
+    fs::create_dir(&bin).unwrap();
+    let relay = bin.join("agent-kakao-relay");
+    fs::copy(env!("CARGO_BIN_EXE_agent-kakao-relay"), &relay).unwrap();
+    let executable = |file: &Path, script: &str| {
+        fs::write(file, script).unwrap();
+        fs::set_permissions(file, PermissionsExt::from_mode(0o700)).unwrap();
+    };
+    executable(&home.path().join("osascript"), "#!/bin/sh\necho Finder\n");
+    executable(
+        &bin.join("agent-kakao-driver"),
+        r#"#!/bin/sh
+echo "$1" >> "$HOME/calls"
+case "$1" in
+  check) echo '{"trusted":true}' ;;
+  status) echo '{"granted":true,"running":true,"main_window":true,"chat_ui":true,"logged_in":true,"locked":false}' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let result = Command::new(&relay)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", home.path())
+        .current_dir(home.path())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(home.path().join("calls")).unwrap(),
+        "check\nstatus\n",
+        "{result:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("agent-kakao-driver"),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn offline_doctor_checks_the_saved_config_without_probes_or_writes() {
     let home = tempfile::tempdir().unwrap();
     trap_desktop_probes(home.path());
-    let dir = home.path().join(".maru-kakao-relay");
+    let dir = home.path().join(".agent-kakao-relay");
     let file = dir.join("config.yaml");
     let check = |code, expected: &str| {
         let before = contents(home.path());
@@ -273,7 +316,7 @@ schedule: {time: '06:00'}
 #[test]
 fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".maru-kakao-relay");
+    let dir = home.path().join(".agent-kakao-relay");
     trap_desktop_probes(home.path());
     fs::create_dir(&dir).unwrap();
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -288,7 +331,7 @@ fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
     for paused in [false, true] {
         let state = dir.join("state");
         if paused {
-            maru_kakao_relay::state::set_paused(&state, true).unwrap();
+            agent_kakao_relay::state::set_paused(&state, true).unwrap();
         }
         let before = contents(home.path());
         let out = cli(home.path(), &[])
@@ -337,7 +380,7 @@ fn help_after_any_command_has_no_side_effect() {
         }
         let args = ["--root", "x", command, "--help"];
         assert_eq!(run(&mut cli(home.path(), &args)), topic);
-        assert!(topic.contains(&format!("maru-kakao-relay {command}")));
+        assert!(topic.contains(&format!("agent-kakao-relay {command}")));
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
@@ -357,11 +400,11 @@ fn extra_arguments_are_refused_before_anything_runs() {
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         let err = String::from_utf8(out.stderr).unwrap();
-        let first = format!("maru-kakao-relay: {command}: unexpected argument: extra\n");
+        let first = format!("agent-kakao-relay: {command}: unexpected argument: extra\n");
         assert!(err.starts_with(&first), "{err}");
-        assert!(err.contains(&format!("Usage: maru-kakao-relay {command}")));
+        assert!(err.contains(&format!("Usage: agent-kakao-relay {command}")));
         assert!(err.ends_with(&format!(
-            "Run 'maru-kakao-relay help {command}' for details.\n"
+            "Run 'agent-kakao-relay help {command}' for details.\n"
         )));
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
@@ -371,19 +414,36 @@ fn extra_arguments_are_refused_before_anything_runs() {
 fn install_and_pause_say_whether_anything_changed() {
     let home = tempfile::tempdir().unwrap();
     let go = |command: &str| run(&mut cli(home.path(), &[command]));
-    let first = go("install");
-    assert!(first.contains("Wrote") && !first.contains("replaced"));
-    // Which commands depends on this machine's launchd (tests in service.rs).
-    assert!(first.contains("launchctl "), "{first}");
-    assert!(go("install").contains("replaced the existing one"));
+    let legacy = home
+        .path()
+        .join("Library/LaunchAgents/com.maru.kakao-relay.plist");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "original").unwrap();
+    if agent_kakao_relay::cli_views::service_id().is_empty() {
+        let before = contents(home.path());
+        let out = cli(home.path(), &["install"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no service ID"));
+        assert_eq!(contents(home.path()), before);
+    } else {
+        let first = go("install");
+        assert!(first.contains("Wrote") && !first.contains("replaced"));
+        assert!(first.contains("launchctl "), "{first}");
+        assert!(go("install").contains("replaced the existing one"));
+    }
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "original");
+    let legacy_flag = home.path().join(".maru-kakao-relay/state/paused");
+    fs::create_dir_all(legacy_flag.parent().unwrap()).unwrap();
+    fs::write(&legacy_flag, "original").unwrap();
     assert!(go("resume").contains("Nothing changed"));
     assert!(go("pause").starts_with("  ✓  Paused."));
-    let flag = home.path().join(".maru-kakao-relay/state/paused");
+    let flag = home.path().join(".agent-kakao-relay/state/paused");
     let stamp = fs::read_to_string(&flag).unwrap();
     assert!(go("pause").contains("Nothing changed"));
     assert_eq!(fs::read_to_string(&flag).unwrap(), stamp);
     assert!(go("resume").starts_with("  ✓  Resumed."));
     assert!(!flag.exists());
+    assert_eq!(fs::read_to_string(legacy_flag).unwrap(), "original");
 }
 
 fn envelope(root: &Path, name: &str, sender: &str, at: &str, captured: &str, engine: &str) {
@@ -450,7 +510,7 @@ fn the_printed_repair_command_moves_exactly_the_listed_files() {
         assert_eq!(text.matches("c.json").count(), usize::from(report));
 
         let (_, next) = text.split_once("→").unwrap();
-        let bin = Path::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+        let bin = Path::new(env!("CARGO_BIN_EXE_agent-kakao-relay"));
         let done = run(Command::new("/bin/sh")
             .args(["-c", next.trim()])
             .env_clear()
@@ -509,7 +569,7 @@ fn a_repair_that_stops_halfway_is_finished_by_its_printed_steps() {
     let flat = unwrapped(&err);
     assert!(flat.contains("; 1 record was already moved to /"), "{err}");
     let (_, next) = flat.split_once("→").unwrap();
-    assert!(next.contains("maru-kakao-relay repair-senders --root"));
+    assert!(next.contains("agent-kakao-relay repair-senders --root"));
     for flag in ["--apply", "--plan", "--quarantine", "→"] {
         assert!(!next.contains(flag), "{next}");
     }
@@ -922,7 +982,7 @@ fn unwrapped(text: &str) -> String {
 /// Runs the last `→` command of `text` in a shell, from another folder.
 fn run_next(home: &Path, text: &str) -> std::process::Output {
     let (_, next) = text.rsplit_once("→").unwrap();
-    let bin = Path::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+    let bin = Path::new(env!("CARGO_BIN_EXE_agent-kakao-relay"));
     Command::new("/bin/sh")
         .args(["-c", next.trim()])
         .env_clear()
@@ -1040,9 +1100,9 @@ fn the_printed_command_refuses_a_manifest_line_edited_since() {
 
 #[test]
 fn pending_rename_diagnostics_follow_the_config_without_installing_or_logging() {
-    use maru_kakao_relay::room_rename::{BLOCK, EDIT_STEP};
+    use agent_kakao_relay::room_rename::{BLOCK, EDIT_STEP};
     let home = setup();
-    let dir = home.path().join(".maru-kakao-relay");
+    let dir = home.path().join(".agent-kakao-relay");
     let state = dir.join("state");
     fs::create_dir(&state).unwrap();
     let config = dir.join("config.yaml");
@@ -1114,7 +1174,7 @@ fn a_config_failure_keeps_its_kind_up_to_the_step() {
         fs::set_permissions(path, PermissionsExt::from_mode(bits)).unwrap();
     };
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".maru-kakao-relay");
+    let dir = home.path().join(".agent-kakao-relay");
     let file = dir.join("config.yaml");
     let fails = |args: &[&str], what: &str, step: &str| {
         let out = cli(home.path(), args).output().unwrap();
@@ -1123,15 +1183,15 @@ fn a_config_failure_keeps_its_kind_up_to_the_step() {
         let err = String::from_utf8(out.stderr).unwrap();
         let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            err.starts_with(&format!("maru-kakao-relay: {what}: ")),
+            err.starts_with(&format!("agent-kakao-relay: {what}: ")),
             "{err}"
         );
         assert!(err.contains(&format!("→ {step}")), "{err}");
         assert_eq!(err.matches('→').count(), 1, "{err}");
     };
     let start = "Start the relay once without a command";
-    let access = "Check that ~/.maru-kakao-relay/config.yaml is a file this account can read";
-    let write = "Check that this account can write to ~/.maru-kakao-relay and";
+    let access = "Check that ~/.agent-kakao-relay/config.yaml is a file this account can read";
+    let write = "Check that this account can write to ~/.agent-kakao-relay and";
     fails(&["status"], "load config", start);
     fails(&["repair-senders"], "load config", start);
     // A file where the folder belongs.
@@ -1147,7 +1207,7 @@ fn a_config_failure_keeps_its_kind_up_to_the_step() {
     mode(&dir, 0o700);
     fs::write(&file, "chats: [").unwrap();
     for args in [&["status"][..], &["status", "--json"], &[]] {
-        fails(args, "load config", "Fix ~/.maru-kakao-relay/config.yaml");
+        fails(args, "load config", "Fix ~/.agent-kakao-relay/config.yaml");
         mode(&file, 0o000);
         fails(args, "load config", access);
         mode(&file, 0o600);
@@ -1177,7 +1237,7 @@ fn a_heartbeat_that_cannot_be_read_is_not_a_missing_one() {
         assert!(step(args).starts_with("Check that status/relay.json"));
     }
     fs::remove_file(&file).unwrap();
-    assert_eq!(step(&["status", "--json"]), "maru-kakao-relay status");
+    assert_eq!(step(&["status", "--json"]), "agent-kakao-relay status");
 }
 
 #[test]
@@ -1186,7 +1246,7 @@ fn rooms_commands_use_the_authenticated_daemon_and_revision() {
     let home = setup();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     fs::write(
-        home.path().join(".maru-kakao-relay/config.yaml"),
+        home.path().join(".agent-kakao-relay/config.yaml"),
         format!(
             "ui:\n  bind: '{}'\n  token: synthetic\n",
             listener.local_addr().unwrap()

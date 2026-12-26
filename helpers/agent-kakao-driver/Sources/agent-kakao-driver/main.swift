@@ -1,4 +1,4 @@
-// maru-kakao-driver — the relay's KakaoTalk accessibility driver.
+// agent-kakao-driver — the relay's KakaoTalk accessibility driver.
 //
 // The file pass used to walk KakaoTalk's message table through
 // AppleScript/System Events. As measured, enumerating ~40 rows
@@ -10,22 +10,22 @@
 // Every subcommand prints one JSON object per line on stdout and exits 0, or
 // prints a single `{"error": "..."}` object and exits non-zero.
 //
-//   maru-kakao-driver rows <window title> [--last N]
-//   maru-kakao-driver press-save <window title> <row index> [--snapshot-dir DIR]
+//   agent-kakao-driver rows <window title> [--last N]
+//   agent-kakao-driver press-save <window title> <row index> [--snapshot-dir DIR]
 //                                [--accept-nonfriend-warning]
-//   maru-kakao-driver scroll-bottom <window title>
-//   maru-kakao-driver close <window title>
-//   maru-kakao-driver close-strays
-//   maru-kakao-driver tab [window title]
-//   maru-kakao-driver press-chats [window title]
-//   maru-kakao-driver open <window title> [--kind direct|group]
-//   maru-kakao-driver read <window title> --limit N [--keep-window]
-//   maru-kakao-driver chats [--limit N]
-//   maru-kakao-driver check
-//   maru-kakao-driver status [--snapshot-dir DIR]
-//   maru-kakao-driver send <window title> [--kind direct|group] < text
-//   maru-kakao-driver send-image ...
-//   maru-kakao-driver expand <window title> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX
+//   agent-kakao-driver scroll-bottom <window title>
+//   agent-kakao-driver close <window title>
+//   agent-kakao-driver close-strays
+//   agent-kakao-driver tab [window title]
+//   agent-kakao-driver press-chats [window title]
+//   agent-kakao-driver open <window title> [--kind direct|group]
+//   agent-kakao-driver read <window title> --limit N [--keep-window]
+//   agent-kakao-driver chats [--limit N]
+//   agent-kakao-driver check
+//   agent-kakao-driver status [--snapshot-dir DIR]
+//   agent-kakao-driver send <window title> [--kind direct|group] < text
+//   agent-kakao-driver send-image ...
+//   agent-kakao-driver expand <window title> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX
 //
 // `open <title> [--kind direct|group]` prints {"ok":true,"title":..,
 // "opened":bool,"strategy":..,"tried":[..],"unreadable_rows":N,"rescans":N,
@@ -162,7 +162,7 @@
 // (only {"ok":true,"granted":false} when ungranted) and exits 0 whatever
 // state KakaoTalk is in.
 //
-// Build: helpers/maru-kakao-driver/build.sh (a Swift package: this executable
+// Build: helpers/agent-kakao-driver/build.sh (a Swift package: this executable
 // is the AX shell, DriverCore holds the pure decisions, `swift test` tests them).
 
 import AppKit
@@ -183,7 +183,7 @@ func emit(_ object: [String: Any]) {
 
 /// Diagnostics that must not pollute the single stdout JSON line.
 func note(_ message: String) {
-    FileHandle.standardError.write(Data("maru-kakao-driver: \(message)\n".utf8))
+    FileHandle.standardError.write(Data("agent-kakao-driver: \(message)\n".utf8))
 }
 
 func fail(_ message: String) -> Never {
@@ -474,7 +474,7 @@ func appElement(_ app: NSRunningApplication, timeout: Float = 0) -> AXUIElement 
 
 func kakaoElement(timeout: Float = 0) -> AXUIElement {
     guard AXIsProcessTrusted() else {
-        fail("accessibility permission is not granted for maru-kakao-driver")
+        fail("accessibility permission is not granted for agent-kakao-driver")
     }
     return appElement(kakaoApp(), timeout: timeout)
 }
@@ -1150,7 +1150,7 @@ func tableRows(_ table: AXUIElement) -> [AXUIElement] {
 /// The main window, launching KakaoTalk if it is not up yet.
 func ensureMainWindow() -> (NSRunningApplication, AXUIElement, AXUIElement) {
     guard AXIsProcessTrusted() else {
-        fail("accessibility permission is not granted for maru-kakao-driver")
+        fail("accessibility permission is not granted for agent-kakao-driver")
     }
     func look() -> (NSRunningApplication, AXUIElement, AXUIElement)? {
         guard let running = runningKakao() else { return nil }

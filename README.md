@@ -8,7 +8,7 @@ A relay for macOS that reads the KakaoTalk rooms you choose and writes their mes
 >
 > **Early development, not ready for general use.** There is no release. The local controls are not secured yet ([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)), and there is no guided setup or removal ([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7)). Read [Risks](#risks) before you run anything.
 
-The programs are still called `maru-kakao-relay` (the service and command line, Rust) and `maru-kakao-driver` (the part that operates KakaoTalk, Swift). [#3](https://github.com/STAIxBWLB/agent-kakao-relay/issues/3) will rename them to `agent-kakao-relay` and `agent-kakao-driver`.
+The Rust service and CLI are built as `agent-kakao-relay`. The Swift Accessibility driver is `agent-kakao-driver`.
 
 ## What it does
 
@@ -49,8 +49,8 @@ The reader knows the Korean and English labels of the KakaoTalk interface. The a
 
 ```text
 KakaoTalk window
-  -> maru-kakao-driver      reads the window as text, frames and labels
-  -> maru-kakao-relay       finds sender, time, text and attachments
+  -> agent-kakao-driver      reads the window as text, frames and labels
+  -> agent-kakao-relay       finds sender, time, text and attachments
   -> <sync_root>/messages/  one JSON file per message
 ```
 
@@ -64,7 +64,7 @@ Everything stays on the Mac unless `sync_root` is in a synced folder. The relay 
 | `<sync_root>/status/` | `relay.json` (heartbeat, every 60 seconds) and `last-cycle.json` (result of the last cycle) |
 | `<sync_root>/outbox/` | Send requests (`pending/`) and their results (`done/`), with the message text |
 | `files.download_dir` | The files that KakaoTalk saved |
-| `~/.maru-kakao-relay/` | `config.yaml`, programs (`bin/`), and `state/` with logs, read history and diagnostics |
+| `~/.agent-kakao-relay/` | `config.yaml`, programs (`bin/`), and `state/` with logs, read history and diagnostics |
 
 Logs and state files can contain room titles, sender names and file names. Treat them like messages.
 
@@ -74,56 +74,21 @@ Logs and state files can contain room titles, sender names and file names. Treat
 git clone https://github.com/STAIxBWLB/agent-kakao-relay
 cd agent-kakao-relay
 cargo build --release
-helpers/maru-kakao-driver/build.sh --no-install
+helpers/agent-kakao-driver/build.sh --no-install
 ```
 
-This makes `target/release/maru-kakao-relay` and `helpers/maru-kakao-driver/target/maru-kakao-driver`. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
+This makes `target/release/agent-kakao-relay` and `helpers/agent-kakao-driver/target/agent-kakao-driver`. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
 
-## Try it
+## Installation status
 
-There is no supported installation yet. These steps are for developers.
+This build keeps its own configuration, binaries and state in `~/.agent-kakao-relay/`. It does not import the previous installation. The relay looks for `agent-kakao-driver` beside its executable, then in `~/.agent-kakao-relay/bin`, then on its search path. The setup script reserves `~/.local/bin/akakao` as a link to the relay and refuses to replace another command.
 
-1. Write the config **before** the first start. Copy the example, delete its sample rooms, and add your own. Start with your own chat with yourself.
-
-   ```bash
-   mkdir -p ~/.maru-kakao-relay/bin
-   install -m 600 config.example.yaml ~/.maru-kakao-relay/config.yaml
-   ```
-
-2. Put both programs in the same folder.
-
-   ```bash
-   cp target/release/maru-kakao-relay ~/.maru-kakao-relay/bin/
-   cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
-   ```
-
-3. Sign them. macOS ties the Accessibility permission to the signature, so an unsigned rebuild loses it. `deploy/sign.sh` creates a self-signed identity in your login keychain the first time. If macOS requests access, check that the prompt names `codesign` and the new relay key. The script leaves other keys alone.
-
-   ```bash
-   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
-   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-driver com.maru.kakao-relay.driver
-   ```
-
-4. Allow both programs in System Settings > Privacy & Security > Accessibility, and `maru-kakao-relay` to control System Events under Automation. Then check. `doctor` can show the permission prompts and starts KakaoTalk when it is not running.
-
-   ```bash
-   ~/.maru-kakao-relay/bin/maru-kakao-relay doctor
-   ```
-
-5. Start the relay in a terminal and open <http://127.0.0.1:8787>. Stop it with Ctrl-C.
-
-   ```bash
-   ~/.maru-kakao-relay/bin/maru-kakao-relay
-   ```
-
-`maru-kakao-relay install` writes a LaunchAgent so that the relay runs at login. It does not load it, but prints the command that does. `deploy/setup.sh` does all steps at once **and starts the service immediately**, so use it only when your own config is already in place.
-
-To remove the relay, unload the service if you loaded it (`launchctl bootout gui/$(id -u)/com.maru.kakao-relay`), then delete `~/Library/LaunchAgents/com.maru.kakao-relay.plist`, `~/.maru-kakao-relay/` and the data folder, and remove both programs from the Accessibility list.
+The service identifier in `deploy/service-id` is unset. Setup, signing and LaunchAgent installation stop before changing the system. For an offline check, use `target/release/agent-kakao-relay help` or `target/release/agent-kakao-relay doctor --config-only`. The full `doctor` command can start KakaoTalk and prompt for permissions.
 
 ## Configuration
 
-The file is `~/.maru-kakao-relay/config.yaml`. [config.example.yaml](config.example.yaml) explains every key.
-If you already have a config, run `chmod 600 ~/.maru-kakao-relay/config.yaml` to keep the UI token private. Reading a file leaves its permissions unchanged.
+The file is `~/.agent-kakao-relay/config.yaml`. [config.example.yaml](config.example.yaml) explains every key.
+If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` to keep the UI token private. Reading a file leaves its permissions unchanged.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -149,8 +114,8 @@ The defaults above apply to a key that is missing. The example config sets some 
 
 | Command | Effect |
 | --- | --- |
-| `maru-kakao-relay` | Run the service and the web page |
-| `install` | Write the LaunchAgent file |
+| `agent-kakao-relay` | Run the service and the web page |
+| `install` | Write the LaunchAgent file when a service ID is configured |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
 | `status [--json]` | Show whether collection works |
 | `rooms add TITLE` | Register a room by its exact title |
@@ -161,7 +126,7 @@ The defaults above apply to a key that is missing. The example config sets some 
 | `repair-messages`, `repair-senders`, `repair-engines` | Find duplicate or wrong records from earlier versions |
 | `help <command>` | Show details |
 
-After editing `config.yaml`, run `maru-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks, port checks and pending room renames.
+After editing `config.yaml`, run `agent-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks, port checks and pending room renames.
 
 At startup the relay recovers any pending rename and loads or creates the configuration first. If the UI port is occupied, startup stops before creating the data folders or starting collection and sending.
 
@@ -186,7 +151,7 @@ At startup the relay recovers any pending rename and loads or creates the config
     "sent_at": "2026-03-02T19:30:00+09:00",
     "sent_at_estimated": false,
     "captured_at": "2026-03-03T03:00:41+09:00",
-    "engine": "maru-kakao-driver",
+    "engine": "agent-kakao-driver",
     "attachments": []
   }
 }
@@ -196,6 +161,7 @@ At startup the relay recovers any pending rename and loads or creates the config
 - `sent_at` has minute precision. When `sent_at_estimated` is `true`, the date or time was inferred. Do not treat it as observed.
 - `attachments` holds `{"type": "photo" | "file", "name": ..., "path": null}`. The saved path of a file is in `media/captured.jsonl`.
 - `text_truncated: true` appears only when a long message could not be opened. `text` is then the 500-character preview.
+- New native messages use `agent-kakao-driver`. Existing `maru-kakao-driver` messages remain readable by polling, offline recovery and repair. The rename leaves IDs, `kakao-msg/v1` and `kakao-send/v1` unchanged.
 - `id` is made from room, minute, sender and text. Identical messages in one minute get different ids.
 
 If the relay cannot save its duplicate tracking state, the next read checks existing message files before writing. It compares full IDs across date folders for estimated timestamps. If a different message occupies the destination, the relay leaves it intact and logs the conflict.
@@ -244,7 +210,7 @@ Anyone who can write to that folder can send in your name to the allowed rooms. 
 
 ## Troubleshooting
 
-Start with `maru-kakao-relay status` and `maru-kakao-relay doctor`. The log is `~/.maru-kakao-relay/state/relay.log`.
+Start with `agent-kakao-relay status` and `agent-kakao-relay doctor`. The log is `~/.agent-kakao-relay/state/relay.log`.
 
 Three limits are fixed across runs, including after a configuration reload.
 
@@ -254,7 +220,7 @@ Three limits are fixed across runs, including after a configuration reload.
 
 | Symptom | What to do |
 | --- | --- |
-| Accessibility permission missing after a rebuild | Sign the new binary with `deploy/sign.sh`. If that does not help, remove the entry from the Accessibility list and add it again. |
+| Accessibility permission missing after a rebuild | An unsigned rebuild can lose its grant. Signing is disabled until a service ID is configured. |
 | Nothing is collected | Check that KakaoTalk is signed in, the screen is unlocked and the relay is not paused. |
 | `[SEARCH_MISS]` | No room has this exact title. Compare spaces, emoji and punctuation, or use `rooms rename` if the room was renamed. |
 | `[AMBIGUOUS]` | Two rooms have the same title. Set `kind`, or rename one in KakaoTalk. |

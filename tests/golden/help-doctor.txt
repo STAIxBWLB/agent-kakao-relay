@@ -1,7 +1,7 @@
- maru-kakao-relay Help: doctor
+ agent-kakao-relay Help: doctor
 
 ▸ Usage
-  maru-kakao-relay doctor [--config-only]
+  agent-kakao-relay doctor [--config-only]
 
 ▸ Description
   By default, checks the relay and may prompt for macOS permissions or start
@@ -15,4 +15,4 @@
   -h, --help                 Show this help and do nothing else
 
 ▸ Example
-  maru-kakao-relay doctor
+  agent-kakao-relay doctor

@@ -1,4 +1,4 @@
-//! `~/.maru-kakao-relay/config.yaml` loading, validation, and saving.
+//! `~/.agent-kakao-relay/config.yaml` loading, validation, and saving.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -186,8 +186,8 @@ pub struct FilesConfig {
     /// pages.
     pub max_pages: u32,
     /// Which accessibility backend drives the pass: `auto` (the native
-    /// `maru-kakao-driver` when installed, otherwise the pass is disabled),
-    /// `maru-kakao-driver` (or its legacy alias `axhelper`), or
+    /// `agent-kakao-driver` when installed, otherwise the pass is disabled),
+    /// `agent-kakao-driver` (legacy settings `maru-kakao-driver` and `axhelper` also work), or
     /// `system-events` (disabled because it cannot detect Save dialogs).
     pub helper: String,
     /// Wall-clock budget for one room's pass. No further Save is pressed once
@@ -505,7 +505,7 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    home_dir().join(".maru-kakao-relay")
+    home_dir().join(".agent-kakao-relay")
 }
 
 pub fn config_path() -> PathBuf {

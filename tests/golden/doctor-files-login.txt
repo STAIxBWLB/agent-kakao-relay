@@ -1,4 +1,4 @@
- maru-kakao-relay Doctor
+ agent-kakao-relay Doctor
 
 ▸ Attention (2)
   ✗  File collection: files.helper "other" is not supported
@@ -7,12 +7,12 @@
     →  Log in to KakaoTalk on this Mac
 
 ▸ Checks
-  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Config: /Users/me/.agent-kakao-relay/config.yaml
   ✓  Sync root: /Users/me/bus (writable)
   ✓  Rooms: 12 managed rooms
   ✓  Automation: System Events granted (85 processes visible)
   ✓  Driver: Accessibility granted,
-     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+     /Users/me/.agent-kakao-relay/bin/agent-kakao-driver
   ✗  File collection: failed
   ✗  KakaoTalk: failed
 

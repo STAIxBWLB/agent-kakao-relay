@@ -1,4 +1,4 @@
- maru-kakao-relay Status
+ agent-kakao-relay Status
   running, heartbeat in 1m, /Users/me/bus
 
 ▸ Collection

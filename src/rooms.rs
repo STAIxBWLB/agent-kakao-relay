@@ -1,4 +1,4 @@
-//! Merge a fresh native chats scan (`maru-kakao-driver chats`: one pass over
+//! Merge a fresh native chats scan (`agent-kakao-driver chats`: one pass over
 //! the sidebar, extracted by `native::extract_chats`) with persisted per-room
 //! flags and publish `rooms/rooms.json` on the sync bus.
 //!

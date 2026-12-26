@@ -135,10 +135,10 @@ jobs:
       - name: Tests
         if: needs.decision.outputs.run_full == 'true'
         run: cargo test --all-targets -- --test-threads=1
-      # maru-kakao-driver's pure decisions (DriverCore); KakaoTalk is not involved.
+      # agent-kakao-driver's pure decisions (DriverCore); KakaoTalk is not involved.
       - name: Driver tests
         if: needs.decision.outputs.run_full == 'true'
-        run: swift test --package-path helpers/maru-kakao-driver --jobs 2
+        run: swift test --package-path helpers/agent-kakao-driver --jobs 2
 
   # The only check that branch protection requires. It fails on every result that the
   # decision job did not plan, a skip included.

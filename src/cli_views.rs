@@ -14,8 +14,12 @@ use staix_cli_output::{
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub const TOOL: &str = "maru-kakao-relay";
-pub const PLIST_LABEL: &str = "com.maru.kakao-relay";
+pub const TOOL: &str = "agent-kakao-relay";
+/// Shared with the installer. Never fall back to another relay's service.
+pub fn service_id() -> &'static str {
+    include_str!("../deploy/service-id").trim()
+}
+
 /// The daemon writes the heartbeat every 60 seconds; three missed ones mean
 /// it is not running.
 const STALE_AFTER_SECS: i64 = 180;
@@ -36,7 +40,7 @@ pub fn writable(place: &str) -> String {
 
 /// The step for each way a config can fail, for every command that loads it.
 pub fn config_step(err: &ConfigError) -> String {
-    const FILE: &str = "~/.maru-kakao-relay/config.yaml";
+    const FILE: &str = "~/.agent-kakao-relay/config.yaml";
     match err {
         ConfigError::NotFound(_) => {
             "Start the relay once without a command: it writes a starter config".into()
@@ -45,7 +49,7 @@ pub fn config_step(err: &ConfigError) -> String {
             format!("Check that {FILE} is a file this account can read")
         }
         ConfigError::Invalid(_) => format!("Fix {FILE}"),
-        ConfigError::NotWritten(_) => writable("~/.maru-kakao-relay"),
+        ConfigError::NotWritten(_) => writable("~/.agent-kakao-relay"),
     }
 }
 
@@ -145,7 +149,7 @@ const SERVICE: &[Topic] = &[
         name: "install",
         args: "",
         summary: "Write the LaunchAgent plist",
-        description: "Writes ~/Library/LaunchAgents/com.maru.kakao-relay.plist for this binary. \
+        description: "Writes a plist under ~/Library/LaunchAgents when this build has a service ID. \
                       It does not load the agent; the output names the command that does.",
         flags: &[],
         example: "install",
@@ -316,9 +320,9 @@ pub struct StatusView<'a> {
     pub now: DateTime<FixedOffset>,
 }
 
-const BUILD_DRIVER: &str = "Run helpers/maru-kakao-driver/build.sh in the relay checkout";
+const BUILD_DRIVER: &str = "Run helpers/agent-kakao-driver/build.sh in the relay checkout";
 const GRANT_DRIVER: &str = "System Settings > Privacy & Security > Accessibility: turn on \
-                            maru-kakao-driver, or remove it and add it again if it is on";
+                            agent-kakao-driver, or remove it and add it again if it is on";
 
 /// The step for a reason KakaoTalk blocks collection, the same in `status`
 /// and `doctor`; `None` when the reason names no known state. Tags come
@@ -467,7 +471,7 @@ pub fn status(report: &mut Report, view: &StatusView) {
     }
     // The heartbeat takes these rooms from that file; it holds no reason.
     if let Some(last) = findings.last_mut().filter(|_| !failing.is_empty()) {
-        let text = "See the detail in ~/.maru-kakao-relay/state/rooms-failing.json";
+        let text = "See the detail in ~/.agent-kakao-relay/state/rooms-failing.json";
         last.steps = vec![Step::Do(text.into())];
     }
     let mut add = |marker, text: String, steps| {
@@ -708,7 +712,7 @@ fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
             Fail,
             format!("System Events did not answer: {err}"),
             say(
-                "System Settings > Privacy & Security > Automation: allow maru-kakao-relay to \
+                "System Settings > Privacy & Security > Automation: allow agent-kakao-relay to \
                  control System Events; if it is allowed already, run doctor again",
             ),
         ),
@@ -723,7 +727,7 @@ fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
         (Some(path), Some(Err(err))) => {
             let detail = format!("cannot tell whether Accessibility is granted to {path}: {err}");
             let next = "Run doctor again; if it still fails, rebuild the driver with \
-                        helpers/maru-kakao-driver/build.sh";
+                        helpers/agent-kakao-driver/build.sh";
             checks.push(check("Driver", Fail, detail, say(next)));
             false
         }
@@ -774,7 +778,7 @@ fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
             let next = kakao_step(why).or_else(|| {
                 say(
                     "Open KakaoTalk on this Mac and run doctor again; if it still fails, rebuild \
-                     the driver with helpers/maru-kakao-driver/build.sh",
+                     the driver with helpers/agent-kakao-driver/build.sh",
                 )
             });
             check("KakaoTalk", Fail, format!("blocks collection: {why}"), next)
@@ -856,8 +860,8 @@ pub fn installed(report: &mut Report, replaced: bool, service: &Service) {
         step(report, &next);
     }
     report.next(&format!("{TOOL} doctor")).note(
-        "doctor checks the two grants macOS asks for: Accessibility for maru-kakao-driver \
-         and Automation (System Events) for maru-kakao-relay.",
+        "doctor checks the two grants macOS asks for: Accessibility for agent-kakao-driver \
+         and Automation (System Events) for agent-kakao-relay.",
         Some(Role::Value),
     );
 }

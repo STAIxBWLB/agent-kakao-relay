@@ -278,7 +278,7 @@ fn plan_room(
         return Ok((report, vec![]));
     };
     let records = history(&bus.join("messages").join(slug))?;
-    let Some(first) = records.iter().find(|r| r.engine == kakao::ENGINE_NATIVE) else {
+    let Some(first) = records.iter().find(|r| kakao::is_native_engine(&r.engine)) else {
         return Ok((report, vec![]));
     };
     let plan = poller::filing::filing_plan(

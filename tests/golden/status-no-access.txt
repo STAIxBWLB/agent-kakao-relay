@@ -1,4 +1,4 @@
- maru-kakao-relay Status
+ agent-kakao-relay Status
   daemon not running, no heartbeat, /Users/me/bus
 
 ▸ Attention (1)

@@ -1,10 +1,10 @@
 //! Goldens of every view at 80 columns, rendered from invented data.
 //! `UPDATE_GOLDEN=1 cargo test --test cli_views` rewrites them.
-use maru_kakao_relay::cli_views::*;
-use maru_kakao_relay::config::{Config, ConfigError};
-use maru_kakao_relay::kakao::{kakao_probe, KakaoProbe};
-use maru_kakao_relay::repair::{plan, plan_engines, plan_senders};
-use maru_kakao_relay::service::{Launchd, Plist, Service};
+use agent_kakao_relay::cli_views::*;
+use agent_kakao_relay::config::{Config, ConfigError};
+use agent_kakao_relay::kakao::{kakao_probe, KakaoProbe};
+use agent_kakao_relay::repair::{plan, plan_engines, plan_senders};
+use agent_kakao_relay::service::{Launchd, Plist, Service};
 use serde_json::{json, Value};
 use staix_cli_output::{cell_width, Report};
 use std::path::{Path, PathBuf};
@@ -59,10 +59,11 @@ fn heartbeat() -> Value {
     })
 }
 
-const PLIST: &str = "/Users/me/Library/LaunchAgents/com.maru.kakao-relay.plist";
+const PLIST: &str = "/Users/me/Library/LaunchAgents/test.agent-kakao-relay.plist";
 
 fn service(launchd: Launchd, plist: Plist) -> Service {
     Service {
+        label: "test.agent-kakao-relay",
         launchd,
         plist,
         plist_path: PLIST.into(),
@@ -107,7 +108,7 @@ fn status_views() {
         "2026-12-01T12:20:00+09:00",
         false,
     );
-    assert!(stale.contains("launchctl kickstart -k gui/501/com.maru.kakao-relay"));
+    assert!(stale.contains("launchctl kickstart -k gui/501/test.agent-kakao-relay"));
     // A clock a little ahead is fine; a heartbeat hours ahead proves nothing.
     let skewed = "2026-12-01T08:14:00+09:00";
     let text = show_status("status-skewed", false, Some(&good), skewed, false);
@@ -134,7 +135,7 @@ fn status_views() {
         }
     }
     let text = show_status("status-missing", false, None, fresh, false);
-    let install = text.find("maru-kakao-relay install").unwrap();
+    let install = text.find("agent-kakao-relay install").unwrap();
     assert!(
         install < text.find("launchctl bootstrap").unwrap(),
         "{text}"
@@ -190,11 +191,11 @@ fn every_status_finding_fits_its_source() {
     };
 
     // kakao.ready with each detail the probe, the guard and the reads give.
-    let doctor_step = "maru-kakao-relay doctor";
+    let doctor_step = "agent-kakao-relay doctor";
     for (why, step, probed) in [
-        ("maru-kakao-driver not installed", "Run helpers/", false),
+        ("agent-kakao-driver not installed", "Run helpers/", false),
         (
-            "maru-kakao-driver is not granted Accessibility",
+            "agent-kakao-driver is not granted Accessibility",
             "System Settings",
             true,
         ),
@@ -209,7 +210,7 @@ fn every_status_finding_fits_its_source() {
             "Log in to KakaoTalk",
             true,
         ),
-        ("maru-kakao-driver status timed out", doctor_step, false),
+        ("agent-kakao-driver status timed out", doctor_step, false),
         ("chats-tab guard: not authorized", doctor_step, false),
         (
             "missing main KakaoTalk window",
@@ -227,7 +228,7 @@ fn every_status_finding_fits_its_source() {
             false,
         ),
         (
-            maru_kakao_relay::kakao_window::DIALOG_OPEN,
+            agent_kakao_relay::kakao_window::DIALOG_OPEN,
             "Close the open dialog",
             false,
         ),
@@ -237,7 +238,7 @@ fn every_status_finding_fits_its_source() {
             false,
         ),
         (
-            "maru-kakao-driver expand timed out: close any KakaoTalk window titled 'Window'",
+            "agent-kakao-driver expand timed out: close any KakaoTalk window titled 'Window'",
             "Close the open dialog",
             false,
         ),
@@ -276,7 +277,7 @@ fn every_status_finding_fits_its_source() {
         "✗",
         "Check that this account can write to the sync root",
     );
-    let json_step = "maru-kakao-relay status --json";
+    let json_step = "agent-kakao-relay status --json";
     for (count, text) in [
         (1, "not read for 1 cycle\n"),
         (2, "for 2 cycles in a row\n"),
@@ -288,7 +289,7 @@ fn every_status_finding_fits_its_source() {
         one(
             &shown,
             "✗",
-            "See the detail in ~/.maru-kakao-relay/state/rooms-failing",
+            "See the detail in ~/.agent-kakao-relay/state/rooms-failing",
         );
     }
     let mut data = heartbeat();
@@ -307,7 +308,7 @@ fn every_status_finding_fits_its_source() {
 
 fn facts() -> DoctorFacts {
     DoctorFacts {
-        config_path: "/Users/me/.maru-kakao-relay/config.yaml".into(),
+        config_path: "/Users/me/.agent-kakao-relay/config.yaml".into(),
         config: Ok(()),
         sync_root: "/Users/me/bus".into(),
         sync: Ok(()),
@@ -315,7 +316,7 @@ fn facts() -> DoctorFacts {
         automation: Ok(85),
         files_enabled: true,
         files: Ok(()),
-        driver: Some("/Users/me/.maru-kakao-relay/bin/maru-kakao-driver".into()),
+        driver: Some("/Users/me/.agent-kakao-relay/bin/agent-kakao-driver".into()),
         trusted: Some(Ok(true)),
         kakao: KakaoProbe {
             ready: Some(true),
@@ -365,7 +366,7 @@ fn doctor_views() {
     bad.sync = Err("cannot create /Users/me/bus/status: Permission denied".into());
     bad.automation = Err("osascript exceeded 60s (TCC prompt not answered in time?)".into());
     bad.trusted = Some(Ok(false));
-    bad.kakao = blocked("maru-kakao-driver is not granted Accessibility");
+    bad.kakao = blocked("agent-kakao-driver is not granted Accessibility");
     let text = check("doctor-grants", false, &bad);
     assert_eq!(text.matches("    →").count(), 3, "{text}");
     check("doctor-grants.color", true, &bad);
@@ -373,8 +374,8 @@ fn doctor_views() {
     let mut bad = facts();
     bad.driver = None;
     bad.trusted = None;
-    bad.files = Err("files: no maru-kakao-driver binary found".into());
-    bad.kakao = blocked("maru-kakao-driver not installed");
+    bad.files = Err("files: no agent-kakao-driver binary found".into());
+    bad.kakao = blocked("agent-kakao-driver not installed");
     check("doctor-no-driver", false, &bad);
 
     let mut bad = facts();
@@ -386,7 +387,7 @@ fn doctor_views() {
         ("doctor-locked", "KakaoTalk is locked"),
         ("doctor-stopped", "KakaoTalk is not running after launch"),
         // Any other error of the driver's status command.
-        ("doctor-status-error", "maru-kakao-driver status timed out"),
+        ("doctor-status-error", "agent-kakao-driver status timed out"),
     ] {
         let mut bad = facts();
         bad.kakao = blocked(why);
@@ -397,7 +398,7 @@ fn doctor_views() {
     // `check` and `status` are separate calls: a failed check does not hide
     // what the status call read.
     let mut bad = facts();
-    bad.trusted = Some(Err("maru-kakao-driver check timed out".into()));
+    bad.trusted = Some(Err("agent-kakao-driver check timed out".into()));
     bad.kakao = blocked("KakaoTalk shows its login form");
     let text = check("doctor-check-login", false, &bad);
     assert!(text.contains("Log in to KakaoTalk"), "{text}");
@@ -412,7 +413,7 @@ fn doctor_views() {
         "files.helper {:?} is not supported",
         "x".repeat(120)
     ));
-    bad.kakao = blocked("maru-kakao-driver not installed");
+    bad.kakao = blocked("agent-kakao-driver not installed");
     let text = check("doctor-files-helper", false, &bad);
     assert!(text.contains("Set files.helper to auto"), "{text}");
 
@@ -433,7 +434,7 @@ fn doctor_views() {
 /// has a step.
 #[test]
 fn doctor_shows_every_failure_once_with_a_step() {
-    let no_answer = "maru-kakao-driver check timed out";
+    let no_answer = "agent-kakao-driver check timed out";
     for trusted in [
         None,
         Some(Ok(true)),
@@ -444,9 +445,9 @@ fn doctor_shows_every_failure_once_with_a_step() {
             ("KakaoTalk is not running after launch", true),
             ("KakaoTalk is locked", true),
             ("KakaoTalk shows its login form", true),
-            ("maru-kakao-driver status timed out", true),
-            ("maru-kakao-driver is not granted Accessibility", false),
-            ("maru-kakao-driver not installed", false),
+            ("agent-kakao-driver status timed out", true),
+            ("agent-kakao-driver is not granted Accessibility", false),
+            ("agent-kakao-driver not installed", false),
         ] {
             let mut bad = facts();
             bad.trusted = trusted.clone();
@@ -487,7 +488,7 @@ fn doctor_names_the_step_for_each_config_failure() {
     let dir = tmp.path().join("relay");
     let path = dir.join("config.yaml");
     let start = "→  Start the relay once";
-    let access = "→  Check that ~/.maru-kakao-relay/config.yaml is a file";
+    let access = "→  Check that ~/.agent-kakao-relay/config.yaml is a file";
     assert!(show(Config::load(&path)).contains(start), "no folder");
     std::fs::create_dir(&dir).unwrap();
     assert!(show(Config::load(&path)).contains(start), "no file");
@@ -496,13 +497,13 @@ fn doctor_names_the_step_for_each_config_failure() {
     let failed = Config::load_or_create(&path);
     assert!(!path.exists());
     let text = show(failed);
-    assert!(text.contains("→  Check that this account can write to ~/.maru-kakao-relay"));
+    assert!(text.contains("→  Check that this account can write to ~/.agent-kakao-relay"));
     mode(&dir, 0o700);
 
     std::fs::write(&path, "chats: [").unwrap();
-    assert!(show(Config::load(&path)).contains("→  Fix ~/.maru-kakao-relay/config.yaml"));
+    assert!(show(Config::load(&path)).contains("→  Fix ~/.agent-kakao-relay/config.yaml"));
     std::fs::write(&path, [0xff, 0xfe]).unwrap();
-    assert!(show(Config::load(&path)).contains("→  Fix ~/.maru-kakao-relay/config.yaml"));
+    assert!(show(Config::load(&path)).contains("→  Fix ~/.agent-kakao-relay/config.yaml"));
     mode(&path, 0o000);
     assert!(show(Config::load(&path)).contains(access), "file");
     mode(&path, 0o600);

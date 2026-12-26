@@ -1,4 +1,4 @@
- maru-kakao-relay Repair messages
+ agent-kakao-relay Repair messages
   dry run, nothing is moved
 
 ▸ Summary
@@ -23,6 +23,6 @@
   -  keep  room-a/2026-08-17/d.json
 
 ▸ Next step
-    →  maru-kakao-relay repair-messages --apply --plan 0123456789ab --root \
+    →  agent-kakao-relay repair-messages --apply --plan 0123456789ab --root \
        /Users/me/bus/messages --quarantine \
        /Users/me/bus/quarantine/repair-messages-2026-08-18T090000+0900

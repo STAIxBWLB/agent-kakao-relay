@@ -6,10 +6,10 @@ How the relay turns a KakaoTalk window into messages. This page holds the contra
 
 | Part | Task |
 | --- | --- |
-| `maru-kakao-driver` (Swift, `helpers/maru-kakao-driver/`) | Operates KakaoTalk through macOS Accessibility and prints what it sees as JSON. It does not decide who wrote a message. |
+| `agent-kakao-driver` (Swift, `helpers/agent-kakao-driver/`) | Operates KakaoTalk through macOS Accessibility and prints what it sees as JSON. It does not decide who wrote a message. |
 | `src/native.rs` (Rust) | Holds all rules that find sender, side, time, text and attachments. |
 
-The split keeps the rules testable without KakaoTalk: each rule has invented dumps in `fixtures/native/`. To see the result for one dump, run:
+The split keeps the rules testable without KakaoTalk: each rule has invented dumps in `fixtures/native/`. New native messages use `agent-kakao-driver` in the `engine` field. Offline recovery uses the earliest capture from either `maru-kakao-driver` or `agent-kakao-driver`. The engine is excluded from message IDs. To see the result for one invented dump, run:
 
 ```bash
 cargo run --example native_extract -- fixtures/native/korean-times.json
