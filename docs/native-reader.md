@@ -122,6 +122,8 @@ The id is the SHA-256 of `chat|time|sender|text`. Text is compared in NFC, witho
 - The second and later identical messages in the same minute add `#2`, `#3` and so on to `time`.
 - A message that holds only photos puts `photo:<count>:` in front of `time`.
 
+The relay writes the message file before it saves the room's recent IDs. If that save fails or the local state becomes unreadable, a later read can reconstruct the recent IDs from published messages. For a dated message the relay checks its destination. For an estimate the same ID may appear under an earlier date, so it searches the room's date folders. The short hash in the filename narrows the search. Only a matching full ID restores the entry, using the original timestamp without counting a new message.
+
 A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
 
 ## Room list

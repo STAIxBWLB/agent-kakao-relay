@@ -33,7 +33,8 @@
 //! re-sent. Malformed or unknown requests go to `done/` as failed — no
 //! infinite retry.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -44,6 +45,57 @@ use crate::kakao::{KakaoClient, KakaoError};
 use crate::state;
 
 pub const MIN_FILE_AGE: Duration = Duration::from_secs(5);
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+
+struct QueueLock(File);
+
+impl Drop for QueueLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can still hold a descriptor between fork and
+        // exec. End the lock with this pass instead of waiting for last close.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+/// The lock file is stable and intentionally never removed: unlinking it
+/// could let two processes lock different inodes at the same path.
+fn try_queue_lock(state_dir: &Path) -> Result<Option<QueueLock>, String> {
+    fs::create_dir_all(state_dir).map_err(|error| format!("cannot create state dir: {error}"))?;
+    let path = state_dir.join("send-queue.lock");
+    let fd = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map_err(|error| format!("cannot open send queue lock: {error}"))?;
+    let file = File::from(fd);
+    if !file
+        .metadata()
+        .map_err(|error| format!("cannot inspect send queue lock: {error}"))?
+        .is_file()
+    {
+        return Err("send queue lock is not a regular file".into());
+    }
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(QueueLock(file))),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(format!("cannot lock send queue: {error}")),
+    }
+}
+
+fn queue_lock_or_log(state_dir: &Path) -> Option<QueueLock> {
+    match try_queue_lock(state_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            state::log_line(state_dir, &format!("send queue: {error}"));
+            None
+        }
+    }
+}
 
 /// Sending backend, abstracted so tests can use a mock.
 pub trait Sender {
@@ -169,6 +221,13 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
 /// The start of every pass: each send a relay stop left unfinished is
 /// settled and never sent again.
 pub fn settle_interrupted_sends(sync_root: &Path, state_dir: &Path) {
+    let Some(_lock) = queue_lock_or_log(state_dir) else {
+        return;
+    };
+    settle_interrupted_sends_locked(sync_root, state_dir);
+}
+
+fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
     let Ok(entries) = fs::read_dir(state_dir.join("send-inflight")) else {
         return;
     };
@@ -232,11 +291,17 @@ fn run_queue(
     mut guard: impl FnMut() -> Result<bool, String>,
     fresh: impl FnOnce() -> FreshRooms,
 ) {
+    if !config.send.enabled {
+        return;
+    }
+    let Some(_lock) = queue_lock_or_log(state_dir) else {
+        return;
+    };
     if state::is_paused(state_dir) {
         return;
     }
     let sync_root = config.sync_root();
-    settle_interrupted_sends(&sync_root, state_dir);
+    settle_interrupted_sends_locked(&sync_root, state_dir);
     let mut ready = Vec::new();
     for path in pending_files(&sync_root) {
         match screen_one(config, &sync_root, &path, state_dir, now) {
@@ -359,6 +424,16 @@ pub fn process_one(
     state_dir: &Path,
     now: SystemTime,
 ) -> QueueOutcome {
+    if !config.send.enabled {
+        return QueueOutcome::Disabled;
+    }
+    let _lock = match try_queue_lock(state_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return QueueOutcome::Deferred("send queue is already processing; not sent".into())
+        }
+        Err(error) => return QueueOutcome::Deferred(format!("{error}; not sent")),
+    };
     match screen_one(config, sync_root, pending_path, state_dir, now) {
         Ok(screened) => send_one(screened, pending_path, fresh, sender, state_dir),
         Err(outcome) => outcome,
@@ -417,20 +492,28 @@ fn screen_one(
     let fail = |request: serde_json::Value, reason: String| {
         fail_and_archive(state_dir, pending_path, &done_path, request, reason)
     };
-    let raw = match fs::read_to_string(pending_path) {
+    let raw = match read_request(pending_path) {
         Ok(raw) => raw,
-        Err(err) => {
+        Err(PendingReadError::TooLarge) => {
+            return Err(fail(
+                serde_json::json!({"rejected": "request exceeds maximum size"}),
+                format!(
+                    "request exceeds the maximum size of {MAX_REQUEST_BYTES} bytes; submit a smaller request with a new id"
+                ),
+            ));
+        }
+        Err(PendingReadError::UnsafeOrUnreadable(error)) => {
             return Err(fail(
                 serde_json::json!({"unreadable": true}),
-                format!("cannot read request: {err}"),
+                format!("cannot safely read request: {error}"),
             ));
         }
     };
-    let request: serde_json::Value = match serde_json::from_str(&raw) {
+    let request: serde_json::Value = match serde_json::from_slice(&raw) {
         Ok(value) => value,
         Err(err) => {
             return Err(fail(
-                serde_json::json!({"unparsed": raw}),
+                serde_json::json!({"unparsed": String::from_utf8_lossy(&raw)}),
                 format!("malformed request json: {err}"),
             ));
         }
@@ -479,6 +562,38 @@ fn screen_one(
         chat,
         text,
     })
+}
+
+enum PendingReadError {
+    TooLarge,
+    UnsafeOrUnreadable(String),
+}
+
+fn read_request(path: &Path) -> Result<Vec<u8>, PendingReadError> {
+    let file = crate::atomic_file::open_regular(path)
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if metadata.len() > MAX_REQUEST_BYTES {
+        return Err(PendingReadError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_REQUEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(PendingReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The dashboard can inspect a pending request before the queue screens it.
+pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
+    read_request(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({"unparsed": true}))
 }
 
 /// Rail 2 against the fresh scan, then the send.
@@ -851,6 +966,77 @@ mod tests {
         assert!(!path.exists());
         let done = fx.done("req-4").unwrap();
         assert_eq!(done["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_request_is_rejected_without_archiving_its_body() {
+        const EXPECTED_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let oversized = format!("\"{}\"", "x".repeat(EXPECTED_MAX_REQUEST_BYTES + 1));
+        let path = fx.write_pending("req-large", &oversized);
+        assert_eq!(
+            pending_preview(&path),
+            serde_json::json!({"unparsed": true})
+        );
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("request exceeds the maximum size"))
+        );
+        let done = fx.done("req-large").unwrap();
+        assert!(done["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("maximum size"));
+        assert!(
+            done.to_string().len() < 2048,
+            "oversized body was copied into done/"
+        );
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_symlink_is_refused_without_reading_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let target = fx._tmp.path().join("request-target.json");
+        fs::write(&target, valid_request("req-link", "Lantern Society")).unwrap();
+        let path = fx.sync_root.join("outbox/pending/req-link.json");
+        symlink(&target, &path).unwrap();
+        assert_eq!(
+            pending_preview(&path),
+            serde_json::json!({"unparsed": true})
+        );
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("cannot safely read request"))
+        );
+        assert!(target.exists(), "the symlink target must not be changed");
+        assert_eq!(fx.done("req-link").unwrap()["result"]["ok"], false);
         assert!(sender.texts.lock().unwrap().is_empty());
     }
 
@@ -1375,6 +1561,91 @@ esac
         assert_eq!(fx.done("fly-1").unwrap()["result"]["ok"], true);
     }
 
+    #[test]
+    fn a_second_processor_cannot_settle_an_active_send_marker() {
+        use std::sync::mpsc;
+
+        struct BlockingSender {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Sender for BlockingSender {
+            fn send_text(
+                &self,
+                _chat: &str,
+                _kind: Option<RoomKind>,
+                _text: &str,
+            ) -> Result<(), KakaoError> {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Ok(())
+            }
+        }
+
+        let fx = Fixture::new(true);
+        let path = fx.write_pending("lock-1", &valid_request("lock-1", "Lantern Society"));
+        let marker = marker_path(&fx.state_dir, "lock-1");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sender = std::sync::Arc::new(BlockingSender {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let config = fx.config.clone();
+        let sync_root = fx.sync_root.clone();
+        let pending = path.clone();
+        let state_dir = fx.state_dir.clone();
+        let first_sender = sender.clone();
+        let first = std::thread::spawn(move || {
+            process_one(
+                &config,
+                &sync_root,
+                &pending,
+                &fresh_chats(),
+                first_sender.as_ref(),
+                &state_dir,
+                future_now(),
+            )
+        });
+
+        if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = release_tx.send(());
+            let _ = first.join();
+            panic!("first processor did not enter the fake send");
+        }
+        let second = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            sender.as_ref(),
+            &fx.state_dir,
+            future_now(),
+        );
+        settle_interrupted_sends(&fx.sync_root, &fx.state_dir);
+        let marker_remained_during_send = marker.exists();
+        let done_during_send = fx.done("lock-1");
+        release_tx.send(()).unwrap();
+        let first = first.join().unwrap();
+
+        assert!(matches!(second, QueueOutcome::Deferred(_)), "{second:?}");
+        assert!(
+            marker_remained_during_send,
+            "second pass removed the active marker"
+        );
+        assert!(
+            done_during_send.is_none(),
+            "second pass wrote a premature final result"
+        );
+        assert_eq!(first, QueueOutcome::Sent);
+        assert_eq!(fx.done("lock-1").unwrap()["result"]["ok"], true);
+        assert!(!marker.exists());
+    }
+
     /// A relay that stopped mid-send left its marker and the pending copy:
     /// the next pass writes a final failed record and sends nothing, whether
     /// the start-of-pass sweep or the request itself finds the marker.
@@ -1561,6 +1832,42 @@ esac
             },
         );
         (guards, scans)
+    }
+
+    #[test]
+    fn ending_a_pass_unlocks_even_if_a_descriptor_is_still_open() {
+        let fx = Fixture::new(true);
+        let lock = try_queue_lock(&fx.state_dir).unwrap().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
+        drop(inherited);
+    }
+
+    #[test]
+    fn another_queue_pass_cannot_dispatch_a_screened_request_during_the_scan() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        fx.write_pending("scan-race", &valid_request("scan-race", "Lantern Society"));
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            || {
+                // The request has passed screening, but there is no marker yet.
+                std::thread::scope(|s| {
+                    s.spawn(|| queue_pass(&fx, &sender, Ok(false), fresh_chats()))
+                        .join()
+                        .unwrap();
+                });
+                fresh_chats()
+            },
+        );
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+        assert_eq!(fx.done("scan-race").unwrap()["result"]["ok"], true);
+        assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
     }
 
     #[test]

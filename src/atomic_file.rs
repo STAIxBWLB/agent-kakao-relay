@@ -1,4 +1,4 @@
-//! Write-temp-then-rename file publishing.
+//! Regular file reads and write-temp-then-rename file publishing.
 //!
 //! Same-directory tempfile, flush + fsync, atomic persist.
 
@@ -8,6 +8,21 @@ use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+/// Check the opened handle, not an earlier path lookup. A FIFO on the
+/// shared bus must not hang the worker and a symlink must not redirect it.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let file = fs::File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
 
 /// Atomically replace `path` with `content` (tempfile in the same directory,
 /// then rename). Parent directories are created as needed.
