@@ -7,7 +7,7 @@
 //! 1. `send.enabled` master switch — nothing is even inspected while off.
 //! 2. A request with an attachment fails as unsupported, whatever else it
 //!    holds: only text is sent, and its text is not sent alone.
-//! 3. The chat must be in the config's `send_allowed` allowlist.
+//! 3. The chat must be enabled and in the config's `send_allowed` allowlist.
 //! 4. The chat name is re-resolved against a fresh chats scan: exactly one
 //!    room, not an ambiguous title, else no send (also when the scan
 //!    failed). We never guess a room. The driver's `send` then opens it with
@@ -15,7 +15,8 @@
 //!
 //! Every rail but the fourth needs no KakaoTalk: a pass settles those
 //! requests first and runs the Chats-tab guard and the scan only when a
-//! request is left to send.
+//! request is left to send. Enabled, send-allowed and master settings are
+//! reloaded after that scan before the in-flight marker is written.
 //!
 //! A failed, refused or unverified send is archived as failed and never
 //! retried: a send whose press went out may have arrived. Before the
@@ -64,7 +65,8 @@ impl Drop for QueueLock {
 /// The lock file is stable and intentionally never removed: unlinking it
 /// could let two processes lock different inodes at the same path.
 fn try_queue_lock(state_dir: &Path) -> Result<Option<QueueLock>, String> {
-    fs::create_dir_all(state_dir).map_err(|error| format!("cannot create state dir: {error}"))?;
+    crate::atomic_file::create_private_dir_all(state_dir)
+        .map_err(|error| format!("cannot create state dir: {error}"))?;
     let path = state_dir.join("send-queue.lock");
     let fd = rustix::fs::open(
         &path,
@@ -314,11 +316,11 @@ fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
 
 /// One pass over outbox/pending/, oldest first. Called by the poller loop
 /// after each cycle; the caller already checked the pause flag.
-pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path) {
+pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path, config_path: &Path) {
     if !config.send.enabled {
         return;
     }
-    run_queue(
+    run_queue_with_current_config(
         config,
         client,
         state_dir,
@@ -330,6 +332,7 @@ pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path) {
             )
         },
         || fresh_rooms(client, config, state_dir),
+        || Config::load(config_path).map_err(|error| error.to_string()),
     );
 }
 
@@ -339,6 +342,7 @@ pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path) {
 /// allowlist, no text) is settled first; the guard and the scan run only
 /// when a request is left to send, so an attachment
 /// request never drives KakaoTalk.
+#[cfg(test)]
 fn run_queue(
     config: &Config,
     sender: &dyn Sender,
@@ -346,6 +350,20 @@ fn run_queue(
     now: SystemTime,
     mut guard: impl FnMut() -> Result<bool, String>,
     fresh: impl FnOnce() -> FreshRooms,
+) {
+    run_queue_with_current_config(config, sender, state_dir, now, &mut guard, fresh, || {
+        Ok(config.clone())
+    });
+}
+
+fn run_queue_with_current_config(
+    config: &Config,
+    sender: &dyn Sender,
+    state_dir: &Path,
+    now: SystemTime,
+    mut guard: impl FnMut() -> Result<bool, String>,
+    fresh: impl FnOnce() -> FreshRooms,
+    mut load_current_config: impl FnMut() -> Result<Config, String>,
 ) {
     if !config.send.enabled {
         return;
@@ -391,7 +409,33 @@ fn run_queue(
         if state::is_paused(state_dir) {
             break;
         }
-        let outcome = send_one(screened, &path, &fresh, sender, state_dir);
+        let current_config = match load_current_config() {
+            Ok(current) => current,
+            Err(error) => {
+                log_outcome(
+                    state_dir,
+                    &path,
+                    &QueueOutcome::Deferred(format!(
+                        "cannot reload config before dispatch: {error}; not sent"
+                    )),
+                );
+                break;
+            }
+        };
+        if !current_config.send.enabled {
+            break;
+        }
+        if current_config.sync_root() != sync_root {
+            log_outcome(
+                state_dir,
+                &path,
+                &QueueOutcome::Deferred(
+                    "sync_root changed after screening; not sent from the old queue".into(),
+                ),
+            );
+            break;
+        }
+        let outcome = send_one(screened, &current_config, &path, &fresh, sender, state_dir);
         log_outcome(state_dir, &path, &outcome);
     }
 }
@@ -498,7 +542,7 @@ pub fn process_one(
         Err(error) => return QueueOutcome::Deferred(format!("{error}; not sent")),
     };
     match screen_one(config, sync_root, pending_path, state_dir, now) {
-        Ok(screened) => send_one(screened, pending_path, fresh, sender, state_dir),
+        Ok(screened) => send_one(screened, config, pending_path, fresh, sender, state_dir),
         Err(outcome) => outcome,
     }
 }
@@ -611,11 +655,14 @@ fn screen_one(
         ));
     }
 
-    // Rail 1: send allowlist (separate from read management).
-    let Some(room) = config.chat(&chat).filter(|c| c.send_allowed) else {
+    // Rail 1: reads and sends must both be enabled for this room.
+    let Some(room) = config
+        .chat(&chat)
+        .filter(|room| room.enabled && room.send_allowed)
+    else {
         return Err(fail(
             request,
-            format!("chat '{chat}' is not in the send_allowed allowlist"),
+            format!("chat '{chat}' is not in the enabled send_allowed allowlist"),
         ));
     };
 
@@ -667,6 +714,7 @@ pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
 /// Rail 2 against the fresh scan, then the send.
 fn send_one(
     screened: Screened,
+    config: &Config,
     pending_path: &Path,
     fresh: &FreshRooms,
     sender: &dyn Sender,
@@ -680,6 +728,22 @@ fn send_one(
         kind,
         text,
     } = screened;
+
+    // The scan resolved duplicate titles using the original room kind.
+    // A changed kind would authorize a different destination.
+    if !config
+        .chat(&chat)
+        .is_some_and(|room| room.enabled && room.send_allowed && room.kind == kind)
+    {
+        return fail_and_archive(
+            state_dir,
+            pending_path,
+            &done_path,
+            &marker,
+            request,
+            format!("chat '{chat}' is no longer in the enabled send_allowed allowlist; not sent"),
+        );
+    };
 
     // Rail 2: exactly one room in a fresh chats scan, not an ambiguous title.
     let resolved = match fresh {
@@ -892,6 +956,7 @@ mod tests {
                     enabled: true,
                     priority: crate::config::Priority::High,
                     send_allowed: true,
+                    files_allowed: false,
                     kind: None,
                 }],
                 ..Config::default()
@@ -994,9 +1059,10 @@ mod tests {
         // Config allows it, but the fresh scan does not know the room.
         fx.config.chats.push(crate::config::ChatConfig {
             name: "Ghost Room".to_string(),
-            enabled: false,
+            enabled: true,
             priority: crate::config::Priority::Medium,
             send_allowed: true,
+            files_allowed: false,
             kind: None,
         });
         let path = fx.write_pending("req-3", &valid_request("req-3", "Ghost Room"));
@@ -1496,6 +1562,7 @@ esac
         config.chats[0].name = "Garden Club".to_string();
         config.chats.push(crate::config::ChatConfig {
             name: "Chess Circle".to_string(),
+            enabled: true,
             send_allowed: true,
             ..Default::default()
         });
@@ -1901,6 +1968,70 @@ esac
             },
         );
         (guards, scans)
+    }
+
+    #[test]
+    fn dispatch_rechecks_enabled_and_send_allowed_after_the_scan() {
+        for (id, enabled, send_allowed, kind) in [
+            ("disabled", false, true, None),
+            ("denied", true, false, None),
+            ("changed", true, true, Some(RoomKind::Group)),
+        ] {
+            let fx = Fixture::new(true);
+            let sender = MockSender::new();
+            let mut current = fx.config.clone();
+            current.chats[0].enabled = enabled;
+            current.chats[0].send_allowed = send_allowed;
+            current.chats[0].kind = kind;
+            let path = fx.write_pending(id, &valid_request(id, "Lantern Society"));
+
+            run_queue_with_current_config(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                future_now(),
+                || Ok(false),
+                fresh_chats,
+                || Ok(current.clone()),
+            );
+
+            assert!(!path.exists(), "the refusal must be terminal");
+            let done = fx.done(id).expect("terminal refusal is archived");
+            assert_eq!(done["result"]["ok"], false);
+            assert!(done["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("no longer"));
+            assert!(sender.texts.lock().unwrap().is_empty());
+            assert!(!marker_path(&fx.state_dir, id).exists());
+        }
+    }
+
+    #[test]
+    fn dispatch_leaves_pending_when_master_switch_turns_off_after_the_scan() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let mut current = fx.config.clone();
+        current.send.enabled = false;
+        let path = fx.write_pending(
+            "master-off",
+            &valid_request("master-off", "Lantern Society"),
+        );
+
+        run_queue_with_current_config(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            fresh_chats,
+            || Ok(current.clone()),
+        );
+
+        assert!(path.exists(), "master-off leaves the request pending");
+        assert!(fx.done("master-off").is_none());
+        assert!(sender.texts.lock().unwrap().is_empty());
+        assert!(!marker_path(&fx.state_dir, "master-off").exists());
     }
 
     #[test]

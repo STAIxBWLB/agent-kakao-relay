@@ -77,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             enabled: true,
             priority: Priority::Medium,
             send_allowed: false,
+            files_allowed: false,
             kind: None,
         });
         let file = rooms::rooms_file(
@@ -117,15 +118,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.kakao_ready = probe.ready;
         runtime.kakao_detail = Some(probe.detail);
     }
-    let app = ui::router(Arc::new(ui::AppState {
-        config_path,
-        config: RwLock::new(config),
-        runtime: Arc::new(RwLock::new(runtime)),
-        state_dir,
-        room_operation: RwLock::new(None),
-    }))
-    .layer(middleware::from_fn_with_state(name, scope));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let app = ui::router(
+        Arc::new(ui::AppState {
+            config_path,
+            config: RwLock::new(config),
+            runtime: Arc::new(RwLock::new(runtime)),
+            state_dir,
+            room_operation: RwLock::new(None),
+        }),
+        listener.local_addr()?,
+    )?
+    .layer(middleware::from_fn_with_state(name, scope));
     println!("isolated registration fixture listening on 127.0.0.1:{port}; no poller or sends");
     axum::serve(listener, app).await?;
     Ok(())

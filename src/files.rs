@@ -37,6 +37,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1217,9 +1218,11 @@ impl MessageIndex {
 /// it cannot carry the lock). Released when the returned file is dropped.
 pub fn lock_manifest(sync_root: &Path) -> Result<fs::File, String> {
     let dir = sync_root.join("media");
-    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    crate::atomic_file::create_private_dir_all(&dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     let path = dir.join("captured.jsonl.lock");
     let lock = fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .append(true)
         .open(&path)
@@ -1278,6 +1281,7 @@ fn append_capture(sync_root: &Path, entry: &Captured, recovered: bool) -> Result
         .map_err(|err| format!("cannot serialize manifest entry: {err}"))?;
     line.push('\n');
     let mut file = fs::OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .append(true)
         .open(&path)
@@ -1482,6 +1486,22 @@ fn adopt_existing_file(
     recently_modified(&path).then_some(path)
 }
 
+// KakaoTalk creates these files in a different process, outside our umask.
+// Leave pre-existing files adopted without a Save press alone.
+fn protect_download(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = crate::atomic_file::open_regular(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.mode() & 0o077 != 0 {
+        if meta.nlink() != 1 {
+            return Err("cannot restrict a shared hard link".into());
+        }
+        file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o600))
+            .map_err(|e| format!("cannot restrict download permissions: {e}"))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct Downloads<'a> {
     root: &'a Path,
@@ -1550,7 +1570,7 @@ impl Downloads<'_> {
         if source.parent() != Some(self.root) {
             return Err("download outside configured root; check files.download_dir".into());
         }
-        match fs::create_dir(&dir) {
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => (),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(err) => return Err(failure(err)),
@@ -2640,7 +2660,14 @@ pub fn capture_room(
                         continue;
                     };
                     let recovered = folder.is_some() && folder.as_deref() == saved.parent();
-                    let saved = match downloads.place(slug, &saved, &file.name, &claimed) {
+                    let protect = if adopted {
+                        Ok(())
+                    } else {
+                        protect_download(&saved)
+                    };
+                    let saved = match protect
+                        .and_then(|()| downloads.place(slug, &saved, &file.name, &claimed))
+                    {
                         Ok(path) => path,
                         Err(err) => {
                             claimed.insert(saved);
@@ -2769,7 +2796,7 @@ pub fn reconcile_pending(
     sync_root: &Path,
     today: NaiveDate,
 ) -> ReconcileReport {
-    reconcile_pending_with_folders(ring, download_dir, sync_root, today, false)
+    reconcile_pending_with_folders(ring, download_dir, sync_root, today, false, |_| true)
 }
 
 pub(crate) fn reconcile_pending_with_folders(
@@ -2778,6 +2805,7 @@ pub(crate) fn reconcile_pending_with_folders(
     sync_root: &Path,
     today: NaiveDate,
     room_folders: bool,
+    allowed: impl Fn(&str) -> bool,
 ) -> ReconcileReport {
     let mut report = ReconcileReport::default();
     if let Err(err) = ring.seed(sync_root, today) {
@@ -2787,6 +2815,9 @@ pub(crate) fn reconcile_pending_with_folders(
     let mut claimed = ring.claimed_paths_seed();
     let rooms: Vec<String> = ring.pending.keys().cloned().collect();
     for room in rooms {
+        if !allowed(&room) {
+            continue;
+        }
         reconcile_room(
             ring,
             &room,
@@ -2863,7 +2894,9 @@ fn reconcile_room(
         });
         if let Some(saved) = promotable {
             let recovered = folder.is_some() && folder.as_deref() == saved.parent();
-            let saved = match downloads.place(&entry.slug, &saved, &entry.name, claimed) {
+            let saved = match protect_download(&saved)
+                .and_then(|()| downloads.place(&entry.slug, &saved, &entry.name, claimed))
+            {
                 Ok(path) => path,
                 Err(err) => {
                     claimed.insert(saved);
@@ -3799,7 +3832,7 @@ pub(crate) mod tests {
         ring.add_pending("", entry);
         ring.persist().unwrap();
         let run = |ring: &mut FileRing| {
-            reconcile_pending_with_folders(ring, root.path(), sync.path(), today(), true)
+            reconcile_pending_with_folders(ring, root.path(), sync.path(), today(), true, |_| true)
         };
         assert_eq!(run(&mut ring).still_pending, 1);
         fs::write(root.path().join(name), vec![1; 1024]).unwrap();
@@ -3866,13 +3899,40 @@ pub(crate) mod tests {
         assert_eq!(pass.failed, 1);
         assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
         ring.add_pending("", entry);
-        let retry =
-            reconcile_pending_with_folders(&mut ring, root.path(), sync.path(), today(), true);
+        let retry = reconcile_pending_with_folders(
+            &mut ring,
+            root.path(),
+            sync.path(),
+            today(),
+            true,
+            |_| true,
+        );
         for errors in [pass.errors, retry.errors] {
             assert!(errors.iter().any(|err| err.contains(&slug)
                 && err.contains(name)
                 && err.contains("non-directory")));
         }
+    }
+
+    #[test]
+    fn new_downloads_are_private_and_links_cannot_redirect_permission_changes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("report.txt");
+        let link = dir.path().join("shortcut");
+        fs::write(&file, "invented").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&file, &link).unwrap();
+        assert!(protect_download(&link).is_err());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        protect_download(&file).unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

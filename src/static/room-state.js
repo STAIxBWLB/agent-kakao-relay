@@ -94,6 +94,11 @@
       name = key(name); if (!fields.includes(field)) throw new Error('Unknown room field');
       const room = this.confirmed.get(name); if (!room || !room.configured) return;
       const draft = this.drafts.get(name) || {};
+      const managed = draft.managed ? draft.managed.value : room.managed;
+      if (field === 'send_allowed' && value && !managed) return;
+      if (field === 'managed' && !value && draft.send_allowed?.value === true && !room.send_allowed) {
+        delete draft.send_allowed;
+      }
       // Keep the new version even when reverting during an in-flight save.
       if (value === room[field] && !this.local) delete draft[field];
       else draft[field] = { value, version: ++this.version };

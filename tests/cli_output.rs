@@ -315,6 +315,23 @@ schedule: {time: '06:00'}
 }
 
 #[test]
+fn non_loopback_bind_never_starts_a_listener_or_workers() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".agent-kakao-relay");
+    fs::create_dir(&dir).unwrap();
+    for bind in ["0.0.0.0:0", "[::]:0", "elsewhere.invalid:8787"] {
+        fs::write(dir.join("config.yaml"), format!("ui: {{bind: '{bind}'}}\n")).unwrap();
+        let before = contents(home.path());
+        for args in [&[][..], &["doctor", "--config-only"]] {
+            let out = cli(home.path(), args).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+            assert_eq!(contents(home.path()), before);
+        }
+    }
+}
+
+#[test]
 fn an_occupied_ui_port_stops_startup_before_storage_or_workers() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".agent-kakao-relay");
@@ -434,6 +451,7 @@ fn install_and_pause_say_whether_anything_changed() {
     );
     let original = fs::read_to_string(&plist).unwrap();
     assert!(original.contains(&format!("<key>Label</key>\n    <string>{label}</string>")));
+    assert!(original.contains("<key>Umask</key>\n    <integer>63</integer>"));
     assert_eq!(fs::read(&legacy).unwrap(), b"original");
     fs::write(&plist, "old definition").unwrap();
     assert!(go("install").contains("replaced the existing one"));
@@ -1249,17 +1267,20 @@ fn a_heartbeat_that_cannot_be_read_is_not_a_missing_one() {
 
 #[test]
 fn rooms_commands_use_the_authenticated_daemon_and_revision() {
+    exercise_room_client(true);
+    exercise_room_client(false);
+}
+
+fn exercise_room_client(explicit: bool) {
     use std::io::{BufRead, BufReader, Read, Write};
     let home = setup();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    fs::write(
-        home.path().join(".agent-kakao-relay/config.yaml"),
-        format!(
-            "ui:\n  bind: '{}'\n  token: synthetic\n",
-            listener.local_addr().unwrap()
-        ),
-    )
-    .unwrap();
+    let profile = home.path().join(".agent-kakao-relay");
+    let mut config = agent_kakao_relay::config::Config::default();
+    config.ui.bind = listener.local_addr().unwrap().to_string();
+    config.ui.token = explicit.then(|| "synthetic".to_owned());
+    config.save(&profile.join("config.yaml")).unwrap();
+    let secret = config.ui.load_or_create_token(&profile).unwrap();
     let server = std::thread::spawn(move || {
         let mut renamed = false;
         for expected in [
@@ -1278,7 +1299,11 @@ fn rooms_commands_use_the_authenticated_daemon_and_revision() {
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
             }
             assert!(headers.starts_with(expected));
-            assert!(headers.contains("Authorization: Bearer synthetic"));
+            assert!(headers.contains(&format!("Authorization: Bearer {secret}\r\n")));
+            assert!(headers.contains(&format!(
+                "Origin: http://{}",
+                listener.local_addr().unwrap()
+            )));
             let size = headers
                 .lines()
                 .find_map(|s| s.strip_prefix("Content-Length: "))

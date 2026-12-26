@@ -3,7 +3,7 @@
 use crate::{config_error, config_path, output, Config, ExitCode};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -63,48 +63,31 @@ fn transport(error: impl std::fmt::Display, writing: bool) -> Problem {
     }
 }
 
-fn connect(bind: &str) -> Result<(TcpStream, SocketAddr), Problem> {
-    let problem = |reason: &str| {
-        Problem {
-        message: format!("Cannot use ui.bind {bind:?} for room commands ({reason})"),
-        next: "Set ui.bind to a loopback address in config.yaml and restart the relay, or use the room list in the web UI",
-    }
-    };
-    // Resolve once, then connect only to a checked socket address. Never
-    // send an authorization header to an external address or retry a POST.
-    let addresses = bind
-        .to_socket_addrs()
-        .map_err(|e| problem(&e.to_string()))?;
-    let mut last_error = None;
-    for addr in addresses.filter(|addr| addr.ip().is_loopback()) {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-            Ok(stream) => return Ok((stream, addr)),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    match last_error {
-        Some(error) => Err(Problem {
-            message: format!("Cannot reach the local relay at ui.bind {bind:?} ({error})"),
-            next: "Check that the relay is running at ui.bind in config.yaml, or use the room list in the web UI",
-        }),
-        None => Err(problem("no loopback address")),
-    }
+fn connect(addr: SocketAddr) -> Result<TcpStream, Problem> {
+    TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|error| Problem {
+        message: format!("Cannot reach the local relay at ui.bind {addr} ({error})"),
+        next: "Check that the relay is running at ui.bind in config.yaml, or use the room list in the web UI",
+    })
 }
 
 fn token_error() -> Problem {
     Problem {
         message: "Invalid or rejected ui.token".into(),
-        next:
-            "Check ui.token in config.yaml against the running relay and remove control characters",
+        next: "Check ui.token in config.yaml or the private ui.token file created by the running relay",
     }
 }
 
 fn request(config: &Config, suffix: &str, payload: Option<Value>) -> Result<Value, Problem> {
-    let token = config.ui.token.as_deref().unwrap_or_default();
-    if token.chars().any(char::is_control) {
-        return Err(token_error());
-    }
-    let (mut stream, addr) = connect(&config.ui.bind)?;
+    let addr = config.ui.loopback_addr().ok_or_else(|| Problem {
+        message: format!("Cannot use ui.bind {:?} for room commands (no loopback address)", config.ui.bind),
+        next: "Set ui.bind to a loopback address in config.yaml and restart the relay, or use the room list in the web UI",
+    })?;
+    let token = config
+        .ui
+        .client_token(&agent_kakao_relay::config::config_dir())
+        .map_err(|_| token_error())?;
+    let mut stream = connect(addr)?;
+    let host = agent_kakao_relay::config::http_authority(addr);
     // A scan, open, read and stale retry can take several minutes.
     let timeout = Some(Duration::from_secs(600));
     stream
@@ -116,7 +99,7 @@ fn request(config: &Config, suffix: &str, payload: Option<Value>) -> Result<Valu
     let writing = payload.is_some();
     let method = if writing { "POST" } else { "GET" };
     let body = payload.map(|data| data.to_string()).unwrap_or_default();
-    let request=format!("{method} /api/rooms{suffix} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    let request=format!("{method} /api/rooms{suffix} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
     stream
         .write_all(request.as_bytes())
         .map_err(|e| transport(e, writing))?;
@@ -235,9 +218,13 @@ mod tests {
     fn localhost_uses_loopback_and_token_errors_never_echo_the_secret() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bind = format!("localhost:{}", listener.local_addr().unwrap().port());
-        let (_, address) = connect(&bind).unwrap();
-        assert_eq!(address, listener.local_addr().unwrap());
         let mut config = Config::default();
+        config.ui.bind = bind;
+        let address = config.ui.loopback_addr().unwrap();
+        assert_eq!(
+            connect(address).unwrap().peer_addr().unwrap(),
+            listener.local_addr().unwrap()
+        );
         config.ui.token = Some("private\nvalue".into());
         let error = request(&config, "", None).unwrap_err();
         assert!(error.next.contains("ui.token") && !error.message.contains("private"));

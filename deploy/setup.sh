@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # setup.sh: agent-kakao-relay installer (idempotent)
 #
-# 한 번 실행하면 relay 바이너리 설치, KakaoTalk 설치, config 시드, 데이터 폴더
+# 한 번 실행하면 relay 바이너리 설치, KakaoTalk 설치, 데이터 폴더
 # 생성, launchd 등록까지 끝난다. GUI 권한/로그인 단계는 스크립트가 열어주는
 # 화면에서 직접 승인해야 한다.
 #
-# 주의: config가 없으면 예제 config를 복사하고 바로 서비스를 시작한다. 예제의 방
-# 12개는 지어낸 이름이고 모두 enabled: true다. 내 방으로 바꾼 config를
-# ~/.agent-kakao-relay/config.yaml에 먼저 두고 실행하는 것을 권한다.
+# 첫 실행 시 데몬이 방 목록이 비어 있는 설정을 만듭니다. 기존 설정은 유지합니다.
 #
 # 사용: ./setup.sh [--with-pmset]
 #   --with-pmset  sudo pmset으로 절전 해제까지 적용 (암호 입력 필요)
 
 set -euo pipefail
+umask 077
 
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$HOME/.agent-kakao-relay"
@@ -105,23 +104,18 @@ if [[ ! -L "$AKAKAO_LINK" ]]; then
 fi
 log "akakao link: $AKAKAO_LINK"
 
-# 4. config 시드 (기존 config 보존)
-if [[ ! -f "$CONFIG" ]]; then
-  if [[ -f "$BUNDLE_DIR/config.example.yaml" ]]; then
-    install -m 600 "$BUNDLE_DIR/config.example.yaml" "$CONFIG"
-  else
-    "$BIN" >/dev/null 2>&1 & sleep 1; kill $! 2>/dev/null || true  # 첫 실행 시 자동 시드
-    [[ -f "$CONFIG" ]] || die "config 시드 실패: $CONFIG"
-  fi
-  log "config 시드: $CONFIG (send 전부 비활성)"
-  warn "chats의 방 12개는 지어낸 예시이며 모두 켜져 있습니다. 내 방 이름으로 바꾸세요: $CONFIG"
-else
+# 4. Only the daemon seeds a missing config. Never start a second relay to
+# write it or copy rooms from the documentation example.
+BUS_ROOT=""
+if [[ -f "$CONFIG" ]]; then
   log "기존 config 유지: $CONFIG"
+  BUS_ROOT="$(sed -n 's/^sync_root:[[:space:]]*//p' "$CONFIG" | head -1 \
+  | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")"
+else
+  log "첫 실행 시 빈 방 목록으로 시작합니다: $CONFIG"
 fi
 
-# 5. 데이터 폴더: config의 sync_root (못 읽으면 예제 config의 기본값)
-BUS_ROOT="$(sed -n 's/^sync_root:[[:space:]]*//p' "$CONFIG" | head -1 \
-  | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")"
+# 5. 데이터 폴더
 [[ -n "$BUS_ROOT" ]] || BUS_ROOT="$HOME/kakao-relay-data"
 # shellcheck disable=SC2088  # the literal ~ from the config is what is compared
 if [[ "$BUS_ROOT" == "~" || "$BUS_ROOT" == "~/"* ]]; then BUS_ROOT="$HOME${BUS_ROOT:1}"; fi
@@ -159,8 +153,9 @@ cat <<EOF
   1. Accessibility: agent-kakao-relay, agent-kakao-driver 허용 (지금 열린 화면)
   2. KakaoTalk 실행 -> 로그인 (주의: 다른 맥의 카카오톡은 로그아웃될 수 있음)
   3. 파일 수집을 켤 때만: KakaoTalk의 다운로드 폴더와 config의
-     files.download_dir를 같은 폴더로 지정
-  4. http://127.0.0.1:8787 에서 관리 방 선택 또는 정확한 이름 검증 후 추가
+     files.download_dir를 같은 폴더로 지정하고 files.enabled와 방별 files_allowed 활성화
+  4. http://127.0.0.1:8787 에서 ~/.agent-kakao-relay/ui.token 파일 또는 설정에
+     지정한 토큰을 입력한 뒤 관리 방 선택 또는 정확한 이름 검증 후 추가
 ================================================================
 EOF
 

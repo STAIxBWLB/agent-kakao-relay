@@ -9,8 +9,25 @@ test('drafts in every editable field survive unrelated registration and scan sna
   state.edit('A', 'managed', false); state.edit('A', 'priority', 'high'); state.edit('A', 'send_allowed', true);
   state.merge(payload([room('A'), room('B')], 'r2'));
   assert.equal(state.confirmed.get('A').priority, 'medium');
-  assert.deepEqual(state.rows()[0], room('A', { managed: false, priority: 'high', send_allowed: true }));
-  assert.deepEqual(state.snapshot().body, { rooms: [{ name: 'A', managed: false, priority: 'high', send_allowed: true }], revision: 'r2' });
+  assert.deepEqual(state.rows()[0], room('A', { managed: false, priority: 'high' }));
+  assert.deepEqual(state.snapshot().body, { rooms: [{ name: 'A', managed: false, priority: 'high', send_allowed: false }], revision: 'r2' });
+});
+
+test('turning off a room drops a new send grant and a disabled room cannot enable sending', () => {
+  const state = new RoomState(); state.merge(payload([room('A')]));
+  state.edit('A', 'send_allowed', true);
+  assert.equal(state.rows()[0].send_allowed, true);
+  state.edit('A', 'managed', false);
+  assert.equal(state.rows()[0].send_allowed, false);
+  state.edit('A', 'send_allowed', true);
+  assert.equal(state.rows()[0].send_allowed, false);
+  assert.deepEqual(state.snapshot().body.rooms[0], { name: 'A', managed: false, send_allowed: false, priority: 'medium' });
+});
+
+test('turning off a room preserves a previously saved send flag', () => {
+  const state = new RoomState(); state.merge(payload([room('A', { send_allowed: true })]));
+  state.edit('A', 'managed', false);
+  assert.deepEqual(state.snapshot().body.rooms[0], { name: 'A', managed: false, send_allowed: true, priority: 'medium' });
 });
 
 test('only captured field versions are acknowledged, later edits stay dirty without false conflict', () => {
@@ -175,17 +192,122 @@ test('completed own IDs stop stale status blocking next room without hiding fore
 const vm = require('node:vm');
 const fs = require('node:fs');
 const appSource = fs.readFileSync(require('node:path').join(__dirname, '../src/static/app.js'), 'utf8');
-const apiSource = appSource.slice(appSource.indexOf('function headers()'), appSource.indexOf('\nasync function apiPost'));
-function browserApi(fetch) {
-  const context = vm.createContext({ fetch, localStorage: { getItem: () => null } });
+const apiSource = appSource.slice(appSource.indexOf('const tokenInput ='), appSource.indexOf('\n// ---- tabs'));
+const dashboard = require('../src/static/dashboard.js');
+function browserClient(fetch, options = {}) {
+  const input = { value: '' };
+  const status = { textContent: '' };
+  const stored = new Map(options.storageEntries || []);
+  const storage = {
+    getItem: key => stored.get(key) || null,
+    removeItem: key => stored.delete(key),
+    setItem: (key, value) => stored.set(key, value),
+  };
+  let refreshes = 0;
+  const origin = options.origin || 'http://127.0.0.1:8787';
+  const context = vm.createContext({
+    fetch, URL, K: dashboard.ko,
+    window: { location: { href: options.href || origin + '/', origin } },
+    document: { getElementById: id => id === 'token' ? input : status },
+    localStorage: storage,
+    refreshStatus: () => { refreshes++; },
+  });
   vm.runInContext(apiSource, context);
-  return context.api;
+  vm.runInContext('initializeAuthentication()', context);
+  const token = options.token === undefined ? 'synthetic-token' : options.token;
+  if (token !== null) {
+    input.value = token;
+    vm.runInContext('applyAuthentication()', context);
+  }
+  return { api: context.api, context, input, status, stored, get refreshes() { return refreshes; } };
 }
+function browserApi(fetch, options) { return browserClient(fetch, options).api; }
 function unknownOutcome(error) {
   assert.equal(error.code, 'mutation_outcome_unknown'); assert.equal(error.commit_outcome, 'unknown');
   assert.equal(error.committed, false); assert.equal(error.stage, 'response'); assert.equal(error.action, 'review_current_settings');
   return true;
 }
+
+test('startup clears the legacy stored token and does not poll before fresh input', async () => {
+  let requests = 0;
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      value: '', textContent: '', dataset: {}, classList: { contains: () => false, add() {}, remove() {} },
+      setAttribute() {}, addEventListener() {}, replaceChildren() {},
+    });
+    return nodes.get(id);
+  };
+  const stored = new Map([['kakaoRelayToken', 'stale synthetic token']]);
+  const intervals = [];
+  const context = vm.createContext({
+    RoomState, DashboardView: dashboard, URL,
+    document: { getElementById: get, querySelectorAll: () => [], querySelector: get },
+    window: { location: { href: 'http://127.0.0.1:8787/', origin: 'http://127.0.0.1:8787' }, addEventListener() {} },
+    localStorage: { removeItem: key => stored.delete(key), getItem: key => stored.get(key) || null },
+    fetch: async () => { requests++; throw new Error('should not run'); },
+    setInterval: callback => { intervals.push(callback); },
+  });
+  vm.runInContext(appSource, context);
+  assert.equal(stored.has('kakaoRelayToken'), false);
+  assert.equal(get('token').value, '');
+  assert.equal(get('token-status').textContent, dashboard.ko.tokenRequired);
+  assert.equal(requests, 0);
+  await intervals[0]();
+  assert.equal(requests, 0);
+});
+
+test('entering a token clears the password field and keeps the bearer only in memory', async () => {
+  let request;
+  const client = browserClient(async (url, options) => {
+    request = { url, options };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { token: null });
+  client.input.value = 'synthetic bearer value';
+  vm.runInContext('applyAuthentication()', client.context);
+  assert.equal(client.input.value, '');
+  assert.equal(client.status.textContent, dashboard.ko.tokenApplied);
+  assert.equal(client.stored.has('kakaoRelayToken'), false);
+  await client.api('/api/status');
+  assert.equal(request.options.headers.Authorization, 'Bearer synthetic bearer value');
+  assert.equal(request.options.redirect, 'error');
+  assert.equal(request.options.credentials, 'omit');
+  assert.equal(client.stored.has('kakaoRelayToken'), false);
+});
+
+test('a same-origin embedded page uses its own origin and does not follow redirects', async () => {
+  let request;
+  const client = browserClient(async (url, options) => {
+    request = { url, options };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }, { href: 'http://127.0.0.1:8787/embed/dashboard', origin: 'http://127.0.0.1:8787' });
+  await client.api('/api/status');
+  assert.equal(new URL(request.url).origin, 'http://127.0.0.1:8787');
+  assert.equal(new URL(request.url).pathname, '/api/status');
+  assert.equal(request.options.redirect, 'error');
+  assert.equal(request.options.headers.Authorization, 'Bearer synthetic-token');
+  assert.equal(await vm.runInContext('new URL("/api/status", window.location.href).origin === window.location.origin', client.context), true);
+});
+
+test('API rejects a cross-origin path before sending its bearer', async () => {
+  let requests = 0;
+  const client = browserClient(async () => { requests++; throw new Error('should not run'); });
+  await assert.rejects(client.api('//outside.example/api/status'), new RegExp(dashboard.ko.sameOriginApi));
+  assert.equal(requests, 0);
+});
+
+test('a 401 clears the in-memory token and asks for fresh input without echoing it', async () => {
+  let requests = 0;
+  const client = browserClient(async () => { requests++; return { ok: false, status: 401 }; });
+  await assert.rejects(client.api('/api/status'), error => error.httpStatus === 401 && error.message === '401');
+  assert.equal(vm.runInContext('authToken', client.context), null);
+  assert.equal(client.input.value, '');
+  assert.equal(client.status.textContent, dashboard.ko.tokenRejected);
+  assert.equal(client.status.textContent.includes('synthetic-token'), false);
+  assert.equal(client.stored.has('kakaoRelayToken'), false);
+  await assert.rejects(client.api('/api/status'), error => error.httpStatus === 401);
+  assert.equal(requests, 1);
+});
 
 test('actual room POST api marks transport loss unknown without retry or exposing the cause message', async () => {
   let requests = 0;
@@ -332,7 +454,7 @@ test('plain HTTP refusals keep the full api error below the appropriate guidance
       return true;
     });
   }
-  assert.match(view.diagnostic('401'), /인증 토큰/);
+  assert.match(view.diagnostic('401'), /토큰 파일 또는 ui[.]token/);
 });
 
 test('send test separates an HTTP refusal from a lost, unreadable or failed response', async () => {
@@ -342,8 +464,12 @@ test('send test separates an HTTP refusal from a lost, unreadable or failed resp
   const button = { addEventListener: (_, listener) => { send = listener; }, disabled: false };
   const document = { getElementById: id => id === 'send-test' ? button : out };
   const source = (from, to) => appSource.slice(appSource.indexOf(from), appSource.indexOf(to));
-  const context = vm.createContext({ document, K, causeText, diagnostic, statusData: { paused: true }, localStorage: { getItem: () => null } });
-  vm.runInContext(source('function headers()', '// ---- tabs') +
+  const context = vm.createContext({
+    document, K, causeText, diagnostic, statusData: { paused: true }, URL,
+    window: { location: { href: 'http://127.0.0.1:8787/', origin: 'http://127.0.0.1:8787' } },
+    localStorage: { getItem: () => null, removeItem() {} }, refreshStatus() {},
+  });
+  vm.runInContext(apiSource + "\nauthToken = 'synthetic-token';" +
     source('function errorMessage(', 'function appendResult(') +
     source('// ---- send test', '// ---- queue'), context);
   let requests = 0;
@@ -359,10 +485,11 @@ test('send test separates an HTTP refusal from a lost, unreadable or failed resp
     [{ ok: true, json: async () => ({}) }, K.checkSend],
     [null, K.checkSend],
   ]) {
+    vm.runInContext("authToken = 'synthetic-token'", context);
     context.fetch = async () => { if (!response) throw new TypeError(); return response; };
     await send();
     assert.ok(out.textContent.startsWith(expected.trim()), out.textContent);
-    if (response?.status === 401) assert.match(out.textContent, /인증 토큰/);
+    if (response?.status === 401) assert.match(out.textContent, /토큰 파일 또는 ui[.]token/);
   }
 });
 
@@ -381,11 +508,12 @@ function roomPage() {
   const tab = get('tab');
   tab.dataset.tab = 'rooms';
   const page = vm.createContext({
-    RoomState, DashboardView: require('../src/static/dashboard.js'),
+    RoomState, DashboardView: require('../src/static/dashboard.js'), URL,
     document: { getElementById: get, querySelectorAll: selector => selector === '.tab' ? [tab] : [] },
-    window: get('window'), localStorage: { getItem: () => null }, Option: class {}, confirm: () => true,
+    window: { location: { href: 'http://127.0.0.1:8787/', origin: 'http://127.0.0.1:8787' }, addEventListener() {} }, localStorage: { getItem: () => null, removeItem() {} }, Option: class {}, confirm: () => true,
   });
-  vm.runInContext(appSource.slice(0, appSource.lastIndexOf('\nrefreshStatus();')), page);
+  vm.runInContext(appSource.slice(0, appSource.indexOf('\n// ---- token ----')), page);
+  vm.runInContext("authToken = 'synthetic-token'", page);
   page.renderRooms = page.updateRoomActions = page.renderNights = page.renderRoomCounts =
     page.refreshFiles = page.renderEscalated = () => {};
   return { page, get };
@@ -485,15 +613,16 @@ test('room list keeps the HTTP response and gives exactly one next step', async 
   for (const [status, body, hint] of [
     [500, '', /릴레이가 실행 중인지.*주소.*탭을 다시/],
     [404, '', /릴레이가 실행 중인지.*주소.*탭을 다시/],
-    [401, '', /인증 토큰/],
+    [401, '', /토큰 파일 또는 ui[.]token/],
     [500, 'permission denied', /저장/],
   ]) {
+    vm.runInContext("authToken = 'synthetic-token'", page);
     page.fetch = async () => ({ ok: false, status, text: async () => body });
     get('tab').click();
     await new Promise(resolve => setImmediate(resolve));
     const shown = get('rooms-updated').textContent;
     assert.match(shown, hint);
-    assert.ok(shown.includes(String(status) + (body ? ' ' + body : '')));
+    assert.ok(shown.includes(String(status) + (body ? ' ' + body : '')), String(status) + ' response text missing: ' + shown);
     if (status === 401 || body) assert.doesNotMatch(shown, /탭을 다시/);
   }
 });

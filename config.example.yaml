@@ -1,4 +1,5 @@
-# agent-kakao-relay configuration
+# Documentation only. This example enables 12 invented rooms.
+# First run creates a separate config with no rooms.
 # Location: ~/.agent-kakao-relay/config.yaml
 # All paths support ~ expansion.
 
@@ -25,9 +26,9 @@ read_limit: 30
 # person that has access to it.
 sync_root: ~/kakao-relay-data
 
-# Managed rooms (read + optionally send). `enabled` means managed/read;
-# `send_allowed` is a separate allowlist: being readable never implies
-# being writable.
+# Enable reads with `enabled`. Sending and downloading files also require
+# their global switches and separate room grants (`send_allowed` and
+# `files_allowed`). Both grants default to false, including on upgrade.
 # The 12 rooms below are invented samples. Replace them with your own rooms,
 # named exactly as KakaoTalk shows them, before you start the relay.
 chats:
@@ -35,6 +36,7 @@ chats:
     enabled: true
     priority: medium
     send_allowed: false
+    files_allowed: false
   - name: "Garden Club"
     enabled: true
     priority: medium
@@ -84,7 +86,7 @@ media:
   # Extra directories to watch for incoming media (correlation phase).
   cache_dirs: []
 
-# File capture: press the Save button on file bubbles in managed rooms and
+# File capture: press the Save button only for rooms with files_allowed and
 # record what landed in <sync_root>/media/captured.jsonl.
 files:
   # Master switch: no file bubble is ever pressed while this is false.
@@ -123,5 +125,5 @@ send:
 
 ui:
   bind: 127.0.0.1:8787
-  # Optional bearer token required for /api/* requests.
-  # token: "change-me"
+  # All API requests require a bearer token. Omit token to use the private
+  # generated file ~/.agent-kakao-relay/ui.token. Never share either secret.

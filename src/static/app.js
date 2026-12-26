@@ -24,14 +24,54 @@ let collectTotal = 0;
 let registrationInputVersion = 0;
 document.getElementById("room-add-name").addEventListener("input", () => { registrationInputVersion++; });
 
-function headers() {
-  const t = localStorage.getItem("kakaoRelayToken");
-  return t ? { "Authorization": "Bearer " + t } : {};
+const tokenInput = document.getElementById("token");
+const tokenStatus = document.getElementById("token-status");
+let authToken = null;
+let authGeneration = 0;
+
+function initializeAuthentication() {
+  authToken = null;
+  authGeneration++;
+  tokenInput.value = "";
+  tokenStatus.textContent = K.tokenRequired;
+  try { localStorage.removeItem("kakaoRelayToken"); } catch (_) {}
+}
+
+function applyAuthentication() {
+  const supplied = tokenInput.value;
+  tokenInput.value = "";
+  if (!supplied) {
+    clearAuthentication(K.tokenRequired);
+    return false;
+  }
+  authToken = supplied;
+  authGeneration++;
+  tokenStatus.textContent = K.tokenApplied;
+  refreshStatus();
+  return true;
+}
+
+function clearAuthentication(message) {
+  authToken = null;
+  authGeneration++;
+  tokenInput.value = "";
+  tokenStatus.textContent = message;
 }
 
 async function api(path, opts) {
-  opts = opts || {};
-  opts.headers = Object.assign({}, headers(), opts.headers || {});
+  if (!authToken) throw Object.assign(new Error("401"), { httpStatus: 401 });
+  const requestToken = authToken;
+  const requestGeneration = authGeneration;
+  let requestUrl;
+  try { requestUrl = new URL(path, window.location.href); }
+  catch (_) { throw new Error(K.sameOriginApi); }
+  if (requestUrl.origin !== window.location.origin || !requestUrl.pathname.startsWith("/api/")) {
+    throw new Error(K.sameOriginApi);
+  }
+  opts = Object.assign({}, opts || {});
+  opts.headers = Object.assign({}, opts.headers || {}, { "Authorization": "Bearer " + requestToken });
+  opts.redirect = "error";
+  opts.credentials = "omit";
   const roomMutation = opts.method === 'POST' && /^\/api\/rooms\/(add|scan|save|rename)$/.test(path);
   function responseFailure(cause, stage) {
     if (!roomMutation) return cause;
@@ -44,7 +84,7 @@ async function api(path, opts) {
     return error;
   }
   let res;
-  try { res = await fetch(path, opts); }
+  try { res = await fetch(requestUrl.href, opts); }
   catch (cause) {
     const error = responseFailure(cause, 'Request transport failed');
     if (cause?.name === 'TypeError') error.unreachable = true;
@@ -52,6 +92,7 @@ async function api(path, opts) {
   }
   if (res.status === 401) {
     // The relay checks the token before dispatching to any handler.
+    if (authGeneration === requestGeneration) clearAuthentication(K.tokenRejected);
     throw Object.assign(new Error('401'), { httpStatus: res.status });
   }
   if (!res.ok) {
@@ -293,6 +334,7 @@ async function stopCollecting(name) {
 }
 
 async function refreshStatus() {
+  if (!authToken) return;
   const generation = roomState.beginStatusRead();
   try {
     const response = await api("/api/status");
@@ -596,7 +638,7 @@ function renderRooms() {
       "</select></td>" +
       "<td class='room-status'></td>" +
       "<td><input type='checkbox' data-i='" + i + "' data-k='send_allowed'" +
-        (room.send_allowed ? " checked" : "") + (sendEnabled && room.configured ? "" : " disabled") +
+        (room.send_allowed ? " checked" : "") + (sendEnabled && room.configured && room.managed ? "" : " disabled") +
         " title='" + K.requiresSend + "'></td>" +
       "<td class='room-actions'></td>";
     tr.querySelector(".room-name").textContent = room.name;
@@ -683,7 +725,9 @@ function renderRooms() {
         updateCollectUi();
       } else {
         roomState.edit(cb.dataset.room, cb.dataset.k, cb.checked);
-        roomsData = roomState.rows(); updateRoomActions();
+        roomsData = roomState.rows();
+        if (cb.dataset.k === 'managed') renderRooms();
+        else updateRoomActions();
       }
     });
   });
@@ -949,12 +993,8 @@ async function loadQueue() {
 }
 
 // ---- token ----
-document.getElementById("token").value = localStorage.getItem("kakaoRelayToken") || "";
-document.getElementById("token-save").addEventListener("click", () => {
-  localStorage.setItem("kakaoRelayToken", document.getElementById("token").value);
-  refreshStatus();
-});
+initializeAuthentication();
+document.getElementById("token-save").addEventListener("click", applyAuthentication);
 
-refreshStatus();
-setInterval(refreshStatus, 5000);
+setInterval(() => { if (authToken) refreshStatus(); }, 5000);
 setInterval(tickCountdown, 1000);

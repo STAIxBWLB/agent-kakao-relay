@@ -26,8 +26,19 @@ pub const DEFAULT_FILES_ROOM_TIME_BUDGET_SECS: u64 = 120;
 /// `self_chat` is migrated, every other `kmsg.*` key is ignored.
 const KMSG_NOTE: &str = "config: the kmsg: section was removed; kmsg.self_chat was migrated to kakao.self_chat, every other kmsg.* key is ignored";
 
-/// Seed used when no config exists yet. Mirrors `config.example.yaml`.
-pub const DEFAULT_CONFIG_YAML: &str = include_str!("../config.example.yaml");
+/// The daemon is the only first-run writer, including in a setup bundle.
+pub const DEFAULT_CONFIG_YAML: &str = r#"schedule:
+  time: "03:00"
+chats: []
+media:
+  cache_dirs: []
+files:
+  enabled: false
+send:
+  enabled: false
+ui:
+  bind: 127.0.0.1:8787
+"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,8 +109,9 @@ pub struct ChatConfig {
     /// Managed rooms are read on every poll cycle.
     pub enabled: bool,
     pub priority: Priority,
-    /// Send allowlist is separate from read management.
+    /// Neither permission is implied by enabling reads.
     pub send_allowed: bool,
+    pub files_allowed: bool,
     /// `direct` (1:1) or `group`: tells this room apart from another room
     /// with the same title in KakaoTalk's chat list. Unset, the title
     /// alone must be unique. Any other value fails the config load.
@@ -228,7 +240,7 @@ pub struct SendConfig {
 #[serde(default)]
 pub struct UiConfig {
     pub bind: String,
-    /// Optional bearer token required for /api/* requests.
+    /// Explicit credential. Without it the daemon uses a private sidecar.
     pub token: Option<String>,
 }
 
@@ -260,6 +272,7 @@ impl Default for ChatConfig {
             enabled: false,
             priority: Priority::Medium,
             send_allowed: false,
+            files_allowed: false,
             kind: None,
         }
     }
@@ -291,6 +304,100 @@ impl FilesConfig {
             .map(str::trim)
             .filter(|dir| !dir.is_empty())
             .map(expand_tilde)
+    }
+}
+
+/// Browsers omit the default HTTP port from both Host and Origin.
+pub fn http_authority(addr: std::net::SocketAddr) -> String {
+    if addr.port() == 80 {
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        }
+    } else {
+        addr.to_string()
+    }
+}
+
+impl UiConfig {
+    /// Resolve the one supported hostname locally. Never bind or send a
+    /// credential to a DNS result, a wildcard address or a remote socket.
+    pub fn loopback_addr(&self) -> Option<std::net::SocketAddr> {
+        let addr: std::net::SocketAddr = match self.bind.strip_prefix("localhost:") {
+            Some(port) => ([127, 0, 0, 1], port.parse::<u16>().ok()?).into(),
+            None => self.bind.parse().ok()?,
+        };
+        addr.ip().is_loopback().then_some(addr)
+    }
+
+    /// The client must not mint a credential if the daemon hasn't started.
+    pub fn client_token(&self, profile: &Path) -> std::io::Result<String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let invalid = || std::io::Error::other("invalid or insecure UI credential");
+        if let Some(token) = self.token.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(invalid());
+            }
+            return Ok(token.to_owned());
+        }
+        let file = crate::atomic_file::open_regular(&profile.join("ui.token"))?;
+        let meta = file.metadata()?;
+        if meta.mode() & 0o077 != 0
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.nlink() != 1
+        {
+            return Err(invalid());
+        }
+        let mut token = String::new();
+        file.take(66).read_to_string(&mut token)?;
+        if token.ends_with('\n') {
+            token.pop();
+        }
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        Ok(token)
+    }
+
+    /// Publish a complete token without replacing one won by another starter.
+    /// Generated credentials never enter the serializable config.
+    pub fn load_or_create_token(&self, profile: &Path) -> std::io::Result<String> {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if self.token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return self.client_token(profile);
+        }
+        crate::atomic_file::create_private_dir_all(profile)?;
+        let dir = fs::symlink_metadata(profile)?;
+        if !dir.is_dir()
+            || dir.uid() != rustix::process::geteuid().as_raw()
+            || dir.mode() & 0o022 != 0
+        {
+            return Err(std::io::Error::other("unsafe relay profile directory"));
+        }
+        if dir.mode() & 0o077 != 0 {
+            fs::set_permissions(profile, fs::Permissions::from_mode(dir.mode() & 0o700))?;
+        }
+        match self.client_token(profile) {
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            result => return result,
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| std::io::Error::other("no OS randomness"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(profile)?;
+        for byte in bytes {
+            write!(temp, "{byte:02x}")?;
+        }
+        writeln!(temp)?;
+        temp.as_file().sync_all()?;
+        match temp.persist_noclobber(profile.join("ui.token")) {
+            Err(error) if error.error.kind() != ErrorKind::AlreadyExists => return Err(error.error),
+            _ => (),
+        }
+        self.client_token(profile)
     }
 }
 
@@ -405,8 +512,15 @@ impl Config {
 
     fn parse(raw: &str, path: &Path) -> Result<Self, String> {
         reject_explicit_null_schedule(raw)?;
-        let mut config: Config = serde_yaml::from_str(raw)
-            .map_err(|err| format!("cannot parse {}: {err}", path.display()))?;
+        let mut config: Config = serde_yaml::from_str(raw).map_err(|err| {
+            // Deserializer error text may contain the UI credential.
+            let detail = err.to_string();
+            if detail.starts_with("ui.") || detail.starts_with("ui:") {
+                format!("cannot parse {}: check the ui field types", path.display())
+            } else {
+                format!("cannot parse {}: {detail}", path.display())
+            }
+        })?;
         config.migrate_kmsg_block();
         config.normalize();
         config.validate()?;
@@ -438,7 +552,7 @@ impl Config {
         crate::atomic_file::write_atomic_private(path, yaml.as_bytes())
     }
 
-    /// Load the config, or seed it from the embedded example when missing.
+    /// Load the config, or start with no rooms when missing.
     pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
         match Self::load(path) {
             Err(ConfigError::NotFound(_)) => {
@@ -468,7 +582,7 @@ pub enum ConfigError {
 
 fn reject_explicit_null_schedule(raw: &str) -> Result<(), String> {
     let value: serde_yaml::Value = serde_yaml::from_str(raw)
-        .map_err(|err| format!("cannot inspect schedule config: {err}"))?;
+        .map_err(|_| "cannot inspect schedule config: invalid YAML".to_string())?;
     let Some(mapping) = value.as_mapping() else {
         return Ok(());
     };
@@ -651,23 +765,76 @@ mod tests {
     }
 
     #[test]
-    fn example_config_seeds_twelve_safe_chats() {
-        let config: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
-        assert_eq!(config.chats.len(), 12);
-        assert!(config.chats.iter().all(|c| c.enabled));
-        assert!(config
+    fn generated_tokens_are_private_stable_and_not_saved_in_config() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let path = profile.join("ui.token");
+        let mut ui = UiConfig::default();
+        assert!(ui.client_token(&profile).is_err());
+        assert!(!profile.exists());
+        let secret = ui.load_or_create_token(&profile).unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(ui.client_token(&profile).unwrap() == secret);
+        assert!(ui.load_or_create_token(&profile).unwrap() == secret);
+        assert!(!serde_yaml::to_string(&ui).unwrap().contains(&secret));
+        assert!(ui.load_or_create_token(&dir.path().join("other")).unwrap() != secret);
+        for (file, mode) in [(&profile, 0o700), (&path, 0o600)] {
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ui.load_or_create_token(&profile).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(ui.load_or_create_token(&profile).is_err());
+        fs::remove_file(&path).unwrap();
+        symlink(dir.path().join("other/ui.token"), &path).unwrap();
+        assert!(ui.load_or_create_token(&profile).is_err());
+        ui.token = Some("explicit".into());
+        assert_eq!(ui.load_or_create_token(&profile).unwrap(), "explicit");
+        ui.token = Some("invalid\r\nheader".into());
+        assert!(ui.load_or_create_token(&profile).is_err());
+    }
+
+    #[test]
+    fn token_validation_diagnostics_do_not_quote_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        for yaml in [
+            "ui: {token: [invented-sensitive]}",
+            "ui: {token: 'invented-sensitive'",
+        ] {
+            fs::write(&file, yaml).unwrap();
+            let error = Config::load(&file).unwrap_err().to_string();
+            assert!(!error.contains("invented-sensitive"));
+        }
+    }
+
+    #[test]
+    fn first_run_is_empty_and_existing_profiles_keep_their_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let config = Config::load_or_create(&path).unwrap();
+        assert!(config.chats.is_empty());
+        assert!(config.kakao.self_chat.is_none());
+        assert!(!config.send.enabled && !config.files.enabled);
+        assert!(config.media.cache_dirs.is_empty());
+        assert_eq!(config.schedule.unwrap().time, DEFAULT_SCHEDULE_TIME);
+        assert_eq!(config.ui.bind, DEFAULT_BIND);
+        assert!(config.ui.token.is_none());
+
+        let example = include_str!("../config.example.yaml");
+        fs::write(&path, example).unwrap();
+        let loaded = Config::load_or_create(&path).unwrap();
+        assert_eq!(loaded.chats.len(), 12);
+        assert!(loaded
             .chats
             .iter()
-            .all(|c| c.priority == Priority::Medium && !c.send_allowed));
-        assert_eq!(config.kakao.self_chat.as_deref(), Some("Notes to Self"));
-        assert_eq!(
-            config.schedule.as_ref().unwrap().time,
-            DEFAULT_SCHEDULE_TIME
-        );
-        assert_eq!(config.schedule_mode(), "daily");
-        // Safety: no notification secrets may ever leak into the seed.
-        assert!(!DEFAULT_CONFIG_YAML.contains("bot_token"));
-        assert!(!DEFAULT_CONFIG_YAML.contains("notification"));
+            .all(|c| c.enabled && !c.send_allowed && !c.files_allowed));
+        assert_eq!(fs::read_to_string(path).unwrap(), example);
     }
 
     #[test]
