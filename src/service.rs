@@ -64,6 +64,11 @@ impl Service {
         }
         let uid = std::fs::metadata(home).map(|home| home.uid().to_string());
         let launchd = uid.as_ref().map_or(Launchd::Unknown, |uid| {
+            // A temporary HOME does not isolate the caller's launchd domain.
+            // Offline CLI tests can suppress the probe, never redirect it.
+            if std::env::var_os("AGENT_KAKAO_RELAY_NO_LAUNCHD").is_some() {
+                return Launchd::Unknown;
+            }
             let mut command = Command::new("/bin/launchctl");
             command.args(["print", &format!("gui/{uid}/{label}")]);
             launchd(&mut command, PROBE_TIMEOUT)
@@ -81,9 +86,7 @@ impl Service {
     /// allow.
     pub fn steps(&self, goal: Goal) -> Vec<Step> {
         if self.label.is_empty() {
-            return vec![Step::Do(
-                "Use a release with a configured LaunchAgent".into(),
-            )];
+            return vec![Step::Do(crate::cli_views::RESTORE_SERVICE_ID.into())];
         }
         let service = format!("gui/{}/{}", self.uid, self.label);
         let bootstrap = format!(

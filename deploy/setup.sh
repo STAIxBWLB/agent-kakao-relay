@@ -20,7 +20,7 @@ BIN_DIR="$INSTALL_DIR/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
 CONFIG="$INSTALL_DIR/config.yaml"
 SERVICE_ID="$(cat "$BUNDLE_DIR/service-id")"
-[[ -n "$SERVICE_ID" ]] || { printf '%s\n' "service ID is undecided; setup is disabled" >&2; exit 78; }
+[[ -n "$SERVICE_ID" ]] || { printf '%s\n' "The service-id file is empty. Restore it before setup." >&2; exit 78; }
 PLIST="$HOME/Library/LaunchAgents/$SERVICE_ID.plist"
 ARCH="$(uname -m)"
 
@@ -29,6 +29,18 @@ warn() { printf '\033[1;33m[주의]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[실패]\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ "$(uname -s)" == "Darwin" ]] || die "macOS 전용 스크립트입니다."
+
+# Refuse conflicts before Homebrew, installation or signing changes the Mac.
+AKAKAO_LINK="$HOME/.local/bin/akakao"
+check_akakao_link() {
+  if [[ -L "$AKAKAO_LINK" ]]; then
+    [[ "$(readlink "$AKAKAO_LINK")" == "$BIN" ]] && return 0
+  elif [[ ! -e "$AKAKAO_LINK" ]]; then
+    return 0
+  fi
+  die "Please move or remove the existing command at $AKAKAO_LINK before running setup again"
+}
+check_akakao_link
 
 # 1. Homebrew
 if ! command -v brew >/dev/null 2>&1; then
@@ -62,7 +74,7 @@ fi
 # Gatekeeper quarantine 제거 (다른 맥에서 복사해 온 경우)
 xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
 
-# Installation remains gated until a release identity is approved.
+# Use the same local signing identity for both executables.
 "$BUNDLE_DIR/sign.sh" "$BIN"
 
 "$BIN" --help >/dev/null 2>&1 || die "바이너리 실행 실패. Gatekeeper에 막혔다면: 시스템 설정 > 개인정보 보호 및 보안에서 허용"
@@ -85,16 +97,9 @@ else
   die "agent-kakao-driver를 빌드할 수 없습니다. 드라이버는 유일한 리더라 없으면 수집이 전부 멈춥니다. xcode-select --install 로 Xcode command line tools를 설치한 뒤 setup.sh를 다시 실행하세요."
 fi
 
-# Install the short command without replacing an existing user command. The
-# link is created only when no path occupies it, or when it already points to
-# this installation's relay binary.
-AKAKAO_LINK="$HOME/.local/bin/akakao"
-if [[ -L "$AKAKAO_LINK" ]]; then
-  [[ "$(readlink "$AKAKAO_LINK")" == "$BIN" ]] \
-    || die "refusing to replace existing symlink: $AKAKAO_LINK"
-elif [[ -e "$AKAKAO_LINK" ]]; then
-  die "refusing to replace existing path: $AKAKAO_LINK"
-else
+# Recheck after the build. Never force a link over another command.
+check_akakao_link
+if [[ ! -L "$AKAKAO_LINK" ]]; then
   mkdir -p "$(dirname "$AKAKAO_LINK")"
   ln -s "$BIN" "$AKAKAO_LINK"
 fi
@@ -126,7 +131,6 @@ mkdir -p "$BUS_ROOT/status" "$BUS_ROOT/rooms" "$BUS_ROOT/messages" \
 log "데이터 폴더: $BUS_ROOT"
 
 # 6. launchd 등록
-# This block remains gated above until its service identifier is approved.
 "$BIN" install >/dev/null
 if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
   log "launchd 등록 (bootstrap): $SERVICE_ID"

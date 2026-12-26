@@ -2,8 +2,11 @@
 
 ▸ Attention (1)
   ✗  KakaoTalk: blocks collection: agent-kakao-driver status timed out
-    →  Open KakaoTalk on this Mac and run doctor again; if it still fails,
-       rebuild the driver with helpers/agent-kakao-driver/build.sh
+    →  Open KakaoTalk and run doctor again. If it still fails, rebuild the
+       driver. From the checkout, run helpers/agent-kakao-driver/build.sh
+       --no-install and copy
+       helpers/agent-kakao-driver/target/agent-kakao-driver beside the relay
+       executable
 
 ▸ Checks
   ✓  Config: /Users/me/.agent-kakao-relay/config.yaml

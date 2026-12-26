@@ -4,22 +4,10 @@ set -euo pipefail
 root="$(mktemp -d "${TMPDIR:-/tmp}/relay-sign-test.XXXXXXXX")"
 trap 'rm -rf "$root"' EXIT
 test_deploy="$root/deploy"
-test_identity="test-signing-identity"
+test_identity="com.staix.agent-kakao-relay"
 mkdir -p "$test_deploy"
 cp deploy/sign.sh "$test_deploy/sign.sh"
 printf '%s\n' "$test_identity" > "$test_deploy/service-id"
-
-empty_deploy="$root/empty-deploy"
-mkdir -p "$empty_deploy"
-cp deploy/setup.sh "$empty_deploy/setup.sh"
-: > "$empty_deploy/service-id"
-set +e
-output="$(HOME="$root/empty-home" bash "$empty_deploy/setup.sh" 2>&1)"
-result=$?
-set -e
-[[ "$result" -eq 78 ]]
-[[ "$output" == *"service ID is undecided; setup is disabled"* ]]
-[[ ! -e "$root/empty-home/.agent-kakao-relay" ]]
 
 exercise() (
   export HOME="$root" TMPDIR="$root"
@@ -27,6 +15,9 @@ exercise() (
   uname() { echo Darwin; }
   openssl() { echo openssl >> "$root/actions"; }
   codesign() {
+    if [[ "$1" == --force ]]; then
+      [[ "$*" == *" --identifier $test_identity --sign ABC "* ]] || exit 1
+    fi
     echo codesign >> "$root/actions"
     echo "Authority=$test_identity"
   }
@@ -38,7 +29,8 @@ exercise() (
           ambiguous) echo "1) ABC \"$test_identity\""
                      echo "2) DEF \"$test_identity\"" ;;
           create) if [[ -e "$root/imported" ]]; then echo "1) ABC \"$test_identity\""; fi ;;
-          reuse) echo "1) ABC \"$test_identity\"" ;;
+          reuse) echo '1) DEF "com-staix-agent-kakao-relay"'
+                 echo "2) ABC \"$test_identity\"" ;;
         esac ;;
       import)
         [[ "$*" == *" -T /usr/bin/codesign" ]] || exit 1
@@ -57,11 +49,109 @@ for scenario in ambiguous failed; do
   exercise "$scenario" > "$root/output" 2>&1
   result=$?
   set -e
-  [[ "$result" -ne 0 && ! -s "$root/actions" ]]
+  [[ "$result" -ne 0 && ! -s "$root/actions" ]] || exit 1
 done
 exercise reuse > "$root/output"
-[[ "$(sort -u "$root/actions")" == codesign ]]
+[[ "$(sort -u "$root/actions")" == codesign ]] || exit 1
 : > "$root/actions"
 exercise create > "$root/output"
-[[ "$(sort -u "$root/actions")" == "$(printf 'codesign\nimport\nopenssl')" ]]
-echo "sign.sh: synthetic checks passed"
+[[ "$(sort -u "$root/actions")" == "$(printf 'codesign\nimport\nopenssl')" ]] || exit 1
+
+# Run copies of the source-checkout scripts with an allowlisted PATH. Even a
+# missing stub must never reach the real keychain, launchd or applications.
+mock="$root/mock"
+driver="$root/helpers/agent-kakao-driver"
+mkdir -p "$mock" "$driver" "$root/target/release"
+cp deploy/setup.sh "$test_deploy/"
+cp helpers/agent-kakao-driver/build.sh "$driver/"
+touch "$driver/Package.swift" "$root/Cargo.toml"
+for cmd in bash cat chmod cp dirname head id ln mkdir readlink sed; do
+  ln -s "$(command -v "$cmd")" "$mock/$cmd"
+done
+cat > "$mock/stub" <<'STUB'
+#!/bin/bash
+set -eu
+case "${0##*/}" in
+  uname) echo Darwin; exit 0 ;;
+  ls) exit 0 ;;
+  swift) if [[ "$*" == *--show-bin-path ]]; then echo "$HOME/swift-bin"; fi ;;
+  cargo|brew|xattr|open|launchctl|agent-kakao-relay) ;;
+  *) exit 1 ;;
+esac
+echo "${0##*/} $*" >> "$HOME/calls"
+STUB
+chmod +x "$mock/stub"
+for cmd in uname ls swift cargo brew xattr open launchctl; do
+  ln -s stub "$mock/$cmd"
+done
+cp "$mock/stub" "$root/target/release/agent-kakao-relay"
+
+export HOME="$root/home"
+mkdir -p "$HOME/swift-bin"
+echo mock > "$HOME/swift-bin/agent-kakao-driver"
+chmod +x "$HOME/swift-bin/agent-kakao-driver"
+isolated() {
+  env -i PATH="$mock" HOME="$HOME" TMPDIR="$root" bash "$@"
+}
+expect_exit() {
+  local want="$1" result=0
+  shift
+  isolated "$@" > "$root/output" 2>&1 || result=$?
+  [[ "$result" == "$want" ]] || { cat "$root/output"; exit 1; }
+}
+
+: > "$test_deploy/service-id"
+expect_exit 78 "$test_deploy/setup.sh"
+[[ ! -e "$HOME/.agent-kakao-relay" && ! -e "$HOME/calls" ]] || exit 1
+expect_exit 78 "$test_deploy/sign.sh" "$root/binary"
+bin="$HOME/.agent-kakao-relay/bin"
+mkdir -p "$bin"
+echo original > "$bin/agent-kakao-driver"
+expect_exit 78 "$driver/build.sh"
+[[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
+isolated "$driver/build.sh" --no-install > "$root/output"
+cp "$driver/target/agent-kakao-driver" "$root/target/release/"
+[[ -x "$root/target/release/agent-kakao-driver" && "$(cat "$root/target/release/agent-kakao-driver")" == mock ]] || exit 1
+[[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
+
+# Record the identifiers passed by setup without invoking a signing tool.
+cat > "$test_deploy/sign.sh" <<'SIGN'
+#!/bin/bash
+echo "sign ${1##*/} ${2:-$(cat "$(dirname "$0")/service-id")}" >> "$HOME/calls"
+SIGN
+chmod +x "$test_deploy/sign.sh"
+label="$test_identity"
+printf '%s\n' "$label" > "$test_deploy/service-id"
+link="$HOME/.local/bin/akakao"
+mkdir -p "$(dirname "$link")"
+echo 'sync_root: ~/test-bus' > "$HOME/.agent-kakao-relay/config.yaml"
+for kind in file symlink dangling; do
+  case "$kind" in
+    file) echo original > "$link" ;;
+    symlink) ln -s "$root/binary" "$link" ;;
+    dangling) ln -s "$root/missing" "$link" ;;
+  esac
+  : > "$HOME/calls"
+  expect_exit 1 "$test_deploy/setup.sh"
+  [[ ! -s "$HOME/calls" && ! -e "$bin/agent-kakao-relay" ]] || exit 1
+  [[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
+  grep -q 'move or remove' "$root/output"
+  case "$kind" in
+    file) [[ "$(cat "$link")" == original ]] || exit 1 ;;
+    symlink) [[ "$(readlink "$link")" == "$root/binary" ]] || exit 1 ;;
+    dangling) [[ "$(readlink "$link")" == "$root/missing" ]] || exit 1 ;;
+  esac
+  rm "$link"
+done
+[[ "$(cat deploy/service-id)" == "$label" ]] || exit 1
+for pass in first repeat; do
+  : > "$HOME/calls"
+  expect_exit 0 "$test_deploy/setup.sh"
+  grep -Fxq "agent-kakao-relay install" "$HOME/calls"
+  [[ "$(readlink "$link")" == "$bin/agent-kakao-relay" ]] || exit 1
+  grep -Fxq "sign agent-kakao-relay $label" "$HOME/calls"
+  grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
+  grep -Fxq "launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/$label.plist" "$HOME/calls"
+  [[ -d "$HOME/test-bus/outbox/pending" ]] || exit 1
+done
+echo "sign.sh: synthetic signing, setup and driver checks passed"

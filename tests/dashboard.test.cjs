@@ -247,10 +247,17 @@ test('a later blocked night leaves the previous daily retry totals intact', () =
   assert.deepEqual([shown.messages, shown.files, shown.duration], [10, 3, '2분 10초']);
 });
 
+test('source builds explain driver location and permission renewal', () => {
+  assert.match(View.ko.signing, /릴레이 옆의 agent-kakao-driver/);
+  assert.match(View.ko.signing, /권한을 다시 허용/);
+});
+
 test('missing driver guidance calls for installation, not an Accessibility grant', () => {
   const raw = 'agent-kakao-driver not installed';
   for (const shown of [View.diagnostic(raw), View.causeText('driver_unavailable')]) {
-    assert.match(shown, /설치|재배포/);
+    assert.ok(shown.includes('helpers/agent-kakao-driver/build.sh --no-install'));
+    assert.ok(shown.includes('helpers/agent-kakao-driver/target/agent-kakao-driver'));
+    assert.match(shown, /실행 파일 옆/);
     assert.doesNotMatch(shown, /손쉬운 사용/);
   }
   assert.ok(View.diagnostic(raw).endsWith('\n' + raw));

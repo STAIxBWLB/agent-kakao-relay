@@ -96,9 +96,10 @@ git clone https://github.com/STAIxBWLB/agent-kakao-relay
 cd agent-kakao-relay
 cargo build --release
 helpers/agent-kakao-driver/build.sh --no-install
+cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 ```
 
-This makes `target/release/agent-kakao-relay` and `helpers/agent-kakao-driver/target/agent-kakao-driver`. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
+The last command places the driver beside `target/release/agent-kakao-relay` so the relay can find it without installing a service. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
 
 ## Installation status
 
@@ -106,7 +107,11 @@ This makes `target/release/agent-kakao-relay` and `helpers/agent-kakao-driver/ta
 
 This build keeps its own configuration, binaries and state in `~/.agent-kakao-relay/`. It does not import the previous installation. The relay looks for `agent-kakao-driver` beside its executable, then in `~/.agent-kakao-relay/bin`, then on its search path. The setup script reserves `~/.local/bin/akakao` as a link to the relay and refuses to replace another command.
 
-The service identifier in `deploy/service-id` is unset. Setup, signing and LaunchAgent installation stop before changing the system. For an offline check, use `target/release/agent-kakao-relay help` or `target/release/agent-kakao-relay doctor --config-only`. The full `doctor` command can start KakaoTalk and prompt for permissions.
+**Before running `deploy/setup.sh`, put your own config at `~/.agent-kakao-relay/config.yaml`.** Check the room list, schedule, storage folder and UI token first. Without this file, setup seeds the example with all 12 invented rooms enabled and starts the service. Work on securing the local controls continues in [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4).
+
+Setup installs the binaries, signs them with a reusable self-signed identity in your login keychain, loads the LaunchAgent and runs `doctor`. The service label and local signing identity are both `com.staix.agent-kakao-relay` (from [deploy/service-id](deploy/service-id)). The driver identifier is `com.staix.agent-kakao-relay.driver`. Signing for public releases remains open in [#8](https://github.com/STAIxBWLB/agent-kakao-relay/issues/8).
+
+For an offline check, use `target/release/agent-kakao-relay help` or `target/release/agent-kakao-relay doctor --config-only`. The full `doctor` command can start KakaoTalk and prompt for permissions.
 
 ## Configuration
 
@@ -138,7 +143,7 @@ These [defaults](src/config.rs) apply to omitted keys. When the file is missing,
 | Command | Effect |
 | --- | --- |
 | `agent-kakao-relay` | Run the service and the web page |
-| `install` | Write the LaunchAgent file when a service ID is configured |
+| `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
 | `status [--json]` | Show whether collection works |
 | `rooms add TITLE` | Register a room by its exact title |
@@ -243,7 +248,7 @@ Three limits are fixed across runs, including after a configuration reload.
 
 | Symptom | What to do |
 | --- | --- |
-| Accessibility permission missing after a rebuild | An unsigned rebuild can lose its grant. Signing is disabled until a service ID is configured. |
+| Accessibility permission missing after a rebuild | Setup reuses the local signing identity. After an unsigned rebuild, remove the old driver from Accessibility and add the `agent-kakao-driver` beside the relay you run. |
 | Nothing is collected | Check that KakaoTalk is signed in, the screen is unlocked and the relay is not paused. |
 | `[SEARCH_MISS]` | No room has this exact title. Compare spaces, emoji and punctuation, or use `rooms rename` if the room was renamed. |
 | `[AMBIGUOUS]` | Two rooms have the same title. Set `kind`, or rename one in KakaoTalk. |

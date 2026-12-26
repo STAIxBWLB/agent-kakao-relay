@@ -96,9 +96,10 @@ git clone https://github.com/STAIxBWLB/agent-kakao-relay
 cd agent-kakao-relay
 cargo build --release
 helpers/agent-kakao-driver/build.sh --no-install
+cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 ```
 
-`target/release/agent-kakao-relay`와 `helpers/agent-kakao-driver/target/agent-kakao-driver`가 만들어집니다. 테스트 명령은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있으며 카카오톡이 없어도 됩니다.
+마지막 명령은 드라이버를 `target/release/agent-kakao-relay` 옆에 복사합니다. 서비스를 설치하지 않아도 릴레이가 드라이버를 찾을 수 있습니다. 테스트 명령은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있으며 카카오톡이 없어도 됩니다.
 
 ## 설치 상태
 
@@ -106,7 +107,11 @@ helpers/agent-kakao-driver/build.sh --no-install
 
 이 버전은 `~/.agent-kakao-relay/`에 설정, 실행 파일과 상태를 별도로 두며 이전 설치본의 데이터를 가져오지 않습니다. 릴레이는 실행 파일과 같은 폴더, `~/.agent-kakao-relay/bin`, 검색 경로 순으로 `agent-kakao-driver`를 찾습니다. 설치 스크립트는 `~/.local/bin/akakao`를 릴레이의 심볼릭 링크로 만들며 이미 있는 다른 명령을 덮어쓰지 않습니다.
 
-`deploy/service-id`의 서비스 식별자는 미정입니다. 설치 스크립트, 서명, LaunchAgent 등록은 시스템을 변경하기 전에 중단됩니다. 오프라인 점검에는 `target/release/agent-kakao-relay help` 또는 `target/release/agent-kakao-relay doctor --config-only`를 사용하세요. 일반 `doctor`는 카카오톡을 실행하거나 권한 요청 창을 띄울 수 있습니다.
+**`deploy/setup.sh`를 실행하기 전에 `~/.agent-kakao-relay/config.yaml`에 본인 설정을 먼저 저장하세요.** 방 목록, 수집 일정, 저장 폴더, UI 토큰을 확인하세요. 설정 파일이 없으면 설치 스크립트가 가상의 방 12개를 모두 켠 예시 설정을 만들고 서비스를 시작합니다. 로컬 제어 화면의 보안 작업([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4))은 아직 남아 있습니다.
+
+설치 스크립트는 실행 파일을 설치하고 로그인 키체인에 보관하는 자체 서명 인증서로 서명한 뒤 LaunchAgent를 등록하고 `doctor`를 실행합니다. 서비스 레이블과 재사용하는 로컬 서명 인증서 이름은 모두 [deploy/service-id](deploy/service-id)에 적힌 `com.staix.agent-kakao-relay`입니다. 드라이버 식별자는 `com.staix.agent-kakao-relay.driver`입니다. 공개 배포판의 서명 방식은 [#8](https://github.com/STAIxBWLB/agent-kakao-relay/issues/8)에서 별도로 정합니다.
+
+오프라인 점검에는 `target/release/agent-kakao-relay help` 또는 `target/release/agent-kakao-relay doctor --config-only`를 사용하세요. 일반 `doctor`는 카카오톡을 실행하거나 권한 요청 창을 띄울 수 있습니다.
 
 ## 설정
 
@@ -138,7 +143,7 @@ helpers/agent-kakao-driver/build.sh --no-install
 | 명령 | 하는 일 |
 | --- | --- |
 | `agent-kakao-relay` | 서비스와 웹 화면 실행 |
-| `install` | 서비스 식별자가 설정된 경우 LaunchAgent 파일 만들기 |
+| `install` | `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist`를 만들거나 교체하고 다음 단계 안내. 이 명령만으로는 서비스가 시작되지 않음 |
 | `pause`, `resume` | 예약 수집과 보내기를 멈추고 다시 시작합니다. 일시 정지 중에도 웹 화면에서 수동 수집을 실행하면 메시지가 읽음 처리될 수 있습니다. |
 | `status [--json]` | 수집이 되고 있는지 표시 |
 | `rooms add TITLE` | 정확한 제목으로 방 등록 |
@@ -243,7 +248,7 @@ helpers/agent-kakao-driver/build.sh --no-install
 
 | 증상 | 할 일 |
 | --- | --- |
-| 다시 빌드한 뒤 손쉬운 사용 권한이 없음 | 서명 없이 다시 빌드하면 권한이 사라질 수 있습니다. 서비스 식별자가 정해질 때까지 서명은 비활성화됩니다. |
+| 다시 빌드한 뒤 손쉬운 사용 권한이 없음 | 설치 스크립트는 로컬 서명 인증서를 재사용합니다. 서명 없이 다시 빌드한 경우 손쉬운 사용에서 이전 드라이버를 제거한 뒤 실행할 릴레이 옆의 `agent-kakao-driver`를 추가하세요. |
 | 아무것도 수집되지 않음 | 카카오톡 로그인, 화면 잠금, 일시 정지 상태를 확인하세요. |
 | `[SEARCH_MISS]` | 제목이 정확히 같은 방이 없습니다. 띄어쓰기, 이모지, 문장 부호를 비교하고, 방 이름이 바뀌었으면 `rooms rename`을 쓰세요. |
 | `[AMBIGUOUS]` | 제목이 같은 방이 둘입니다. `kind`를 지정하거나 카카오톡에서 한쪽 이름을 바꾸세요. |

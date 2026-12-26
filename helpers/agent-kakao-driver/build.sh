@@ -7,7 +7,7 @@
 # Produces target/agent-kakao-driver and, when the relay is installed, a copy
 # next to the relay binary in ~/.agent-kakao-relay/bin so `files.helper: auto`
 # finds it. deploy/setup.sh builds through this script with
-# --no-install and then signs the result.
+# --no-install and signs the installed copy with the .driver identifier.
 #
 # --no-install (or AGENT_KAKAO_DRIVER_NO_INSTALL=1) skips that copy. The
 # MARU_KAKAO_DRIVER_NO_INSTALL compatibility alias is also supported. An unsigned
@@ -40,7 +40,7 @@ if [[ "$NO_INSTALL" == "1" ]]; then
   echo "not installing (--no-install); run it from $OUT"
 elif [[ -d "$INSTALL_BIN" ]]; then
   SERVICE_ID="$(cat "$SERVICE_ID_FILE")"
-  [[ -n "$SERVICE_ID" ]] || { echo "service ID is undecided; helper install is disabled" >&2; exit 78; }
+  [[ -n "$SERVICE_ID" ]] || { echo "The service-id file is empty. Restore it before installing the driver." >&2; exit 78; }
   cp "$OUT" "$INSTALL_BIN/agent-kakao-driver"
   echo "installed $INSTALL_BIN/agent-kakao-driver"
 fi

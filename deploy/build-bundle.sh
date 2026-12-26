@@ -3,7 +3,7 @@
 # (`cargo build --release` first). Nothing is published from it: no release
 # has been made yet.
 #
-# The bundle carries the service ID file used to gate setup and signing.
+# The service ID names the LaunchAgent and the local signing identity.
 
 set -euo pipefail
 

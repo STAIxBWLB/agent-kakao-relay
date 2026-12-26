@@ -12,9 +12,9 @@
 # prompt) after every install. A signature made with a real certificate
 # instead gets a designated requirement anchored to the *certificate*
 # (issuer + leaf hash) plus `--identifier`, both of which are constant
-# across rebuilds as long as every release is signed with this same
-# approved identity. Losing or rotating this identity throws away
-# every prior grant, and each one must be approved by hand again. Treat the
+# across local rebuilds signed with this same identity.
+# Public release signing is tracked separately in issue #8.
+# If the identity is lost or rotated, reapprove each grant. Treat the
 # keychain item it creates as a durable asset of the Mac that runs the relay,
 # not as build output.
 #
@@ -31,7 +31,7 @@ BINARY="${1:?usage: sign.sh <path-to-binary> [bundle-identifier]}"
 [[ -f "$BINARY" ]] || { echo "sign.sh: no such file: $BINARY" >&2; exit 1; }
 
 SERVICE_ID="$(cat "$(dirname "${BASH_SOURCE[0]}")/service-id")"
-[[ -n "$SERVICE_ID" ]] || { echo "service ID is undecided; signing is disabled" >&2; exit 78; }
+[[ -n "$SERVICE_ID" ]] || { echo "The service-id file is empty. Restore it before signing." >&2; exit 78; }
 BUNDLE_ID="${2:-$SERVICE_ID}"
 IDENTITY_NAME="$SERVICE_ID"
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
@@ -47,7 +47,7 @@ die()  { printf '\033[1;31m[sign] FAIL:\033[0m %s\n' "$*" >&2; exit 1; }
 # All identities with our name, one SHA-1 per line.
 identity_hashes() {
   security find-identity -p codesigning 2>/dev/null \
-    | awk -v n="$IDENTITY_NAME" '$0 ~ "\"" n "\"" { print $2 }'
+    | awk -v n="$IDENTITY_NAME" 'index($0, "\"" n "\"") { print $2 }'
 }
 # The certificate hash the installed relay binary was signed with, if any.
 installed_cert_hash() {
@@ -115,7 +115,7 @@ codesign --force --options runtime --timestamp=none \
 
 VERIFY_OUT="$(codesign -dv --verbose=2 "$BINARY" 2>&1)"
 echo "$VERIFY_OUT"
-echo "$VERIFY_OUT" | grep -q "Authority=$IDENTITY_NAME" \
+echo "$VERIFY_OUT" | grep -Fxq "Authority=$IDENTITY_NAME" \
   || die "verification failed: 'Authority=$IDENTITY_NAME' not found in codesign output above"
 
 log "designated requirement (this is what TCC keys the grant to):"

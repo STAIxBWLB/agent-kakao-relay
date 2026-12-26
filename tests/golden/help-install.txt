@@ -4,8 +4,8 @@
   agent-kakao-relay install
 
 ▸ Description
-  Writes a plist under ~/Library/LaunchAgents when this build has a service ID.
-  It does not load the agent; the output names the command that does.
+  Writes com.staix.agent-kakao-relay.plist under ~/Library/LaunchAgents. Run the
+  printed next steps to load the agent.
 
 ▸ Flags (3)
   --color=auto|always|never  When to use color
