@@ -1,0 +1,16 @@
+ maru-kakao-relay Help: install
+
+▸ Usage
+  maru-kakao-relay install
+
+▸ Description
+  Writes ~/Library/LaunchAgents/com.maru.kakao-relay.plist for this binary. It
+  does not load the agent; the output names the command that does.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay install

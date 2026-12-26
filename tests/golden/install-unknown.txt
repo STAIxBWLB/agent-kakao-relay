@@ -1,0 +1,9 @@
+  ✓  Wrote /Users/me/Library/LaunchAgents/com.maru.kakao-relay.plist (replaced
+     the existing one)
+  ?  Service state unknown: macOS did not say whether the relay is loaded
+
+▸ Next steps
+    →  launchctl print gui/501/com.maru.kakao-relay
+    →  maru-kakao-relay doctor
+  doctor checks the two grants macOS asks for: Accessibility for
+  maru-kakao-driver and Automation (System Events) for maru-kakao-relay.

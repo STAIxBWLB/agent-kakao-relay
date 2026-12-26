@@ -1,0 +1,6706 @@
+//! Capture file attachments from a managed room.
+//!
+//! KakaoTalk for Mac has no auto-download, but every file bubble in a chat
+//! window is an accessibility table row carrying the sender, filename,
+//! expiry and size as static texts plus a real `Save` button. Pressing that
+//! button drops a friend's file into KakaoTalk's `Download to:` folder with
+//! no dialog, so one cycle per room is: scroll to the bottom, enumerate rows,
+//! press `Save` on rows we have not captured yet, and append one manifest
+//! line per file that landed. KakaoTalk downloads sequentially, so a press
+//! whose file has not arrived within [`QUICK_ARRIVAL`] is parked as pending
+//! and resolved later by [`reconcile_pending`] rather than waited on.
+//!
+//! A file from someone who is not a friend can open a confirmation dialog
+//! after `Save` instead. With `files.accept_nonfriend_warning` (on by
+//! default) the driver answers the exact non-friend download warning
+//! observed in the English UI itself (`OK` once, see `press-save` in the driver)
+//! and replies `confirmed: true`; that press is then an ordinary one. For
+//! every other dialog, or a warning not confirmed gone after `OK`, the driver
+//! reports a sheet on the room's window or a new dialog window seen right
+//! after the press, and the relay leaves it to the operator: the press
+//! is parked as pending with `awaiting: "confirmation"`, nothing more is
+//! pressed in that room, the room's window is left open, and `/api/status`
+//! lists the file; `reconcile_pending` collects it once the operator's answer
+//! lands it. Until then the room gets no file input at all; after 3 days (an
+//! unanswered, declined or closed dialog alike) the file moves into the
+//! captured ring and is not offered again. Apart from that one `OK`, nothing
+//! presses, cancels or closes a dialog. The guards are the driver's
+//! `press-save` and `scroll-bottom`, which refuse while the room's window has
+//! a sheet or any KakaoTalk window is modal, whatever the relay knows, its
+//! `close`, which refuses on that window's own sheet, and the relay's window
+//! closes, which skip rooms with an awaiting entry (the poller's close path)
+//! or every stray window while one awaits (the chats-tab guard); the skips
+//! in this pass only save calls.
+//!
+//! `Save As` opens a panel and is never pressed.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::command_output::{self, OutputLimits};
+use crate::config::FilesConfig;
+use crate::state;
+
+/// Schema tag of every line in `media/captured.jsonl`.
+pub const MANIFEST_SCHEMA: &str = "kakao-file/v1";
+/// Captured keys kept per room in `state/files.json`.
+pub const FILE_RING_CAPACITY: usize = 2000;
+/// How long one `Save` press is given to land the file before the key is
+/// parked as pending. KakaoTalk downloads sequentially, so everything queued
+/// behind a large file arrives minutes later and no per-file wait can cover
+/// it; `reconcile_pending` picks those up instead.
+pub const QUICK_ARRIVAL: Duration = Duration::from_secs(3);
+/// Download folder poll interval while waiting for a saved file.
+const DOWNLOAD_POLL: Duration = Duration::from_millis(300);
+/// A pending entry whose file never showed up is dropped after this many
+/// days: the press did not take and the row is long gone.
+const PENDING_MAX_AGE_DAYS: i64 = 3;
+/// Reconciliation only accepts a candidate file whose mtime is at or after
+/// the press's `pressed_at`, minus this much slack for clock/rounding skew
+/// between the file system and `state::now_kst`.
+const RECONCILE_CLOCK_SKEW: Duration = Duration::from_secs(60);
+/// Pre-press adoption (see `adopt_existing_file`) refuses a candidate file
+/// older than this: a much older same-name file is a leftover, not today's
+/// attachment.
+const ADOPT_MAX_AGE_DAYS: u64 = 3;
+/// `PendingFile::awaiting` of a press whose `Save` opened a confirmation
+/// dialog the operator has to answer.
+pub const AWAITING_CONFIRMATION: &str = "confirmation";
+/// A timed-out Save may have opened a dialog; protect its owner until the file lands.
+pub const AWAITING_PRESS_UNKNOWN: &str = "press-result-unknown";
+/// The driver's refusal while the room's window has a dialog on it.
+const DIALOG_OPEN: &str = "a dialog is open on the room's window";
+/// Native accessibility driver (`helpers/maru-kakao-driver`), looked up by
+/// this name.
+pub const DRIVER_NAME: &str = "maru-kakao-driver";
+/// Marks a driver call the relay cut off at its time bound.
+pub const DRIVER_TIMEOUT: &str = "[TIMEOUT]";
+/// The same binary's earlier name. Still accepted as a
+/// `files.helper` value; a binary of that name is no longer run.
+pub const LEGACY_DRIVER_NAME: &str = "axhelper";
+/// Listing a room's rows is the one helper call that walks the whole table.
+const HELPER_ROWS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Every other helper call is a single press, scroll or close.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+/// `press-save` also watches 1.5 s for a confirmation dialog, then reads it
+/// and saves a snapshot of it (2 s at most). A cut-off call after the
+/// press would count a pressed file as failed and press it again.
+const PRESS_SAVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounded but generous: the `rows` reply is one JSON line per row, but the
+/// `read` dump is one object covering up to 60 rows of subtree.
+/// Output limits retain the TAIL, so a dump clipped here would fail to parse
+/// as JSON rather than lose its oldest rows.
+const HELPER_OUTPUT_LIMITS: OutputLimits = OutputLimits::new(4 * 1024 * 1024, 8192);
+/// Verified size must be within this fraction of the label's byte count.
+const SIZE_TOLERANCE: f64 = 0.05;
+/// Extensions that hint a text is the filename when more than one candidate
+/// remains after `parse_rows` strips the known metadata texts off a file
+/// row. Not a gate: an extensionless or unrecognised-extension name is still
+/// accepted structurally (see `parse_rows`).
+const FILE_EXTENSIONS: &[&str] = &[
+    "pdf", "hwpx", "hwp", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "zip", "txt", "csv", "jpeg",
+    "jpg", "png", "gif", "mp4", "mp3", "json", "md", "mov", "pages", "key", "7z", "rtf", "tar",
+    "gz",
+];
+
+// ---------------------------------------------------------------------------
+// Row parsing
+
+/// One accessibility table row as the UI layer returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSnapshot {
+    /// Position in the flattened row list; the handle `press_save` needs.
+    pub index: u32,
+    /// Static text values inside the row, in tree order.
+    pub texts: Vec<String>,
+    /// Whether a `Save` button lives inside this row.
+    pub has_save: bool,
+}
+
+/// A file bubble resolved from one row plus its surrounding context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub index: u32,
+    pub sender: Option<String>,
+    pub time_raw: Option<String>,
+    pub name: String,
+    pub expiry: Option<NaiveDate>,
+    pub size_label: String,
+    pub size_bytes: Option<u64>,
+}
+
+/// True when the text ends in a known attachment extension. A hint, not a
+/// gate: see `FILE_EXTENSIONS`.
+fn has_known_extension(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some((stem, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// True for `3:13 PM`, `오후 3:13`, `14:05` and friends, also when an unread
+/// count is fused in front of it (`"1\n3:55 PM"`).
+fn is_time(text: &str) -> bool {
+    let mut core = crate::kakao::strip_unread_prefix(text.trim());
+    for prefix in ["오전", "오후"] {
+        if let Some(rest) = core.strip_prefix(prefix) {
+            core = rest.trim_start();
+        }
+    }
+    for suffix in ["AM", "PM", "am", "pm", "오전", "오후"] {
+        if let Some(rest) = core.strip_suffix(suffix) {
+            core = rest.trim_end();
+        }
+    }
+    let Some((hour, minute)) = core.split_once(':') else {
+        return false;
+    };
+    (1..=2).contains(&hour.len())
+        && minute.len() == 2
+        && hour.bytes().all(|b| b.is_ascii_digit())
+        && minute.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Texts that can name a sender: not empty, not a clock, not a bubble
+/// separator, not an unread count, not the filename.
+fn is_sender_candidate(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed != "·"
+        && !is_time(trimmed)
+        && !crate::kakao::is_unread_count(trimmed)
+        && !has_known_extension(trimmed)
+}
+
+/// True for an `Expiry ...` / `만료 ...` annotation, parseable or not: a
+/// malformed date is still an expiry label, never a filename or sender.
+fn is_expiry_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("Expiry") || trimmed.starts_with("만료")
+}
+
+/// True for a `Size: ...` / `크기: ...` label.
+fn is_size_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.split_once(':').is_some_and(|(head, _)| {
+        let head = head.trim();
+        head.eq_ignore_ascii_case("size") || head == "크기"
+    })
+}
+
+/// True for a text that a file row's filename/sender search must skip: the
+/// `·` bubble separator, empty, a clock time, an unread count shown on its
+/// own (it drains, so as a sender it would flip the capture key), an
+/// expiry label, or a size label.
+fn is_row_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty()
+        || trimmed == "·"
+        || is_time(trimmed)
+        || crate::kakao::is_unread_count(trimmed)
+        || is_expiry_text(trimmed)
+        || is_size_text(trimmed)
+}
+
+/// Drop a leading `Size:` / `크기:` label, keeping the value only.
+fn strip_size_label(text: &str) -> &str {
+    let trimmed = text.trim();
+    match trimmed.split_once(':') {
+        Some((head, rest)) if head.trim().eq_ignore_ascii_case("size") || head.trim() == "크기" => {
+            rest.trim()
+        }
+        _ => trimmed,
+    }
+}
+
+/// `36.5KB` -> 37376. Units are 1024-based (verified: a 36.5KB label was
+/// 37,376 bytes on disk). A `Size: ` prefix and a space before the unit are
+/// tolerated.
+pub fn parse_size(label: &str) -> Option<u64> {
+    let text = strip_size_label(label);
+    let unit_start = text.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = text.split_at(unit_start);
+    let number: f64 = number.trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let multiplier = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number * multiplier).round() as u64)
+}
+
+/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
+/// and `~2026-08-26`: a four-digit first component means year-first,
+/// otherwise the US month/day/year order is assumed.
+pub fn parse_expiry(text: &str) -> Option<NaiveDate> {
+    let tail = match text.split_once('~') {
+        Some((_, rest)) => rest,
+        None => text.split_once(':').map_or(text, |(_, rest)| rest),
+    };
+    let token = tail.split_whitespace().next()?;
+    let parts: Vec<&str> = token
+        .split(['/', '.', '-'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut nums = [0i32; 3];
+    for (slot, part) in nums.iter_mut().zip(parts) {
+        *slot = part.parse().ok()?;
+    }
+    let (year, month, day) = if nums[0] >= 1000 {
+        (nums[0], nums[1], nums[2])
+    } else {
+        (nums[2], nums[0], nums[1])
+    };
+    NaiveDate::from_ymd_opt(year, u32::try_from(month).ok()?, u32::try_from(day).ok()?)
+}
+
+/// An expiry text must be labelled or use the `~` marker; a filename that
+/// happens to contain dots must never be read as a date.
+fn row_expiry(text: &str) -> Option<NaiveDate> {
+    if !(text.contains('~') || text.contains("Expiry") || text.contains("만료")) {
+        return None;
+    }
+    parse_expiry(text)
+}
+
+/// Resolve the file rows of one window snapshot.
+///
+/// A row that owns a `Save` button is a file row, and its filename is found
+/// structurally rather than by extension: drop every text that is noise
+/// (see `is_row_noise`), then among what remains prefer a text with a known
+/// extension (`FILE_EXTENSIONS`, a hint only); otherwise the last remaining
+/// text is the filename (the observed order is `sender, filename, Expiry,
+/// Size`) and the text right before it, if any, is the sender. A row with
+/// nothing left after filtering yields no file. A row without a `Save`
+/// button never yields a file, but when it carries a recognisable extension
+/// it still moves the carried-forward sender along.
+///
+/// Consecutive files from one sender repeat neither the sender nor the
+/// time, so the sender is carried forward from the previous file bubble and
+/// the time is taken from the nearest row that has one (the timestamp of a
+/// bubble group usually sits in a following row).
+///
+/// A file bubble's accessibility row nests an inner row that owns the
+/// buttons, and that inner row can surface the same sender/name/expiry/size
+/// texts as its parent; `SystemEventsUi` stops its own text/button search at
+/// a nested row boundary to avoid this, but as a second line of defence a
+/// `Save`-owning row whose texts are byte-identical to the row right before
+/// it (which also had `Save`) is dropped here rather than counted as a
+/// second attachment. A repeat separated by any other row — the real
+/// "sent twice" case — is not affected by this and is still captured and
+/// numbered by `capture_room`.
+pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
+    let times: Vec<Option<String>> = rows
+        .iter()
+        .map(|row| {
+            row.texts
+                .iter()
+                .find(|text| is_time(text))
+                .map(|text| row_time(text))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut last_sender: Option<String> = None;
+    for (position, row) in rows.iter().enumerate() {
+        if row.has_save
+            && position > 0
+            && rows[position - 1].has_save
+            && rows[position - 1].texts == row.texts
+        {
+            continue;
+        }
+        if !row.has_save {
+            if let Some(name_index) = row.texts.iter().position(|text| has_known_extension(text)) {
+                if let Some(sender) = row.texts[..name_index]
+                    .iter()
+                    .rev()
+                    .find(|text| is_sender_candidate(text))
+                {
+                    last_sender = Some(sender.trim().to_string());
+                }
+            }
+            continue;
+        }
+        let remaining: Vec<&str> = row
+            .texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| !is_row_noise(text))
+            .collect();
+        let Some(name_pos) = remaining
+            .iter()
+            .position(|text| has_known_extension(text))
+            .or_else(|| remaining.len().checked_sub(1))
+        else {
+            continue;
+        };
+        let sender = remaining[..name_pos]
+            .last()
+            .map(|text| text.trim().to_string());
+        if sender.is_some() {
+            last_sender.clone_from(&sender);
+        }
+        let (size_label, size_bytes) = row
+            .texts
+            .iter()
+            .find_map(|text| {
+                parse_size(text).map(|bytes| (strip_size_label(text).to_string(), Some(bytes)))
+            })
+            .unwrap_or_default();
+        out.push(FileRow {
+            index: row.index,
+            sender: sender.or_else(|| last_sender.clone()),
+            time_raw: nearest_time(&times, position).map(str::to_string),
+            name: remaining[name_pos].trim().to_string(),
+            expiry: row.texts.iter().find_map(|text| row_expiry(text)),
+            size_label,
+            size_bytes,
+        });
+    }
+    out
+}
+
+/// A row's time text as stored in `time_raw`: trimmed, and for an unread
+/// count fused with the time only the time, exactly as
+/// `strip_unread_prefix` returns it (no whitespace normalization), so a
+/// fused row and the same row once its count drains hash to the same
+/// capture key. A neighbouring row whose nearest time is now a fixed label
+/// takes that time and so gets a new capture key (an accepted one-time
+/// re-emission).
+fn row_time(text: &str) -> String {
+    crate::kakao::strip_unread_prefix(text.trim()).to_string()
+}
+
+/// The time of the row itself, or of the closest row that has one. Ties go
+/// to the later row: KakaoTalk prints a bubble group's timestamp below it.
+fn nearest_time(times: &[Option<String>], position: usize) -> Option<&str> {
+    if let Some(own) = times.get(position).and_then(Option::as_deref) {
+        return Some(own);
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for (index, time) in times.iter().enumerate() {
+        let Some(time) = time else { continue };
+        let distance = index.abs_diff(position);
+        if best.is_none_or(|(best_distance, _)| distance <= best_distance) {
+            best = Some((distance, time.as_str()));
+        }
+    }
+    best.map(|(_, time)| time)
+}
+
+/// sha256 hex of `room|sender|time|name|size` — the capture key, in the same
+/// style as `kakao::message_hash`. Absent parts hash as empty strings.
+pub fn file_key(
+    room: &str,
+    sender: Option<&str>,
+    time_raw: Option<&str>,
+    name: &str,
+    size_label: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        room,
+        sender.unwrap_or_default(),
+        time_raw.unwrap_or_default(),
+        name,
+        size_label,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"|");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+// Length prefixes keep separators inside names distinct from field boundaries.
+fn stable_key(room: &str, name: &str, size: &str, expiry: &str) -> String {
+    let name: String = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .nfc()
+        .collect();
+    let mut hash = Sha256::new();
+    for part in [room, &name, size, expiry] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("v2:{:x}", hash.finalize())
+}
+
+fn occurrence(counts: &mut HashMap<String, u32>, base: String) -> String {
+    let count = counts.entry(base.clone()).or_default();
+    *count += 1;
+    numbered(base, *count)
+}
+
+fn numbered(base: String, count: u32) -> String {
+    if count == 1 {
+        base
+    } else {
+        format!("{base}#{count}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Captured-key ring, persisted to state/files.json
+
+/// A `Save` that was pressed but whose file had not landed yet. KakaoTalk
+/// downloads one file at a time, so a small file queued behind a 35 MB one
+/// arrives minutes later. The key is parked here (in `files.json`, so it
+/// survives a restart) and `reconcile_pending` promotes it once the file
+/// shows up; everything the manifest line needs travels along, because the
+/// row it came from will not be listed again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFile {
+    pub key: String,
+    pub slug: String,
+    pub sender: Option<String>,
+    pub time_raw: Option<String>,
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub size_label: String,
+    /// `YYYY-MM-DD`, as in the manifest.
+    pub expiry: Option<String>,
+    /// RFC3339 KST; the entry is dropped once it is older than
+    /// [`PENDING_MAX_AGE_DAYS`].
+    pub pressed_at: String,
+    /// The envelope id resolved at press time, written to the manifest
+    /// line on promotion. Absent in entries parked before the link existed.
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// [`AWAITING_CONFIRMATION`] when the press opened a dialog the operator
+    /// has to answer, or [`AWAITING_PRESS_UNKNOWN`] for an uncertain timeout;
+    /// absent for a download that is only queued.
+    /// Promoted like any other pending entry; aged out into the captured
+    /// ring, so a declined file is not offered again. An unknown press never ages out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<String>,
+    /// What that dialog showed, for the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<SaveDialog>,
+}
+
+/// A window or sheet the driver saw right after a `Save` press: a sheet
+/// on the room's window (`owner` "sheet"), a new window ("window") or a new
+/// sheet on the main window ("main_sheet"), with its static texts and button
+/// labels. `titled` says whether it has a title, never which.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveDialog {
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub subrole: Option<String>,
+    #[serde(default)]
+    pub titled: bool,
+    #[serde(default)]
+    pub texts: Vec<String>,
+    #[serde(default)]
+    pub buttons: Vec<String>,
+}
+
+/// The driver's `press-save` reply: `{"ok":true}` plus, when something
+/// showed within its watch, a confirmation `dialog` (the press then waits on
+/// the operator) or an `observed` window or sheet that is not one (recorded
+/// only), and the path of its redacted `snapshot`. `confirmed` is present
+/// only when `--accept-nonfriend-warning` pressed `OK` on the dialog: true
+/// once its sheet was gone, false when it stayed. A driver without the flag
+/// never sends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PressReply {
+    #[serde(default)]
+    pub dialog: Option<SaveDialog>,
+    #[serde(default)]
+    pub observed: Option<SaveDialog>,
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    #[serde(default)]
+    pub confirmed: Option<bool>,
+}
+
+/// Per-room rolling ring of captured file keys, the file counterpart of
+/// `poller::DedupeStore`.
+#[derive(Debug, Default)]
+pub struct FileRing {
+    origins: HashMap<String, String>,
+    /// room name -> keys, newest first.
+    rings: HashMap<String, VecDeque<String>>,
+    // Separate bounds keep both the legacy rollback window and the full
+    // stable window. Pending aliases are removed with their original press.
+    stable: HashMap<String, VecDeque<String>>,
+    pending_aliases: HashMap<String, String>,
+    seeded: bool,
+    /// room name -> presses whose file has not arrived yet.
+    pending: HashMap<String, Vec<PendingFile>>,
+    /// Paths adopted, promoted, or quick-arrived onto the manifest, so a
+    /// later attachment sharing a name is never attributed to the same
+    /// physical file twice.
+    claimed_paths: HashSet<String>,
+    /// Rooms that dropped a pending press whose file never arrived:
+    /// the next open presses it again, so the room owes a file until a pass
+    /// of it runs to its end.
+    dropped: BTreeSet<String>,
+    /// Where `load` read the ring from, so `persist` can write it back the
+    /// moment a press or a promotion changes it. `None` for a ring built in
+    /// memory (tests), which then has nothing to persist to.
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct FileRingFile {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    origins: HashMap<String, String>,
+    rings: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    stable: HashMap<String, VecDeque<String>>,
+    #[serde(default)]
+    pending_aliases: HashMap<String, String>,
+    #[serde(default)]
+    seeded: bool,
+    /// Absent in files written before pressed-but-not-arrived keys were
+    /// tracked; an empty map just means nothing is in flight.
+    #[serde(default)]
+    pending: HashMap<String, Vec<PendingFile>>,
+    /// Absent in files written before claimed paths were tracked; an
+    /// empty set just means adoption has nothing ruled out yet.
+    #[serde(default)]
+    claimed_paths: HashSet<String>,
+    /// Absent in files written before the field existed; empty means no room owes one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dropped: BTreeSet<String>,
+}
+
+pub(crate) fn renamed_files(dir: &Path, old: &str, new: &str) -> Result<String, String> {
+    use crate::room_rename::*;
+    let mut file: FileRingFile = read(&dir.join("files.json"))?;
+    move_key(&mut file.rings, old, new)?;
+    move_key(&mut file.stable, old, new)?;
+    move_key(&mut file.pending, old, new)?;
+    move_origin(&mut file.origins, old, new)?;
+    if file.dropped.contains(new) {
+        return Err("Destination has unsettled files".into());
+    }
+    if file.dropped.remove(old) {
+        file.dropped.insert(new.to_owned());
+    }
+    encode(&file)
+}
+
+impl FileRing {
+    fn origin<'a>(&'a self, room: &'a str) -> &'a str {
+        self.origins.get(room).map_or(room, String::as_str)
+    }
+
+    /// A missing or corrupt `files.json` starts an empty ring: re-capturing
+    /// a file is harmless, refusing to run is not.
+    pub fn load(state_dir: &Path) -> Self {
+        let path = state_dir.join("files.json");
+        let empty = Self {
+            seeded: true,
+            state_dir: Some(state_dir.to_path_buf()),
+            ..Self::default()
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return empty;
+        };
+        let Ok(file) = serde_json::from_str::<FileRingFile>(&raw) else {
+            state::log_line(state_dir, "files.json is corrupt; starting fresh");
+            return empty;
+        };
+        let rings = file
+            .rings
+            .into_iter()
+            .map(|(room, keys)| {
+                let mut ring: VecDeque<String> = keys.into_iter().collect();
+                ring.truncate(FILE_RING_CAPACITY);
+                (room, ring)
+            })
+            .collect();
+        let mut stable = file.stable;
+        for keys in stable.values_mut() {
+            keys.truncate(FILE_RING_CAPACITY);
+        }
+        let mut ring = Self {
+            origins: file.origins,
+            rings,
+            stable,
+            pending_aliases: file.pending_aliases,
+            pending: HashMap::new(),
+            seeded: file.seeded,
+            claimed_paths: file.claimed_paths,
+            dropped: file.dropped,
+            state_dir: Some(state_dir.to_path_buf()),
+        };
+        for (room, entries) in file.pending {
+            for mut entry in entries {
+                // Older pending entries can carry NFD names from the download folder.
+                entry.name = entry.name.nfc().collect();
+                ring.add_pending(&room, entry);
+            }
+        }
+        ring
+    }
+
+    pub fn save(&self, state_dir: &Path) -> Result<(), String> {
+        let file = FileRingFile {
+            origins: self.origins.clone(),
+            rings: self
+                .rings
+                .iter()
+                .map(|(room, ring)| (room.clone(), ring.iter().cloned().collect()))
+                .collect(),
+            stable: self.stable.clone(),
+            pending_aliases: self.pending_aliases.clone(),
+            seeded: self.seeded,
+            pending: self.pending.clone(),
+            claimed_paths: self.claimed_paths.clone(),
+            dropped: self.dropped.clone(),
+        };
+        let json = serde_json::to_string_pretty(&file)
+            .map_err(|err| format!("cannot serialize file ring: {err}"))?;
+        crate::atomic_file::write_atomic(&state_dir.join("files.json"), json.as_bytes())
+    }
+
+    /// Write the ring back where it was loaded from. Called right after every
+    /// press and every promotion: the manifest line is durable the moment it
+    /// is appended, and a ring that lags behind it across a restart promotes
+    /// the same file twice (or presses the same `Save` twice).
+    pub fn persist(&self) -> Result<(), String> {
+        match &self.state_dir {
+            Some(dir) => self.save(dir),
+            None => Ok(()),
+        }
+    }
+
+    /// True for a captured key and for one still pending: a pending key has
+    /// had its `Save` pressed already, and pressing twice is exactly what
+    /// makes KakaoTalk write a `name (1)` duplicate.
+    pub fn contains(&self, room: &str, key: &str) -> bool {
+        let rings = if key.starts_with("v2:") {
+            &self.stable
+        } else {
+            &self.rings
+        };
+        rings
+            .get(room)
+            .is_some_and(|ring| ring.iter().any(|k| k == key))
+            || self.pending_for(room).iter().any(|entry| {
+                entry.key == key
+                    || self
+                        .pending_aliases
+                        .get(&entry.key)
+                        .is_some_and(|alias| alias == key)
+            })
+    }
+
+    // Each saved occurrence can cover one row. Reserve exact legacy matches
+    // across the whole listing before matching rows whose context drifted.
+    fn match_pass(
+        &self,
+        room: &str,
+        files: Vec<FileRow>,
+    ) -> Vec<(FileRow, String, Option<String>, bool)> {
+        let mut occurrences = HashMap::new();
+        let mut rows: Vec<_> = files
+            .into_iter()
+            .map(|file| {
+                let key = occurrence(
+                    &mut occurrences,
+                    file_key(
+                        self.origin(room),
+                        file.sender.as_deref(),
+                        file.time_raw.as_deref(),
+                        &file.name,
+                        &file.size_label,
+                    ),
+                );
+                let matched = self.contains(room, &key);
+                let base = file.expiry.map(|date| {
+                    stable_key(
+                        self.origin(room),
+                        &file.name,
+                        &file.size_label,
+                        &date.to_string(),
+                    )
+                });
+                (file, key, base, matched)
+            })
+            .collect();
+        let mut available: HashMap<&str, usize> = HashMap::new();
+        for key in self.stable.get(room).into_iter().flatten().chain(
+            self.pending_for(room)
+                .iter()
+                .filter_map(|p| self.pending_aliases.get(&p.key)),
+        ) {
+            let base = key.split_once('#').map_or(key.as_str(), |(base, _)| base);
+            *available.entry(base).or_default() += 1;
+        }
+        for (_, _, base, matched) in &rows {
+            if *matched {
+                if let Some(count) = base.as_ref().and_then(|b| available.get_mut(b.as_str())) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+        let mut next = HashMap::new();
+        for (_, _, stable, matched) in &mut rows {
+            if *matched {
+                continue;
+            }
+            let Some(base) = stable.take() else { continue };
+            if let Some(count) = available.get_mut(base.as_str()).filter(|n| **n > 0) {
+                *count -= 1;
+                *matched = true;
+                continue;
+            }
+            let mut alias = occurrence(&mut next, base.clone());
+            while self.contains(room, &alias) {
+                alias = occurrence(&mut next, base.clone());
+            }
+            *stable = Some(alias);
+        }
+        rows
+    }
+
+    // Seed only at migration, before the first pass can add partial results
+    // of its own. Missing or corrupt state continues to start empty.
+    fn seed(&mut self, bus: &Path, today: NaiveDate) -> Result<(), String> {
+        if self.seeded {
+            return Ok(());
+        }
+        let path = bus.join("media/captured.jsonl");
+        match fs::File::open(path) {
+            Ok(file) => self
+                .seed_lines(std::io::BufReader::new(file), today)
+                .map_err(|err| {
+                    format!("manifest read failed: {err}; check bus access before retry")
+                })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(format!(
+                    "manifest open failed: {err}; check bus access before retry"
+                ))
+            }
+        }
+        // A seed may have taken a provisional ordinal assigned at load.
+        self.pending_aliases.clear();
+        for (room, entries) in std::mem::take(&mut self.pending) {
+            for entry in entries {
+                self.add_pending(&room, entry);
+            }
+        }
+        self.seeded = true;
+        self.persist()
+    }
+
+    fn seed_lines(
+        &mut self,
+        reader: impl std::io::BufRead,
+        today: NaiveDate,
+    ) -> std::io::Result<()> {
+        // Restart the numbering each KST day. Inserting a key twice is
+        // idempotent, so only the largest same-day multiplicity survives.
+        let mut nights: HashMap<_, u32> = HashMap::new();
+        for line in reader.split(b'\n') {
+            let Ok(entry) = serde_json::from_slice::<Captured>(&line?) else {
+                continue;
+            };
+            let Some(expiry) = entry.expiry.as_deref() else {
+                continue;
+            };
+            if entry.schema != MANIFEST_SCHEMA
+                || entry.saved_path.is_empty()
+                || entry.name.trim().is_empty()
+                || !expiry.parse::<NaiveDate>().is_ok_and(|date| date >= today)
+            {
+                continue;
+            }
+            let Ok(time) = chrono::DateTime::parse_from_rfc3339(&entry.captured_at) else {
+                continue;
+            };
+            // A later occurrence can land while an earlier one failed.
+            // Do not fill a known hole from a manifest that lacks ordinals.
+            let room = self
+                .origins
+                .iter()
+                .find(|(_, origin)| **origin == entry.chat)
+                .map_or_else(|| entry.chat.clone(), |(room, _)| room.clone());
+            let origin = self.origin(&room);
+            let legacy = file_key(
+                origin,
+                entry.sender.as_deref(),
+                entry.time_raw.as_deref(),
+                &entry.name,
+                &entry.size_label,
+            );
+            let day = time.with_timezone(&state::kst()).date_naive();
+            let base = stable_key(origin, &entry.name, &entry.size_label, expiry);
+            let count = nights.entry((day, base.clone())).or_default();
+            *count += 1;
+            let mut ordinal = *count;
+            if let Some(keys) = self.rings.get(&room) {
+                let prefix = format!("{legacy}#");
+                if !keys.contains(&legacy) {
+                    let mut ordinals: Vec<u32> = keys
+                        .iter()
+                        .filter_map(|k| k.strip_prefix(&prefix)?.parse().ok())
+                        .collect();
+                    if !ordinals.is_empty() {
+                        ordinals.sort_unstable();
+                        let Some(n) = ordinals.get(ordinal as usize - 1) else {
+                            continue;
+                        };
+                        ordinal = *n;
+                    }
+                }
+            }
+            self.record(&room, &numbered(base, ordinal));
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self, room: &str, key: &str, stable: Option<&str>) {
+        if let Some(alias) = self.pending_aliases.remove(key) {
+            self.record(room, &alias);
+        } else if let Some(alias) = stable {
+            self.record(room, alias);
+        }
+        self.remove_pending(room, key);
+        self.record(room, key);
+    }
+
+    /// Whether nothing more is owed for any file key of `room`, the
+    /// one question both the skip decision and a room's last-read date ask.
+    /// Legacy and stable keys identify a single press. Both move together
+    /// on settlement, and dropping the press frees both for a retry.
+    /// A key of one room moves through these states (code in this file):
+    ///
+    /// | state | how it gets there | terminal | opening the room again |
+    /// |---|---|---|---|
+    /// | not seen | listed, not in the ring or pending | no | presses `Save` |
+    /// | pending | `Save` pressed, file not landed (`add_pending`) | no | nothing: `contains` skips the row; reconcile (every cycle, room opened or not) promotes or drops it |
+    /// | pending, awaiting a confirmation | press opened a dialog | no | nothing: the pass gives the room no file input; reconcile promotes it or, after 3 days, declines it |
+    /// | pending, press result unknown | press cut off at its bound | no | nothing; reconcile promotes it once the file lands, never ages it out |
+    /// | captured | landed or promoted with a manifest line, or adopted (`record`) | yes | nothing (only an eviction from the bounded ring offers it again, a duplicate, not a loss) |
+    /// | declined | awaiting entry aged out (`record` without a manifest line) | yes | nothing: never offered again; the operator saves it by hand |
+    /// | dropped | pending entry too old or past expiry (`remove_pending` only) | no | presses `Save` again while the row is loaded and not expired, so the room is marked in `dropped` until a pass of it runs to its end |
+    /// | expired, too big | listed past its expiry or over `max_mb` | yes | skipped again (`skipped`) |
+    /// | failed, capped, stopped | press or manifest failed, per-cycle cap, pause or budget | no | presses again; the pass is not complete |
+    ///
+    /// The room is settled when it has no pending entry of any kind and is
+    /// not marked `dropped`.
+    pub fn room_settled(&self, room: &str) -> bool {
+        self.pending_for(room).is_empty() && !self.dropped.contains(room)
+    }
+
+    /// Presses in this room whose file has not landed yet.
+    pub fn pending_for(&self, room: &str) -> &[PendingFile] {
+        self.pending.get(room).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any room has a confirmation or an uncertain timed-out press:
+    /// the chats-tab guard then closes no stray window.
+    pub fn has_awaiting(&self) -> bool {
+        self.pending
+            .values()
+            .flatten()
+            .any(|entry| entry.awaiting.is_some())
+    }
+
+    /// File names of this room's presses waiting on a confirmation dialog.
+    pub fn awaiting_in(&self, room: &str) -> Vec<&str> {
+        self.pending_for(room)
+            .iter()
+            .filter(|entry| entry.awaiting.is_some())
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    /// Every protected confirmation or uncertain pending press, oldest
+    /// first, as `/api/status` lists them.
+    pub fn awaiting_confirmation(&self) -> Vec<state::AwaitingFile> {
+        let mut out: Vec<state::AwaitingFile> = self
+            .pending
+            .iter()
+            .flat_map(|(room, entries)| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.awaiting.is_some())
+                    .map(move |entry| state::AwaitingFile {
+                        room: room.clone(),
+                        name: entry.name.clone(),
+                        pressed_at: entry.pressed_at.clone(),
+                        awaiting: entry.awaiting.clone().unwrap_or_default(),
+                    })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.pressed_at, &a.room).cmp(&(&b.pressed_at, &b.room)));
+        out
+    }
+
+    pub fn add_pending(&mut self, room: &str, entry: PendingFile) {
+        if self.pending_for(room).iter().any(|p| p.key == entry.key) {
+            return;
+        }
+        if let Some(expiry) = &entry.expiry {
+            if !self.pending_aliases.contains_key(&entry.key) {
+                let base = stable_key(self.origin(room), &entry.name, &entry.size_label, expiry);
+                let mut ordinal = entry
+                    .key
+                    .split_once('#')
+                    .and_then(|(_, n)| n.parse().ok())
+                    .unwrap_or(1);
+                while self.contains(room, &numbered(base.clone(), ordinal)) {
+                    ordinal = ordinal.checked_add(1).unwrap_or(1);
+                }
+                self.pending_aliases
+                    .insert(entry.key.clone(), numbered(base, ordinal));
+            }
+        }
+        self.pending
+            .entry(room.to_string())
+            .or_default()
+            .push(entry);
+    }
+
+    pub fn remove_pending(&mut self, room: &str, key: &str) {
+        self.pending_aliases.remove(key);
+        if let Some(list) = self.pending.get_mut(room) {
+            list.retain(|entry| entry.key != key);
+        }
+    }
+
+    pub fn record(&mut self, room: &str, key: &str) {
+        let rings = if key.starts_with("v2:") {
+            &mut self.stable
+        } else {
+            &mut self.rings
+        };
+        let ring = rings.entry(room.to_string()).or_default();
+        if ring.iter().any(|k| k == key) {
+            return;
+        }
+        ring.push_front(key.to_string());
+        ring.truncate(FILE_RING_CAPACITY);
+    }
+
+    pub fn ring_len(&self, room: &str) -> usize {
+        self.rings.get(room).map_or(0, VecDeque::len)
+    }
+
+    /// True once `path` has already been adopted, promoted, or quick-arrived
+    /// onto the manifest — refuse to claim it again for a different
+    /// attachment.
+    pub fn path_claimed(&self, path: &Path) -> bool {
+        self.claimed_paths.contains(&path.display().to_string())
+    }
+
+    /// Record `path` as claimed. Call this on every adoption, promotion, and
+    /// quick arrival so the same physical file is never attributed twice.
+    pub fn claim_path(&mut self, path: &Path) {
+        self.claimed_paths.insert(path.display().to_string());
+    }
+
+    /// A pass-local exclusion set primed with every path already claimed, so
+    /// a fresh capture or reconcile pass never re-adopts or re-promotes a
+    /// file that already has a manifest line.
+    pub fn claimed_paths_seed(&self) -> HashSet<PathBuf> {
+        self.claimed_paths.iter().map(PathBuf::from).collect()
+    }
+}
+
+/// Whether `state/files.json` holds a press waiting on a confirmation dialog,
+/// for a chats-tab guard run outside a poll cycle.
+pub fn any_awaiting(state_dir: &Path) -> bool {
+    FileRing::load(state_dir).has_awaiting()
+}
+
+// ---------------------------------------------------------------------------
+// Manifest
+
+/// One captured file, one JSON line in `media/captured.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Captured {
+    pub schema: String,
+    pub chat: String,
+    pub room_slug: String,
+    pub sender: Option<String>,
+    pub name: String,
+    pub size_label: String,
+    pub size_bytes: Option<u64>,
+    /// `YYYY-MM-DD`.
+    pub expiry: Option<String>,
+    pub time_raw: Option<String>,
+    pub saved_path: String,
+    pub captured_at: String,
+    /// True when the file was adopted from the download folder by name and
+    /// size without a Save press, so the attribution is inferred.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
+    /// `id` of the envelope whose message carried this file; omitted
+    /// when there was not exactly one matching candidate (see
+    /// [`MessageIndex`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// One row of the dashboard's Files panel. It names no path: the page
+/// never needs one, so none leaves the relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileView {
+    pub room: String,
+    pub sender: Option<String>,
+    pub name: String,
+    /// `captured`, `awaiting` (an unanswered dialog), `unknown` (a press
+    /// without an answer) or `downloading`.
+    pub state: &'static str,
+    /// When it was captured or pressed.
+    pub at: String,
+    pub linked: bool,
+}
+
+fn manifest_error(verb: &str, err: &std::io::Error) -> String {
+    format!("cannot {verb} the capture manifest: {err}; make sure media/ under the sync root is readable, writable and has free space")
+}
+
+/// The files that have not arrived, then the newest captures, `limit` rows
+/// in all, each newest first. A manifest line that does not parse is skipped.
+/// A `files.json` that is not usable is an error: the empty ring it loads as
+/// would hide the files that have not arrived.
+pub fn recent_files(
+    sync_root: &Path,
+    state_dir: &Path,
+    limit: usize,
+) -> Result<Vec<FileView>, String> {
+    match fs::read(state_dir.join("files.json")) {
+        Ok(raw) => {
+            serde_json::from_slice::<FileRingFile>(&raw).map_err(|err| {
+                format!("files.json in the state folder is not usable: {err}; the next files pass starts it over")
+            })?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot read files.json: {err}; check permissions on ~/.maru-kakao-relay/state"
+            ));
+        }
+    }
+    let mut rows: Vec<FileView> = FileRing::load(state_dir)
+        .pending
+        .into_iter()
+        .flat_map(|(room, entries)| {
+            entries.into_iter().map(move |entry| FileView {
+                room: room.clone(),
+                sender: entry.sender,
+                name: entry.name,
+                state: match entry.awaiting.as_deref() {
+                    None => "downloading",
+                    Some(AWAITING_PRESS_UNKNOWN) => "unknown",
+                    Some(_) => "awaiting",
+                },
+                at: entry.pressed_at,
+                linked: entry.message_id.is_some(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.at.cmp(&a.at));
+    rows.truncate(limit);
+    let room_left = limit - rows.len();
+    let file = match fs::File::open(sync_root.join("media/captured.jsonl")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+        Err(err) => return Err(manifest_error("open", &err)),
+    };
+    // The manifest is append-only, so its last lines are the newest.
+    let mut newest: VecDeque<Captured> = VecDeque::new();
+    for line in std::io::BufRead::split(std::io::BufReader::new(file), b'\n') {
+        let line = line.map_err(|err| manifest_error("read", &err))?;
+        let Ok(entry) = serde_json::from_slice::<Captured>(&line) else {
+            continue;
+        };
+        newest.push_front(entry);
+        newest.truncate(room_left);
+    }
+    rows.extend(newest.into_iter().map(|entry| FileView {
+        room: entry.chat,
+        sender: entry.sender,
+        name: entry.name,
+        state: "captured",
+        at: entry.captured_at,
+        linked: entry.message_id.is_some(),
+    }));
+    Ok(rows)
+}
+
+/// The file messages of one room's entire read: NFC filename ->
+/// (envelope id, canonical `HH:MM`, on the bus) of every message that carried
+/// a file by that name. The poller adds every such message, flagging whether
+/// its envelope is on the bus: written in this pass, or skipped by the dedupe
+/// ring or high-water mark with a dated or legacy envelope on disk (a file is
+/// often saved a cycle after its message was filed). A message with no
+/// envelope still counts as a candidate, so it can make a tie but never be
+/// the link target.
+#[derive(Debug, Default)]
+pub struct MessageIndex(HashMap<String, Vec<(String, String, bool)>>);
+
+impl MessageIndex {
+    /// Add one row. A repeated name in a single bubble is one candidate,
+    /// but distinct rows can resolve to the same legacy id above the window.
+    pub(crate) fn add_message(
+        &mut self,
+        names: &[String],
+        message_id: &str,
+        time_raw: &str,
+        on_bus: bool,
+    ) {
+        let mut seen = HashSet::new();
+        for name in names {
+            if seen.insert(name.nfc().collect::<String>()) {
+                self.add(name, message_id, time_raw, on_bus);
+            }
+        }
+    }
+
+    /// Add one candidate for a single file name.
+    pub fn add(&mut self, name: &str, message_id: &str, time_raw: &str, on_bus: bool) {
+        self.0.entry(name.nfc().collect()).or_default().push((
+            message_id.to_string(),
+            crate::kakao::canonical_time_key(time_raw),
+            on_bus,
+        ));
+    }
+
+    /// The id of the one message that carried `name`. A row with a parseable
+    /// time links only to the one candidate at that `HH:MM`, so a file older
+    /// than the read window never takes a newer same-name message's id; a
+    /// row with no parseable time links only to a sole candidate. Candidates
+    /// are counted over every file message in the read, filed or not; zero
+    /// or several left, or a sole one whose envelope is not on the bus, means
+    /// no link, never a guess.
+    fn link(&self, name: &str, time_raw: Option<&str>) -> Option<String> {
+        let candidates = self.0.get(&name.nfc().collect::<String>())?;
+        let time = time_raw
+            .filter(|raw| crate::kakao::parse_time_raw(raw).is_some())
+            .map(crate::kakao::canonical_time_key);
+        let mut matching = candidates.iter().filter(|(_, at, _)| match &time {
+            Some(time) => at == time,
+            None => candidates.len() == 1,
+        });
+        match (matching.next(), matching.next()) {
+            (Some((id, _, true)), None) => Some(id.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Take the exclusive advisory lock that serializes manifest writers: the
+/// relay's appends and `repair-senders`' rewrite. The lock lives on a sidecar
+/// `media/captured.jsonl.lock` (the manifest itself is replaced by rename, so
+/// it cannot carry the lock). Released when the returned file is dropped.
+pub fn lock_manifest(sync_root: &Path) -> Result<fs::File, String> {
+    let dir = sync_root.join("media");
+    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let path = dir.join("captured.jsonl.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    lock.lock()
+        .map_err(|err| format!("cannot lock {}: {err}", path.display()))?;
+    Ok(lock)
+}
+
+/// Append one line to `<sync_root>/media/captured.jsonl` under the manifest
+/// lock, so a concurrent `repair-senders` rewrite cannot drop it. One write
+/// per line and no fsync: after a crash, or while a sync client copies the
+/// file, the last line may be incomplete, and a crash mid-append can leave
+/// a partial tail that the next append joins into one malformed line
+/// mid-file; readers must skip any unparseable line. See README.md,
+/// "Manifest (`media/captured.jsonl`)" write guarantees.
+pub fn append_manifest(sync_root: &Path, entry: &Captured) -> Result<(), String> {
+    append_capture(sync_root, entry, false).map(|_| ())
+}
+
+/// True only when this cycle added a line. Restoring a lost ring update
+/// must not count as news a second time.
+fn append_capture(sync_root: &Path, entry: &Captured, recovered: bool) -> Result<bool, String> {
+    let _lock = lock_manifest(sync_root)?;
+    let path = sync_root.join("media").join("captured.jsonl");
+    // A restart can find a moved file after its line landed but before
+    // the ring was persisted. Check under the append lock on recovery only.
+    if recovered {
+        use std::io::BufRead;
+        match fs::File::open(&path) {
+            Ok(file) => {
+                for line in std::io::BufReader::new(file).split(b'\n') {
+                    let line = line.map_err(|err| {
+                        format!("cannot check prior capture: {err}; check bus access")
+                    })?;
+                    if serde_json::from_slice::<Captured>(&line).is_ok_and(|old| {
+                        old.schema == MANIFEST_SCHEMA
+                            && (old.chat == entry.chat
+                                || (!entry.room_slug.is_empty()
+                                    && old.room_slug == entry.room_slug))
+                            && old.saved_path == entry.saved_path
+                    }) {
+                        return Ok(false);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => {
+                return Err(format!(
+                    "cannot check prior capture: {err}; check bus access"
+                ))
+            }
+        }
+    }
+    let mut line = serde_json::to_string(entry)
+        .map_err(|err| format!("cannot serialize manifest entry: {err}"))?;
+    line.push('\n');
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map(|_| true)
+        .map_err(|err| format!("cannot append to {}: {err}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Download verification
+
+/// Regular files currently in `dir`, to be passed to `wait_for_download` as
+/// the "already there" set.
+pub fn dir_snapshot(dir: &Path) -> HashSet<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// True when `candidate` is `name` or KakaoTalk's `<stem> (n).<ext>`
+/// duplicate form. Both sides are normalized to Unicode NFC before
+/// comparing: macOS writes Korean filenames to disk as NFD while the
+/// accessibility tree reports them as NFC, and a byte-wise comparison
+/// would never match otherwise (see the README `## Files` note).
+fn name_matches(candidate: &str, name: &str) -> bool {
+    let candidate: String = candidate.nfc().collect();
+    let name: String = name.nfc().collect();
+    if candidate == name {
+        return true;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (name.as_str(), None),
+    };
+    let Some(rest) = candidate.strip_prefix(stem) else {
+        return false;
+    };
+    let rest = match ext {
+        Some(ext) => match rest.strip_suffix(&format!(".{ext}")) {
+            Some(rest) => rest,
+            None => return false,
+        },
+        None => rest,
+    };
+    let Some(inner) = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn size_matches(size: u64, expected: Option<u64>) -> bool {
+    match expected {
+        None => true,
+        Some(expected) => {
+            let expected = expected as f64;
+            (size as f64 - expected).abs() <= expected * SIZE_TOLERANCE
+        }
+    }
+}
+
+/// New, non-empty regular files in `dir` that could be this download, the
+/// exact-name match (if any) ahead of any `<stem> (n).<ext>` form.
+fn download_candidates(
+    dir: &Path,
+    name: &str,
+    expected: Option<u64>,
+    before: &HashSet<PathBuf>,
+    min_mtime: Option<SystemTime>,
+) -> Vec<(PathBuf, u64)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // Sort key's first field is "not an exact match" so the exact filename
+    // sorts ahead of any KakaoTalk `(n)` duplicate.
+    let mut found: Vec<(bool, PathBuf, u64)> = entries
+        .flatten()
+        .filter(|entry| !before.contains(&entry.path()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let file_name = path.file_name()?.to_str()?.to_string();
+            if !name_matches(&file_name, name) {
+                return None;
+            }
+            let metadata = fs::metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            if let Some(minimum) = min_mtime {
+                if metadata.modified().ok()? < minimum {
+                    return None;
+                }
+            }
+            let size = metadata.len();
+            let not_exact = file_name.nfc().collect::<String>() != name.nfc().collect::<String>();
+            // A zero-byte file is a save still in flight, never an arrival.
+            (size > 0 && size_matches(size, expected)).then_some((not_exact, path, size))
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(_, path, size)| (path, size))
+        .collect()
+}
+
+/// Poll `dir` for the file a `Save` press should produce: a new regular file
+/// named `name` (or `<stem> (n).<ext>`), sized within 5 % of `expected` when
+/// the label gave one, and unchanged across two polls so a half-written file
+/// is never reported.
+pub fn wait_for_download(
+    dir: &Path,
+    name: &str,
+    expected: Option<u64>,
+    before: &HashSet<PathBuf>,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    wait_for_candidates(timeout, || {
+        download_candidates(dir, name, expected, before, None)
+    })
+}
+
+fn wait_for_candidates(
+    timeout: Duration,
+    candidates: impl Fn() -> Vec<(PathBuf, u64)>,
+) -> Option<PathBuf> {
+    let deadline = Instant::now() + timeout;
+    let mut seen: HashMap<PathBuf, u64> = HashMap::new();
+    loop {
+        for (path, size) in candidates() {
+            if seen.get(&path) == Some(&size) {
+                return Some(path);
+            }
+            seen.insert(path, size);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(DOWNLOAD_POLL);
+    }
+}
+
+/// The file `name` names, if it is already in `dir` (outside `claimed`) and
+/// its size has settled across two polls. This is the no-press lookup: a
+/// file saved by hand, or one queued behind a big download and landed since,
+/// is a capture, not something to press `Save` for again.
+///
+/// `min_mtime`, when given, rejects a candidate older than it: a reconciled
+/// file must have appeared no earlier than the press that is waiting for it,
+/// or a stale same-name leftover gets attributed to the wrong press (see
+/// `reconcile_room`). Pre-press adoption passes `None` here and applies its
+/// own [`ADOPT_MAX_AGE_DAYS`] rule via `recently_modified` instead.
+fn settled_file(
+    dir: &Path,
+    name: &str,
+    expected: Option<u64>,
+    claimed: &HashSet<PathBuf>,
+    min_mtime: Option<SystemTime>,
+) -> Option<PathBuf> {
+    let candidates = || download_candidates(dir, name, expected, claimed, min_mtime);
+    if candidates().is_empty() {
+        return None;
+    }
+    wait_for_candidates(DOWNLOAD_POLL, candidates)
+}
+
+/// True when `path`'s mtime is no older than [`ADOPT_MAX_AGE_DAYS`]. A file
+/// modified in the future (clock skew) is never treated as stale.
+fn recently_modified(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) => age <= Duration::from_secs(ADOPT_MAX_AGE_DAYS * 24 * 60 * 60),
+        Err(_) => true,
+    }
+}
+
+/// Adopt an already-downloaded file for `name` instead of pressing `Save`
+/// again — but only when doing so cannot be mistaken for an unrelated
+/// pre-existing file: the row's size must have parsed (a nameless match with
+/// no size to check against is too weak to trust), the candidate must not be
+/// older than [`ADOPT_MAX_AGE_DAYS`], and its path must not already be in
+/// `claimed` (paths claimed by an earlier adoption, promotion, or quick
+/// arrival; seeded from [`FileRing::claimed_paths_seed`]).
+fn adopt_existing_file(
+    dir: &Path,
+    name: &str,
+    size_bytes: Option<u64>,
+    claimed: &HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let expected = size_bytes?;
+    let path = settled_file(dir, name, Some(expected), claimed, None)?;
+    recently_modified(&path).then_some(path)
+}
+
+#[derive(Clone, Copy)]
+struct Downloads<'a> {
+    root: &'a Path,
+    room_folders: bool,
+}
+
+impl Downloads<'_> {
+    fn room_dir(&self, slug: &str) -> Result<Option<PathBuf>, String> {
+        // A previous move may still need its manifest line after rollback.
+        // In flat mode only inspect existing, safe room directories.
+        if !crate::rooms::valid_slug(slug) {
+            if !self.room_folders {
+                return Ok(None);
+            }
+            return Err("unsafe room slug; check the managed room registry".into());
+        }
+        let dir = self.root.join(slug);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) if !self.room_folders => return Ok(None),
+            Ok(_) => {
+                return Err(
+                    "room folder is a symlink or non-directory; replace it with a local directory"
+                        .into(),
+                )
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(self.room_folders.then_some(dir));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect room folder: {err}; check download permissions"
+                ))
+            }
+        }
+        Ok(Some(dir))
+    }
+
+    fn place(
+        &self,
+        slug: &str,
+        source: &Path,
+        name: &str,
+        claimed: &HashSet<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+
+        if !self.room_folders {
+            return Ok(source.to_owned());
+        }
+        let Some(dir) = self.room_dir(slug)? else {
+            return Ok(source.to_owned());
+        };
+        let failure = |err| {
+            format!("cannot place download: {err}; check room folder permissions and same-volume hard link support")
+        };
+        let original = source.symlink_metadata().map_err(failure)?;
+        if !original.is_file() || Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(
+                "invalid download name or nonregular file; check the download folder".into(),
+            );
+        }
+        if source.parent() == Some(dir.as_path()) {
+            return Ok(source.to_owned());
+        }
+        if source.parent() != Some(self.root) {
+            return Err("download outside configured root; check files.download_dir".into());
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(err) => return Err(failure(err)),
+        }
+        self.room_dir(slug)?;
+        let (stem, ext) = name
+            .rsplit_once('.')
+            .map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+        let same =
+            |meta: &fs::Metadata| meta.dev() == original.dev() && meta.ino() == original.ino();
+        for n in 0u32.. {
+            let target = if n == 0 {
+                dir.join(name)
+            } else {
+                dir.join(format!("{stem} ({n}){ext}"))
+            };
+            if claimed.contains(&target) {
+                continue;
+            }
+            // Linking is exclusive and fails across devices. After an interrupted
+            // move both paths may already name the very same regular file.
+            match fs::hard_link(source, &target) {
+                Ok(()) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !same(&target.symlink_metadata().map_err(failure)?) {
+                        continue;
+                    }
+                }
+                Err(err) => return Err(failure(err)),
+            }
+            self.room_dir(slug)?;
+            if !same(&source.symlink_metadata().map_err(failure)?)
+                || !same(&target.symlink_metadata().map_err(failure)?)
+            {
+                return Err(
+                    "download changed during placement; inspect both paths before retrying".into(),
+                );
+            }
+            fs::remove_file(source).map_err(failure)?;
+            return Ok(target);
+        }
+        Err("no free destination name; check the room folder".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Room UI
+
+/// The window operations one capture pass needs.
+pub trait RoomFileUi {
+    /// Bring the newest messages into view before the listing.
+    fn scroll_to_bottom(&self, room: &str) -> Result<(), String>;
+    /// Every transcript row KakaoTalk has loaded, with its content, whatever
+    /// the scroll position.
+    fn list_rows(&self, room: &str) -> Result<Vec<RowSnapshot>, String>;
+    /// The same listing, optionally collecting fixed UI labels for the
+    /// pass diagnostic. No extra driver call or change to press targets.
+    fn list_with_labels(
+        &self,
+        room: &str,
+        _labels: &mut BTreeSet<&'static str>,
+    ) -> Result<Vec<RowSnapshot>, String> {
+        self.list_rows(room)
+    }
+    /// What showed right after the press; empty when nothing did.
+    fn press_save(&self, room: &str, row_index: u32) -> Result<PressReply, String>;
+    /// Leaving room windows open is what corrupts later scans, so closing is
+    /// not optional.
+    fn close_window(&self, room: &str) -> Result<(), String>;
+}
+
+/// Raise the window titled exactly `room`, then press End.
+const SCROLL_SCRIPT: &str = r#"tell application "System Events" to tell process "KakaoTalk"
+  set w to first window whose title is "{{ROOM}}"
+  perform action "AXRaise" of w
+  set frontmost to true
+  key code 119
+end tell"#;
+
+/// One line per row: `<index>\t<0|1 has Save>\t<static texts joined by US>`.
+/// Rows nest inside rows (a file bubble is an outer row plus an inner row
+/// that owns the buttons and can repeat the same texts), so `relayRows`
+/// walks every nesting depth to list them all, but `relayHasSave` and
+/// `relayTexts` stop at a nested row's boundary so its Save button and
+/// texts are credited only to that inner row, not to its parent too; the
+/// index is the position in the flattened row list.
+const LIST_ROWS_SCRIPT: &str = r#"on relayRows(el, depth)
+  set acc to {}
+  if depth > 6 then return acc
+  tell application "System Events"
+    try
+      repeat with r in (every row of el)
+        set end of acc to (contents of r)
+        set acc to acc & (my relayRows(r, depth + 1))
+      end repeat
+    end try
+  end tell
+  return acc
+end relayRows
+
+on relayHasSave(el, depth)
+  if depth > 6 then return false
+  tell application "System Events"
+    try
+      repeat with b in (every button of el)
+        try
+          if (name of b) is "Save" then return true
+        end try
+      end repeat
+    end try
+    try
+      repeat with c in (every UI element of el)
+        -- A nested row is its own row, enumerated separately by
+        -- relayRows; do not credit its Save button to this row too.
+        set isRow to false
+        try
+          if (class of c) is row then set isRow to true
+        end try
+        if not isRow then
+          if my relayHasSave(c, depth + 1) then return true
+        end if
+      end repeat
+    end try
+  end tell
+  return false
+end relayHasSave
+
+on relayTexts(el, depth)
+  set acc to {}
+  if depth > 6 then return acc
+  tell application "System Events"
+    try
+      repeat with t in (every static text of el)
+        try
+          set v to (value of t)
+          if v is not missing value then set end of acc to (v as text)
+        end try
+      end repeat
+    end try
+    try
+      repeat with c in (every UI element of el)
+        -- Same boundary as relayHasSave: a nested row's texts belong to
+        -- that row, not to this one.
+        set isRow to false
+        try
+          if (class of c) is row then set isRow to true
+        end try
+        if not isRow then
+          set acc to acc & (my relayTexts(c, depth + 1))
+        end if
+      end repeat
+    end try
+  end tell
+  return acc
+end relayTexts
+
+set unitSep to (character id 31)
+set rowList to {}
+tell application "System Events" to tell process "KakaoTalk"
+  set w to first window whose title is "{{ROOM}}"
+  repeat with sa in (every scroll area of w)
+    repeat with tb in (every table of sa)
+      set rowList to rowList & (my relayRows(tb, 0))
+    end repeat
+  end repeat
+end tell
+set out to {}
+set idx to 0
+repeat with r in rowList
+  set flag to "0"
+  if my relayHasSave(r, 0) then set flag to "1"
+  set rowText to my relayTexts(r, 0)
+  set AppleScript's text item delimiters to unitSep
+  set joined to (rowText as text)
+  set AppleScript's text item delimiters to ""
+  set end of out to ((idx as text) & tab & flag & tab & joined)
+  set idx to idx + 1
+end repeat
+set AppleScript's text item delimiters to (character id 10)
+set outText to (out as text)
+set AppleScript's text item delimiters to ""
+return outText"#;
+
+/// Quote a room title for interpolation into an AppleScript string literal.
+fn escape_applescript(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// `<index>\t<flag>\t<texts>` lines back into snapshots. Malformed lines are
+/// dropped rather than failing the whole pass.
+fn parse_row_lines(raw: &str) -> Vec<RowSnapshot> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let index: u32 = parts.next()?.trim().parse().ok()?;
+            let has_save = parts.next()?.trim() == "1";
+            let texts = parts.next().unwrap_or_default();
+            Some(RowSnapshot {
+                index,
+                texts: texts
+                    .split('\u{1f}')
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                has_save,
+            })
+        })
+        .collect()
+}
+
+/// Legacy row inspection only. System Events cannot detect Save dialogs,
+/// so it must never press Save or close a room window.
+pub struct SystemEventsUi<'a> {
+    pub runner: &'a dyn crate::kakao_window::ScriptRunner,
+}
+
+impl SystemEventsUi<'_> {
+    fn run(&self, template: &str, room: &str) -> Result<String, String> {
+        self.runner
+            .run_osascript(&template.replace("{{ROOM}}", &escape_applescript(room)))
+    }
+}
+
+impl RoomFileUi for SystemEventsUi<'_> {
+    fn scroll_to_bottom(&self, room: &str) -> Result<(), String> {
+        self.run(SCROLL_SCRIPT, room).map(|_| ())
+    }
+
+    fn list_rows(&self, room: &str) -> Result<Vec<RowSnapshot>, String> {
+        self.run(LIST_ROWS_SCRIPT, room)
+            .map(|raw| parse_row_lines(&raw))
+    }
+
+    fn press_save(&self, _room: &str, _row_index: u32) -> Result<PressReply, String> {
+        Err("System Events files backend is disabled: cannot detect Save dialogs".into())
+    }
+
+    fn close_window(&self, _room: &str) -> Result<(), String> {
+        Err("System Events files backend is disabled: cannot detect Save dialogs".into())
+    }
+}
+
+/// Native accessibility implementation: one `maru-kakao-driver` process per
+/// call.
+///
+/// `SystemEventsUi` reaches every element through its own Apple event, which
+/// measured at over four minutes for a ~40-row table; the
+/// driver does the same walk through `AXUIElementCopyAttributeValue` and
+/// finishes in seconds. See `helpers/maru-kakao-driver`
+/// (`Sources/maru-kakao-driver/main.swift`).
+pub struct AxHelperUi {
+    pub binary: PathBuf,
+    /// `press-save --snapshot-dir`: where the driver saves a redacted
+    /// snapshot of a dialog a press opened.
+    pub snapshot_dir: Option<PathBuf>,
+    /// `press-save --accept-nonfriend-warning` (`files.accept_nonfriend_warning`).
+    pub accept_nonfriend_warning: bool,
+}
+
+/// One driver row. Only the diagnostic reads button labels. Presses
+/// still depend on the driver's exact Save match.
+#[derive(Deserialize)]
+struct HelperRow {
+    #[serde(default)]
+    buttons: serde_json::Value,
+    index: u32,
+    #[serde(default)]
+    texts: Vec<String>,
+    #[serde(default)]
+    has_save: bool,
+    #[serde(default)]
+    items: Option<Vec<crate::native::DumpItem>>,
+    #[serde(default)]
+    message_index: Option<usize>,
+    #[serde(default)]
+    frame: Option<crate::native::Frame>,
+    #[serde(default)]
+    transcript: Option<crate::native::Frame>,
+}
+
+fn attachment_metadata(texts: &[String]) -> bool {
+    texts
+        .iter()
+        .any(|text| is_size_text(text) && parse_size(text).is_some())
+        && texts
+            .iter()
+            .any(|text| is_expiry_text(text) || row_expiry(text).is_some())
+}
+
+/// Helper stdout back into snapshots. A malformed line is dropped rather than
+/// failing the whole pass, the same way `parse_row_lines` treats one.
+fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowSnapshot> {
+    let parsed: Vec<_> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<HelperRow>(line.trim()))
+        .collect();
+    // A missing/malformed raw row cannot safely be crossed by look-ahead.
+    // Older drivers retain the distance rule without any filename guess.
+    let has_geometry = !parsed.is_empty()
+        && parsed.iter().all(|row| {
+            row.as_ref().is_ok_and(|row| {
+                row.items.is_some() && row.transcript.is_some() && row.message_index.is_some()
+            })
+        });
+    let helpers: Vec<_> = parsed.into_iter().filter_map(Result::ok).collect();
+    let times = if has_geometry {
+        let mut seen = HashSet::new();
+        let dump = crate::native::ReadDump {
+            transcript: helpers.first().and_then(|row| row.transcript),
+            rows: helpers
+                .iter()
+                .filter(|row| seen.insert(row.message_index.unwrap()))
+                .map(|row| crate::native::DumpRow {
+                    index: row.message_index.unwrap(),
+                    frame: row.frame,
+                    items: row.items.clone().unwrap_or_default(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        crate::native::file_row_times(&dump)
+    } else {
+        HashMap::new()
+    };
+    helpers
+        .into_iter()
+        .map(|row| {
+            let mut texts: Vec<_> = row
+                .texts
+                .iter()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+                .collect();
+            if !row.has_save && attachment_metadata(&texts) {
+                for button in row.buttons.as_array().into_iter().flatten() {
+                    labels.insert(match button.as_str() {
+                        Some("Open") => "Open",
+                        Some("Show in Finder") => "Show in Finder",
+                        Some("Save") => "Save",
+                        Some("Save As") => "Save As",
+                        Some("저장") => "저장",
+                        Some("다른 이름으로 저장") => "다른 이름으로 저장",
+                        _ => "unknown",
+                    });
+                }
+            }
+            // parse_rows keeps nearest_time; give a native file row its resolved
+            // label from this very snapshot so the exact-time message link holds.
+            if row.has_save && !texts.iter().any(|text| is_time(text)) {
+                if let Some(time) = row
+                    .message_index
+                    .and_then(|index| times.get(&index))
+                    .filter(|time| !time.is_empty())
+                {
+                    texts.push(time.clone());
+                }
+            }
+            RowSnapshot {
+                index: row.index,
+                texts,
+                has_save: row.has_save,
+            }
+        })
+        .collect()
+}
+
+/// The helper's `{"error": "..."}` reply, or whatever it did print.
+fn helper_error(stdout: &str, output: &command_output::BoundedOutput) -> String {
+    for line in stdout.lines().rev() {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(line.trim()) {
+            if let Some(serde_json::Value::String(message)) = map.get("error") {
+                return message.clone();
+            }
+        }
+    }
+    output
+        .diagnostic_tail(400)
+        .unwrap_or_else(|| format!("{DRIVER_NAME} exited with {}", output.status))
+}
+
+/// Run one driver subcommand and return its stdout, or the `{"error": ...}`
+/// it printed. Shared with `kakao::KakaoClient::read_native`: both
+/// callers need the same AUTOMATION lock, the same bounded output and the
+/// same error surfacing, and the driver is the only thing that runs here.
+pub(crate) fn run_driver(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    run_driver_with_input(binary, args, None, timeout)
+}
+
+/// `run_driver` with `input` on the driver's stdin (`send`'s text).
+pub(crate) fn run_driver_with_input(
+    binary: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    // See crate::kakao::AUTOMATION: the System Events scripts and this
+    // driver drive the same KakaoTalk windows.
+    let _guard = crate::kakao::AUTOMATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let subcommand = args.first().copied().unwrap_or_default();
+    let mut command = std::process::Command::new(binary);
+    command.args(args);
+    let output =
+        command_output::run_bounded_with_input(&mut command, input, timeout, HELPER_OUTPUT_LIMITS)
+            .map_err(|err| format!("{DRIVER_NAME} {subcommand}: {err}"))?;
+    if output.termination == command_output::CommandTermination::TimedOut {
+        return Err(format!(
+            "{DRIVER_NAME} {subcommand}: {DRIVER_TIMEOUT} no reply within {timeout:?}"
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        return Ok(stdout);
+    }
+    Err(format!(
+        "{DRIVER_NAME} {subcommand}: {}",
+        helper_error(&stdout, &output)
+    ))
+}
+
+impl AxHelperUi {
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        run_driver(&self.binary, args, timeout)
+    }
+
+    /// `doctor`'s Accessibility probe: run the helper's cheap `check`
+    /// subcommand (no KakaoTalk window needed) and report whether macOS has
+    /// granted it Accessibility. `timeout` is the caller's own bound, not
+    /// this module's `HELPER_TIMEOUT` — `main.rs` gives it 60s so a human
+    /// running `doctor` has time to answer the TCC prompt.
+    pub fn check_trusted(&self, timeout: Duration) -> Result<bool, String> {
+        let raw = self.run(&["check"], timeout)?;
+        #[derive(Deserialize)]
+        struct CheckReply {
+            trusted: bool,
+        }
+        let reply: CheckReply = serde_json::from_str(raw.trim())
+            .map_err(|err| format!("{DRIVER_NAME} check: bad reply {raw:?}: {err}"))?;
+        Ok(reply.trusted)
+    }
+}
+
+impl RoomFileUi for AxHelperUi {
+    fn scroll_to_bottom(&self, room: &str) -> Result<(), String> {
+        self.run(&["scroll-bottom", room], HELPER_TIMEOUT)
+            .map(|_| ())
+    }
+
+    fn list_rows(&self, room: &str) -> Result<Vec<RowSnapshot>, String> {
+        self.list_with_labels(room, &mut BTreeSet::new())
+    }
+
+    fn list_with_labels(
+        &self,
+        room: &str,
+        labels: &mut BTreeSet<&'static str>,
+    ) -> Result<Vec<RowSnapshot>, String> {
+        self.run(&["rows", room], HELPER_ROWS_TIMEOUT)
+            .map(|raw| parse_helper_rows(&raw, labels))
+    }
+
+    /// A reply that does not parse still means the press went through:
+    /// nothing seen, not a failure, which would press the row again.
+    fn press_save(&self, room: &str, row_index: u32) -> Result<PressReply, String> {
+        let index = row_index.to_string();
+        let dir = self
+            .snapshot_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string());
+        let mut args = vec!["press-save", room, &index];
+        if let Some(dir) = &dir {
+            args.extend(["--snapshot-dir", dir.as_str()]);
+        }
+        if self.accept_nonfriend_warning {
+            args.push("--accept-nonfriend-warning");
+        }
+        let raw = self.run(&args, PRESS_SAVE_TIMEOUT)?;
+        Ok(serde_json::from_str(raw.trim()).unwrap_or_default())
+    }
+
+    fn close_window(&self, room: &str) -> Result<(), String> {
+        self.run(&["close", room], HELPER_TIMEOUT).map(|_| ())
+    }
+}
+
+/// Which backend a cycle's file pass should drive.
+pub enum FileUiBackend {
+    /// The native helper found at this path.
+    AxHelper(PathBuf),
+    /// No safe file UI backend is available; do not drive any file UI.
+    Disabled(String),
+}
+
+/// Where a driver binary may live: next to the running relay first (that is
+/// where `deploy/setup.sh` and the helper's `build.sh` put it), then the
+/// install directory.
+fn driver_dirs() -> Vec<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .into_iter()
+        .chain([crate::config::home_dir().join(".maru-kakao-relay/bin")])
+        .collect()
+}
+
+/// One name, looked for in `dirs` and then on PATH.
+fn driver_named(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| crate::cli_path::is_executable(path))
+        .or_else(|| crate::cli_path::resolve_program(name))
+}
+
+/// Only the current name: a legacy `axhelper` has no `status`, and the
+/// driver in use must have it.
+fn find_driver(dirs: &[PathBuf]) -> Option<PathBuf> {
+    driver_named(DRIVER_NAME, dirs)
+}
+
+/// The driver to run: `maru-kakao-driver` next to the relay, in
+/// `~/.maru-kakao-relay/bin` or on PATH. An ungranted one is run anyway: its
+/// `status` reports the missing grant, and every other command fails with it.
+pub fn driver_path() -> Option<PathBuf> {
+    find_driver(&driver_dirs())
+}
+
+/// Resolve `files.helper` to the driver, or disable file UI collection.
+/// System Events cannot detect Save dialogs and is never a fallback.
+pub fn resolve_ax_helper(cfg: &FilesConfig) -> FileUiBackend {
+    resolve_file_backend(cfg, driver_path())
+}
+
+fn resolve_file_backend(cfg: &FilesConfig, driver: Option<PathBuf>) -> FileUiBackend {
+    let missing = || {
+        FileUiBackend::Disabled(format!(
+            "files: no {DRIVER_NAME} binary found; file UI collection disabled (no Save presses or window closes); build helpers/{DRIVER_NAME}/build.sh"
+        ))
+    };
+    match cfg.helper.trim().to_ascii_lowercase().as_str() {
+        "system-events" => FileUiBackend::Disabled(
+            "files: System Events cannot detect Save dialogs; file UI collection disabled (no Save presses or window closes); use files.helper: auto with maru-kakao-driver".into()
+        ),
+        LEGACY_DRIVER_NAME => {
+            warn_legacy_helper_alias_once();
+            driver.map_or_else(missing, FileUiBackend::AxHelper)
+        }
+        "auto" | "" | DRIVER_NAME => driver.map_or_else(missing, FileUiBackend::AxHelper),
+        other => FileUiBackend::Disabled(format!(
+            "files.helper {other:?} is not supported; file UI collection disabled (no Save presses or window closes)"
+        )),
+    }
+}
+
+/// A disabled pass says why once per process, rather than once per cycle.
+pub(crate) fn log_disabled_backend_once(state_dir: &Path, reason: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| crate::state::log_line(state_dir, reason));
+}
+
+/// `files.helper: axhelper` still selects the driver; say so once per
+/// process rather than once per cycle. There is no state dir here, so this
+/// goes to stderr (launchd's relay log), like the other startup diagnostics.
+fn warn_legacy_helper_alias_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        crate::cli_output::warning(&format!(
+            "files.helper {LEGACY_DRIVER_NAME:?} is the deprecated name for {DRIVER_NAME:?}; \
+             it still selects the driver"
+        ));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// One room, one cycle
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptureReport {
+    pub captured: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    /// `Save` pressed, file not on disk yet: queued behind a bigger download
+    /// and left to `reconcile_pending`. Not a failure.
+    pub pending: u32,
+    /// `scroll_to_bottom` failed or was refused: a failure still lists
+    /// the room's rows once, a refusal ends the pass; either way
+    /// the transcript may not have been at its bottom.
+    pub scroll_failed: bool,
+    /// `Save` pressed and a confirmation dialog showed: pending until
+    /// the operator answers it. Not a failure, and not in `pending`.
+    pub awaiting: u32,
+    /// `Save` pressed and the driver accepted the non-friend download
+    /// warning it opened: an ordinary press from there on, also counted
+    /// in `captured` or `pending`.
+    pub confirmed: u32,
+    /// The caller must not close the room's windows: a press here
+    /// opened a confirmation dialog or the room still awaits one, or
+    /// `scroll-bottom` was refused for another reason than an open dialog, or
+    /// `press-save` was refused for its window (not exactly one standard
+    /// window titled the room), after which closing by title may hit another
+    /// window.
+    pub keep_windows: bool,
+    /// `scroll-bottom` or `press-save` refused because a dialog is open
+    /// somewhere. The room has no awaiting entry of its own, so its
+    /// windows close as usual (the driver's `close` refuses under its own
+    /// sheet).
+    pub dialog_refusals: u32,
+    /// A pause request stopped the pass before it was done: rows may
+    /// be left unhandled, with nothing in `errors`.
+    pub stopped: bool,
+    /// Rows left for a later cycle by `per_cycle_limit`, also counted
+    /// in `skipped`.
+    pub capped: u32,
+    /// Why this pass could save nothing: the ring still has to be
+    /// seeded from the capture manifest and that failed. Also in
+    /// `errors`.
+    pub deferred: Option<String>,
+    /// Why this room saved no file when the ring seeded from the manifest
+    /// could not be written to `files.json`.
+    pub state_unsaved: Option<String>,
+    /// Failures and anything left undone, one line each.
+    pub errors: Vec<String>,
+    /// Lines about outcomes that succeeded (an adopted file, an accepted
+    /// non-friend warning), logged like `errors` but not a failure.
+    pub notes: Vec<String>,
+}
+
+/// Whether this room's files are all collected after its pass: the
+/// pass ran to its end (`CaptureReport::complete`) and the ring owes nothing
+/// for the room (`FileRing::room_settled`), a file pending from an earlier
+/// cycle or dropped included.
+pub fn room_collected(report: &CaptureReport, ring: &FileRing, room: &str) -> bool {
+    report.complete() && ring.room_settled(room)
+}
+
+impl CaptureReport {
+    /// The pass ran to its end and left nothing unhandled: every file
+    /// it listed is captured or was already handled, with no pause stop,
+    /// nothing left by the per-cycle cap, no failed file, no press still
+    /// pending or awaiting a confirmation, no scroll failure and no error.
+    pub fn complete(&self) -> bool {
+        !self.stopped
+            && self.capped == 0
+            && self.failed == 0
+            && self.pending == 0
+            && self.awaiting == 0
+            && !self.scroll_failed
+            && self.errors.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PassCounts {
+    listed: usize,
+    captured: usize,
+    expired: usize,
+    too_big: usize,
+    no_save: usize,
+    labels: BTreeSet<&'static str>,
+}
+
+impl PassCounts {
+    fn listed_files(&mut self, rows: &[RowSnapshot]) -> Vec<FileRow> {
+        self.no_save = rows
+            .iter()
+            .filter(|r| !r.has_save && attachment_metadata(&r.texts))
+            .count();
+        let files = parse_rows(rows);
+        self.listed = files.len();
+        files
+    }
+
+    fn finish(self, mut report: CaptureReport) -> CaptureReport {
+        let mut line = format!(
+            "listed={} already={} expired={} too_big={} capped={} no_save={}",
+            self.listed, self.captured, self.expired, self.too_big, report.capped, self.no_save
+        );
+        for label in self.labels {
+            line.push_str(" button=");
+            line.push_str(label);
+        }
+        report.notes.push(line);
+        report
+    }
+}
+
+/// Capture the new files of one room: scroll to the bottom, list the loaded
+/// transcript rows once, and for every file that is not already captured,
+/// not expired, not larger than `max_mb` and within the cycle budget, press
+/// `Save`. Failures are counted and reported, never fatal.
+///
+/// There is no paging: the listing holds every row KakaoTalk has
+/// loaded, with its content, whatever the scroll position, and a page-up
+/// that loaded older history would relist rows handled here and re-key them
+/// `#2` (a second press). History KakaoTalk has not loaded stays out of
+/// reach.
+///
+/// A file already sitting in `download_dir` under this name and size (a
+/// manual save, or a download from an earlier cycle that has landed since) is
+/// adopted without a press. Otherwise `Save` is pressed and the file is given
+/// [`QUICK_ARRIVAL`]; anything slower — KakaoTalk downloads one file at a
+/// time, so a small file queued behind a 35 MB one waits minutes — is parked
+/// as pending and left to [`reconcile_pending`], which runs once more for
+/// this room before the pass returns. A pending key is never pressed again.
+///
+/// Closing the room window is the caller's job, in one place for every
+/// outcome — this function can be reached on paths that never run (a read
+/// error, a room-title mismatch) and the window is open on those too.
+///
+/// With an expiry, also check (room, normalized name, size, expiry)
+/// independently of the inferred sender and time. Each key has its own
+/// occurrence count. A copy replacing an identical one outside the window
+/// cannot be distinguished from the original.
+/// Two rows sharing the same (sender, time, name, size) are two separate
+/// attachments, not a duplicate: within this pass, the first keeps its
+/// plain capture key so existing ring entries stay valid, and every further
+/// repeat is numbered `#2`, `#3`, ... in the order encountered. `parse_rows`
+/// already drops a `Save`-owning row that is a byte-identical repeat of the
+/// row right before it (a nested-row accessibility artifact, not a second
+/// file), so a genuinely repeated identical file sent back-to-back is
+/// counted once when the two rows land adjacent; a repeat separated by any
+/// other row is a real second send and gets numbered here.
+///
+/// `should_stop` and `deadline` are both polled before the listing and
+/// before each `Save` attempt, so a pause request or a spent room budget lands
+/// promptly instead of after the whole room is exhausted; the room is
+/// captured as far as it got. A room stopped by its `deadline` counts one
+/// `skipped` and says so in `errors`.
+///
+/// Every file that gets a manifest line or a pending entry is linked to the
+/// message that carried it through `messages`, this room's entire read (see
+/// [`MessageIndex`]); a pending entry carries the link to its promotion.
+///
+/// A press whose non-friend download warning the driver accepted
+/// (`confirmed: true`) is an ordinary press, counted in `confirmed` too. A
+/// press that opened any other confirmation dialog, or one not confirmed gone
+/// after `OK`, is parked as pending, awaiting the operator, with no download wait,
+/// and ends the pass: nothing more is pressed in this room. A room with a
+/// press still awaiting an answer gets no file input at all, not even the
+/// scroll, until that entry is promoted or ages out. In both cases
+/// `keep_windows` tells the caller not to close the room's windows.
+///
+/// Any `scroll-bottom` refusal ends the pass before the listing: a
+/// refusal is final for the room, and `rows` does not repeat its window
+/// checks; it keeps the windows too, unless the refusal is about an open
+/// dialog. A `press-save` refused for its window ends the pass the same
+/// way, counted failed. A scroll or press refused because a dialog is open (somewhere
+/// else: this room has no awaiting entry) ends the pass without counting a
+/// failure, counts in `dialog_refusals`, and leaves the windows to close as
+/// usual. A scroll that merely failed still lists the loaded rows once.
+///
+/// Presses and settlements persist immediately when the ring has a state directory.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_room(
+    ui: &dyn RoomFileUi,
+    ring: &mut FileRing,
+    cfg: &FilesConfig,
+    room: &str,
+    slug: &str,
+    sync_root: &Path,
+    today: NaiveDate,
+    messages: &MessageIndex,
+    should_stop: &dyn Fn() -> bool,
+    deadline: Option<Instant>,
+) -> CaptureReport {
+    let mut report = CaptureReport::default();
+    let mut counts = PassCounts::default();
+    let awaiting = ring.awaiting_in(room);
+    if !awaiting.is_empty() {
+        report.keep_windows = true;
+        report.errors.push(format!(
+            "{room}: Save for {} is awaiting a confirmation dialog; no file input in this room \
+             until it lands or ages out",
+            awaiting
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        return counts.finish(report);
+    }
+    let seed = ring.seed(sync_root, today);
+    if let Err(err) = &seed {
+        report.errors.push(err.clone());
+        // `seed` can also fail after it has read the manifest, on saving the
+        // ring; the next room then goes on with the seeded ring.
+        let cause = if ring.seeded {
+            &mut report.state_unsaved
+        } else {
+            &mut report.deferred
+        };
+        *cause = Some(err.clone());
+    }
+    let mut scroll_refused = false;
+    if let Err(err) = ui.scroll_to_bottom(room) {
+        report.scroll_failed = true;
+        // A driver refusal is final for the room: no listing, no press,
+        // and no close unless it is about a dialog elsewhere.
+        scroll_refused = err.contains("[REFUSED]");
+        if err.contains(DIALOG_OPEN) {
+            report.dialog_refusals += 1;
+        } else {
+            report.keep_windows = scroll_refused;
+        }
+        report
+            .errors
+            .push(format!("scroll {room} to bottom: {err}"));
+    }
+    match cfg.download_dir_path() {
+        None => report
+            .errors
+            .push(format!("files.download_dir is not set; {room} skipped")),
+        Some(download_dir) => {
+            let downloads = Downloads {
+                root: &download_dir,
+                room_folders: cfg.room_folders,
+            };
+            let max_bytes = cfg.max_mb.saturating_mul(1024 * 1024);
+            let over_budget = || deadline.is_some_and(|limit| Instant::now() >= limit);
+            let mut budget_hit = false;
+            // Files claimed this pass or an earlier one (seeded from
+            // `ring.claimed_paths`), so the folder lookup that adopts an
+            // already-downloaded file never hands the same file to two
+            // attachments, in this room or any other. Also handed to
+            // this room's `reconcile_room` call below, so a press promoted
+            // here cannot double up with an adoption above.
+            let mut claimed: HashSet<PathBuf> = ring.claimed_paths_seed();
+            'pass: {
+                if scroll_refused {
+                    break 'pass;
+                }
+                if should_stop() {
+                    report.stopped = true;
+                    break 'pass;
+                }
+                if over_budget() {
+                    budget_hit = true;
+                    break 'pass;
+                }
+                let rows = match ui.list_with_labels(room, &mut counts.labels) {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        report
+                            .errors
+                            .push(format!("list file rows in {room}: {err}"));
+                        break 'pass;
+                    }
+                };
+                let files = counts.listed_files(&rows);
+                if seed.is_err() {
+                    return counts.finish(report);
+                }
+                for (file, key, stable, already_captured) in ring.match_pass(room, files) {
+                    let expired = file.expiry.is_some_and(|expiry| expiry < today);
+                    let too_big = file.size_bytes.is_some_and(|bytes| bytes > max_bytes);
+                    if already_captured || expired || too_big {
+                        if already_captured {
+                            counts.captured += 1;
+                        } else if expired {
+                            counts.expired += 1;
+                        } else {
+                            counts.too_big += 1;
+                        }
+                        report.skipped += 1;
+                        continue;
+                    }
+                    // A parked press is still a press: it counts against the
+                    // per-cycle cap like a captured or failed one.
+                    if report.captured + report.failed + report.pending >= cfg.per_cycle_limit {
+                        report.skipped += 1;
+                        report.capped += 1;
+                        continue;
+                    }
+                    if should_stop() {
+                        report.stopped = true;
+                        break 'pass;
+                    }
+                    if over_budget() {
+                        budget_hit = true;
+                        break 'pass;
+                    }
+                    let folder = match downloads.room_dir(slug) {
+                        Ok(folder) => folder,
+                        Err(err) => {
+                            report.failed += 1;
+                            report
+                                .errors
+                                .push(format!("{slug}: {:?}: {err}", file.name));
+                            return counts.finish(report);
+                        }
+                    };
+                    // Already in the folder: a manual save, or a download
+                    // queued behind a big one that has landed since. Adopt it
+                    // instead of pressing Save again, which is what makes
+                    // KakaoTalk write a `name (1)` duplicate — but only
+                    // when the row's size is known, the candidate is not a
+                    // stale leftover, and its path was not already claimed
+                    // by an earlier adoption, promotion, or quick arrival.
+                    // Files claimed earlier in this pass (or any
+                    // earlier one) are excluded via `claimed`, so two
+                    // genuinely identical attachments still get two presses.
+                    let expiry = file.expiry.map(|expiry| expiry.to_string());
+                    let message_id = messages.link(&file.name, file.time_raw.as_deref());
+                    let (saved, adopted) = match adopt_existing_file(
+                        &download_dir,
+                        &file.name,
+                        file.size_bytes,
+                        &claimed,
+                    )
+                    .or_else(|| {
+                        adopt_existing_file(
+                            folder.as_deref()?,
+                            &file.name,
+                            file.size_bytes,
+                            &claimed,
+                        )
+                    }) {
+                        Some(path) => {
+                            report.notes.push(format!(
+                                "adopted {} for {:?} in {room} (key {key}); already in {} \
+                                 — recorded without pressing Save",
+                                path.display(),
+                                file.name,
+                                download_dir.display()
+                            ));
+                            (Some(path), true)
+                        }
+                        None => {
+                            let before = dir_snapshot(&download_dir);
+                            let (pressed, cut_off) = match ui.press_save(room, file.index) {
+                                Ok(pressed) => (pressed, false),
+                                // Nothing was pressed: no failure, and no
+                                // further input to this room's window.
+                                Err(err) if err.contains(DIALOG_OPEN) => {
+                                    report.dialog_refusals += 1;
+                                    report.errors.push(format!(
+                                        "press Save for {:?} in {room}: {err}",
+                                        file.name
+                                    ));
+                                    break 'pass;
+                                }
+                                // Refused before any input (not exactly one
+                                // standard room window): final for the
+                                // room, and a close by title may hit
+                                // another window, as after a scroll refusal.
+                                Err(err) if err.contains("[REFUSED]") => {
+                                    report.failed += 1;
+                                    report.keep_windows = true;
+                                    report.errors.push(format!(
+                                        "press Save for {:?} in {room}: {err}",
+                                        file.name
+                                    ));
+                                    break 'pass;
+                                }
+                                // Cut off after the press may have gone
+                                // through, maybe under a dialog: parked like
+                                // a press, never pressed again.
+                                Err(err) if err.contains(DRIVER_TIMEOUT) => {
+                                    report.errors.push(format!(
+                                        "press Save for {:?} in {room}: {err}; parked as pending \
+                                         in case it went through; pass stopped",
+                                        file.name
+                                    ));
+                                    (PressReply::default(), true)
+                                }
+                                Err(err) => {
+                                    report.failed += 1;
+                                    report.errors.push(format!(
+                                        "press Save for {:?} in {room}: {err}",
+                                        file.name
+                                    ));
+                                    continue;
+                                }
+                            };
+                            // The driver answered the non-friend warning:
+                            // an ordinary press from here on.
+                            let accepted =
+                                pressed.dialog.is_some() && pressed.confirmed == Some(true);
+                            let dialog = pressed.dialog.clone().filter(|_| !accepted);
+                            // Park the key before waiting: KakaoTalk downloads
+                            // one file at a time, so the press only proves the
+                            // download was queued, and a relay killed during
+                            // the wait must never press this row again.
+                            if let Some(alias) = &stable {
+                                ring.pending_aliases.insert(key.clone(), alias.clone());
+                            }
+                            ring.add_pending(
+                                room,
+                                PendingFile {
+                                    key: key.clone(),
+                                    slug: slug.to_string(),
+                                    sender: file.sender.clone(),
+                                    time_raw: file.time_raw.clone(),
+                                    name: file.name.clone(),
+                                    size_bytes: file.size_bytes,
+                                    size_label: file.size_label.clone(),
+                                    expiry: expiry.clone(),
+                                    pressed_at: state::fmt_kst(&state::now_kst()),
+                                    message_id: message_id.clone(),
+                                    awaiting: if cut_off {
+                                        Some(AWAITING_PRESS_UNKNOWN.to_string())
+                                    } else {
+                                        dialog.as_ref().map(|_| AWAITING_CONFIRMATION.to_string())
+                                    },
+                                    dialog: dialog.clone(),
+                                },
+                            );
+                            if let Err(err) = ring.persist() {
+                                report
+                                    .errors
+                                    .push(format!("cannot persist file ring: {err}"));
+                            }
+                            if cut_off {
+                                report.pending += 1;
+                                report.keep_windows = true;
+                                break 'pass;
+                            }
+                            let snapshot = pressed
+                                .snapshot
+                                .map(|path| format!(" (snapshot {path})"))
+                                .unwrap_or_default();
+                            if accepted {
+                                report.confirmed += 1;
+                                report.notes.push(format!(
+                                    "Save for {:?} in {room}: accepted the non-friend download \
+                                     warning",
+                                    file.name
+                                ));
+                            }
+                            // The file lands only once the operator answers:
+                            // no wait, and no further press in this room.
+                            if let Some(dialog) = dialog {
+                                let stayed = if pressed.confirmed == Some(false) {
+                                    "; OK was pressed but the sheet could not be confirmed gone"
+                                } else {
+                                    ""
+                                };
+                                report.awaiting += 1;
+                                report.keep_windows = true;
+                                report.errors.push(format!(
+                                    "Save for {:?} in {room} opened a confirmation dialog \
+                                     (buttons: {}){stayed}; left for the operator; collected \
+                                     once it lands{snapshot}",
+                                    file.name,
+                                    dialog.buttons.join(", ")
+                                ));
+                                break 'pass;
+                            }
+                            // Not a dialog: recorded only, the pass goes on.
+                            if let Some(seen) = pressed.observed {
+                                report.errors.push(format!(
+                                    "Save for {:?} in {room}: a {} that is not a dialog showed \
+                                     (role {}, subrole {}, titled {}, buttons: {}); recorded \
+                                     only{snapshot}",
+                                    file.name,
+                                    seen.owner,
+                                    seen.role,
+                                    seen.subrole.as_deref().unwrap_or("none"),
+                                    seen.titled,
+                                    seen.buttons.join(", ")
+                                ));
+                            }
+                            (
+                                wait_for_download(
+                                    &download_dir,
+                                    &file.name,
+                                    file.size_bytes,
+                                    &before,
+                                    QUICK_ARRIVAL,
+                                ),
+                                false,
+                            )
+                        }
+                    };
+                    let Some(saved) = saved else {
+                        // Not landed inside the quick window: the entry parked
+                        // above lets reconcile_pending promote it once the
+                        // file arrives.
+                        report.pending += 1;
+                        continue;
+                    };
+                    let recovered = folder.is_some() && folder.as_deref() == saved.parent();
+                    let saved = match downloads.place(slug, &saved, &file.name, &claimed) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            claimed.insert(saved);
+                            report.failed += 1;
+                            report
+                                .errors
+                                .push(format!("{slug}: {:?}: {err}", file.name));
+                            continue;
+                        }
+                    };
+                    claimed.insert(saved.clone());
+                    let entry = Captured {
+                        schema: MANIFEST_SCHEMA.to_string(),
+                        chat: room.to_string(),
+                        room_slug: slug.to_string(),
+                        sender: file.sender.clone(),
+                        name: file.name.clone(),
+                        size_label: file.size_label.clone(),
+                        size_bytes: file.size_bytes,
+                        expiry,
+                        time_raw: file.time_raw.clone(),
+                        saved_path: saved.display().to_string(),
+                        captured_at: state::fmt_kst(&state::now_kst()),
+                        adopted,
+                        message_id,
+                    };
+                    // Record only once the manifest line is durably written:
+                    // a key marked captured with no manifest line would be
+                    // lost for good, since the ring never offers it again.
+                    match append_capture(sync_root, &entry, recovered) {
+                        Ok(added) => {
+                            ring.settle(room, &key, stable.as_deref());
+                            ring.claim_path(&saved);
+                            report.captured += u32::from(added);
+                            if let Err(err) = ring.persist() {
+                                report
+                                    .errors
+                                    .push(format!("cannot persist file ring: {err}"));
+                            }
+                        }
+                        Err(err) => {
+                            report.failed += 1;
+                            report
+                                .errors
+                                .push(format!("manifest line for {:?}: {err}", file.name));
+                        }
+                    }
+                }
+            }
+            if budget_hit {
+                report.skipped += 1;
+                report.errors.push(format!(
+                    "{room}: room time budget spent; the rest of its files wait for the next \
+                     cycle"
+                ));
+            }
+            // Every loaded row was handled, a dropped file's again:
+            // the room owes nothing for an earlier drop. The reconcile below
+            // can mark it again.
+            if report.complete() {
+                ring.dropped.remove(room);
+            }
+            if seed.is_err() {
+                return counts.finish(report);
+            }
+            // Whatever this room pressed (this pass or an earlier one) that
+            // has landed by now, before the caller closes the window: its
+            // manifest line should not wait for the next cycle. Reuses this
+            // pass's `claimed` set so a promotion here cannot double up with
+            // an adoption above.
+            let mut reconciled = ReconcileReport::default();
+            reconcile_room(
+                ring,
+                room,
+                downloads,
+                sync_root,
+                today,
+                &mut claimed,
+                &mut reconciled,
+            );
+            report.captured += reconciled.promoted;
+            report.errors.append(&mut reconciled.errors);
+        }
+    }
+    counts.finish(report)
+}
+
+/// Outcome of one sweep over the pending presses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub promoted: u32,
+    pub expired: u32,
+    /// Awaiting-confirmation entries aged out into the ring.
+    pub declined: u32,
+    pub still_pending: u32,
+    pub errors: Vec<String>,
+}
+
+/// Promote every pending press whose file has landed, and drop the ones that
+/// never will.
+///
+/// KakaoTalk downloads sequentially, so a `Save` press only proves the
+/// download was queued: `capture_room` parks the key and this sweep resolves
+/// it. The sweep checks `download_dir` and the existing room folder even
+/// when room folders are off. It matches the original or suffixed name,
+/// size within 5 % of the label and unchanged size across two polls.
+/// With room folders enabled the sweep may move the download before
+/// appending the manifest line. Only then does it record the captured key.
+/// This public wrapper always passes `room_folders = false`.
+/// An entry older than
+/// [`PENDING_MAX_AGE_DAYS`], or past its expiry, is dropped with a line in
+/// the report: that file is not coming. One that awaited a confirmation
+/// dialog moves into the captured ring instead: its dialog was
+/// declined, closed or never answered, and it is not offered again.
+///
+/// One `claimed` set is shared across every room in this sweep (seeded from
+/// `ring.claimed_paths`), so when several rooms have a pending entry with the
+/// same name and size — the same physical download queued behind two file
+/// bubbles — the one file on disk promotes exactly one of them; the rest
+/// stay pending rather than all claiming it.
+///
+/// The ring is only updated in memory; the caller persists it.
+pub fn reconcile_pending(
+    ring: &mut FileRing,
+    download_dir: &Path,
+    sync_root: &Path,
+    today: NaiveDate,
+) -> ReconcileReport {
+    reconcile_pending_with_folders(ring, download_dir, sync_root, today, false)
+}
+
+pub(crate) fn reconcile_pending_with_folders(
+    ring: &mut FileRing,
+    download_dir: &Path,
+    sync_root: &Path,
+    today: NaiveDate,
+    room_folders: bool,
+) -> ReconcileReport {
+    let mut report = ReconcileReport::default();
+    if let Err(err) = ring.seed(sync_root, today) {
+        report.errors.push(err);
+        return report;
+    }
+    let mut claimed = ring.claimed_paths_seed();
+    let rooms: Vec<String> = ring.pending.keys().cloned().collect();
+    for room in rooms {
+        reconcile_room(
+            ring,
+            &room,
+            Downloads {
+                root: download_dir,
+                room_folders,
+            },
+            sync_root,
+            today,
+            &mut claimed,
+            &mut report,
+        );
+    }
+    report
+}
+
+/// One room's pending entries; see [`reconcile_pending`]. `claimed` is
+/// shared with every other room in the same sweep (and, when called from
+/// `capture_room`, with that room's adoption pass too), so one physical file
+/// is never promoted twice.
+///
+/// A candidate file is only accepted if it appeared at or after the press
+/// (`entry.pressed_at`, minus [`RECONCILE_CLOCK_SKEW`] slack): a same-name
+/// file that already existed before the press is a stale leftover, not the
+/// download this entry is waiting for, and must not be promoted onto it. An
+/// entry whose `pressed_at` cannot be parsed is unverifiable and is never
+/// promoted; it is left to the ordinary too-old pending expiry to drop.
+fn reconcile_room(
+    ring: &mut FileRing,
+    room: &str,
+    downloads: Downloads<'_>,
+    sync_root: &Path,
+    today: NaiveDate,
+    claimed: &mut HashSet<PathBuf>,
+    report: &mut ReconcileReport,
+) {
+    let now = state::now_kst();
+    for entry in ring.pending_for(room).to_vec() {
+        let pressed =
+            chrono::DateTime::parse_from_str(&entry.pressed_at, "%Y-%m-%dT%H:%M:%S%:z").ok();
+        let min_mtime = pressed.map(|pressed| {
+            let pressed = SystemTime::from(pressed);
+            pressed.checked_sub(RECONCILE_CLOCK_SKEW).unwrap_or(pressed)
+        });
+        let folder = match downloads.room_dir(&entry.slug) {
+            Ok(folder) => folder,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("{}: {:?}: {err}", entry.slug, entry.name));
+                report.still_pending += 1;
+                continue;
+            }
+        };
+        let promotable = min_mtime.and_then(|min_mtime| {
+            // Keep the flat directory's exact-name precedence. In a room
+            // folder an older occupant can force the move to a suffix, so
+            // filter each candidate by press time before picking a winner.
+            settled_file(downloads.root, &entry.name, entry.size_bytes, claimed, None)
+                .filter(|path| {
+                    fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t >= min_mtime)
+                })
+                .or_else(|| {
+                    settled_file(
+                        folder.as_deref()?,
+                        &entry.name,
+                        entry.size_bytes,
+                        claimed,
+                        Some(min_mtime),
+                    )
+                })
+        });
+        if let Some(saved) = promotable {
+            let recovered = folder.is_some() && folder.as_deref() == saved.parent();
+            let saved = match downloads.place(&entry.slug, &saved, &entry.name, claimed) {
+                Ok(path) => path,
+                Err(err) => {
+                    claimed.insert(saved);
+                    report
+                        .errors
+                        .push(format!("{}: {:?}: {err}", entry.slug, entry.name));
+                    report.still_pending += 1;
+                    continue;
+                }
+            };
+            claimed.insert(saved.clone());
+            let captured = Captured {
+                schema: MANIFEST_SCHEMA.to_string(),
+                chat: room.to_string(),
+                room_slug: entry.slug.clone(),
+                sender: entry.sender.clone(),
+                name: entry.name.clone(),
+                size_label: entry.size_label.clone(),
+                size_bytes: entry.size_bytes,
+                expiry: entry.expiry.clone(),
+                time_raw: entry.time_raw.clone(),
+                saved_path: saved.display().to_string(),
+                captured_at: state::fmt_kst(&now),
+                adopted: false,
+                message_id: entry.message_id.clone(),
+            };
+            // Same order as capture_room: the manifest line first, the ring
+            // only once it is durably written.
+            match append_capture(sync_root, &captured, recovered) {
+                Ok(added) => {
+                    ring.settle(room, &entry.key, None);
+                    ring.claim_path(&saved);
+                    report.promoted += u32::from(added);
+                    if let Err(err) = ring.persist() {
+                        report
+                            .errors
+                            .push(format!("cannot persist file ring: {err}"));
+                    }
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("manifest line for {:?}: {err}", entry.name));
+                    report.still_pending += 1;
+                }
+            }
+            continue;
+        }
+        let too_old = match pressed {
+            Some(pressed) => (now - pressed).num_days() >= PENDING_MAX_AGE_DAYS,
+            // A timestamp that cannot be read cannot be aged, or verified
+            // against a candidate's mtime above: drop it.
+            None => true,
+        };
+        let expired = entry
+            .expiry
+            .as_deref()
+            .and_then(|date| date.parse::<NaiveDate>().ok())
+            .is_some_and(|expiry| expiry < today);
+        if (too_old || expired) && entry.awaiting.as_deref() == Some(AWAITING_PRESS_UNKNOWN) {
+            report.still_pending += 1;
+            report.errors.push(format!(
+                "{:?} in {room}: Save result unknown; still protected until its file lands",
+                entry.name
+            ));
+        } else if (too_old || expired) && entry.awaiting.is_some() {
+            // Declined, closed or never answered: not offered again,
+            // which would press it once more under the same dialog.
+            ring.settle(room, &entry.key, None);
+            report.declined += 1;
+            report.errors.push(format!(
+                "{:?} in {room}: confirmation declined or unanswered; not offered again; save \
+                 it manually; automatic attribution is no longer available",
+                entry.name
+            ));
+        } else if too_old || expired {
+            ring.remove_pending(room, &entry.key);
+            // The next open presses it again: owed until a pass of
+            // the room runs to its end.
+            ring.dropped.insert(room.to_string());
+            report.expired += 1;
+            report.errors.push(format!(
+                "{:?} in {room} never arrived ({}); dropped",
+                entry.name,
+                if expired {
+                    "past its expiry"
+                } else {
+                    "pressed over 3 days ago"
+                }
+            ));
+        } else {
+            report.still_pending += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use tempfile::TempDir;
+
+    #[test]
+    fn append_manifest_waits_for_the_manifest_lock() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let manifest = root.join("media/captured.jsonl");
+        let lock = lock_manifest(&root).unwrap();
+        let entry = Captured {
+            schema: MANIFEST_SCHEMA.to_string(),
+            chat: "room".into(),
+            room_slug: "room".into(),
+            sender: None,
+            name: "a.png".into(),
+            size_label: "1 KB".into(),
+            size_bytes: Some(1024),
+            expiry: None,
+            time_raw: None,
+            saved_path: "/x/a.png".into(),
+            captured_at: "2026-10-03 10:00:00".into(),
+            adopted: false,
+            message_id: None,
+        };
+        let writer = std::thread::spawn({
+            let root = root.clone();
+            move || append_manifest(&root, &entry)
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!writer.is_finished(), "append must wait for the lock");
+        assert!(!manifest.exists());
+        drop(lock);
+        writer.join().unwrap().unwrap();
+        let line = fs::read_to_string(&manifest).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let mut renamed: Captured = serde_json::from_str(&line).unwrap();
+        renamed.chat = "Renamed".into();
+        assert!(!append_capture(&root, &renamed, true).unwrap());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), line);
+    }
+
+    fn row(index: u32, has_save: bool, texts: &[&str]) -> RowSnapshot {
+        RowSnapshot {
+            index,
+            texts: texts.iter().map(|t| (*t).to_string()).collect(),
+            has_save,
+        }
+    }
+
+    fn verified_rows() -> Vec<RowSnapshot> {
+        vec![
+            // First file from a sender: sender text present, no time.
+            row(
+                0,
+                true,
+                &[
+                    "이나래 ABC-TEAM",
+                    "가람마을도서관 봄소풍준비물(Picnic Checklist) 안내문서_0507.pdf",
+                    "Expiry : ~8/26/2026",
+                    "Size: 62.3KB",
+                    "·",
+                ],
+            ),
+            // Next file from the same sender: no sender, no time.
+            row(
+                1,
+                true,
+                &[
+                    "봄소풍준비물 구입 비용 예·결산 정리.pdf",
+                    "Expiry : ~8/26/2026",
+                    "Size: 83.9KB",
+                    "·",
+                ],
+            ),
+            // The bubble group's timestamp sits in its own row.
+            row(2, false, &["4:00 PM"]),
+            // Single-file bubble in another room: everything on one row.
+            row(
+                3,
+                true,
+                &[
+                    "3:13 PM",
+                    "박다온 ABC-HI",
+                    "도서관 방문 관련 감상기록.hwp",
+                    "Expiry : ~6/3/2026",
+                    "Size: 36.5KB",
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn parse_rows_reads_metadata_and_carries_sender_and_time() {
+        let parsed = parse_rows(&verified_rows());
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].index, 0);
+        assert_eq!(parsed[0].sender.as_deref(), Some("이나래 ABC-TEAM"));
+        assert_eq!(parsed[0].time_raw.as_deref(), Some("4:00 PM"));
+        assert_eq!(
+            parsed[0].name,
+            "가람마을도서관 봄소풍준비물(Picnic Checklist) 안내문서_0507.pdf"
+        );
+        assert_eq!(parsed[0].expiry, NaiveDate::from_ymd_opt(2026, 8, 26));
+        assert_eq!(parsed[0].size_label, "62.3KB");
+        assert_eq!(parsed[0].size_bytes, Some(63795));
+
+        // Sender carried forward, time taken from the following row.
+        assert_eq!(parsed[1].sender.as_deref(), Some("이나래 ABC-TEAM"));
+        assert_eq!(parsed[1].time_raw.as_deref(), Some("4:00 PM"));
+        assert_eq!(parsed[1].name, "봄소풍준비물 구입 비용 예·결산 정리.pdf");
+        assert_eq!(parsed[1].size_bytes, Some(85914));
+
+        assert_eq!(parsed[2].index, 3);
+        assert_eq!(parsed[2].sender.as_deref(), Some("박다온 ABC-HI"));
+        assert_eq!(parsed[2].time_raw.as_deref(), Some("3:13 PM"));
+        assert_eq!(parsed[2].name, "도서관 방문 관련 감상기록.hwp");
+        assert_eq!(parsed[2].expiry, NaiveDate::from_ymd_opt(2026, 6, 3));
+        assert_eq!(parsed[2].size_bytes, Some(37376));
+    }
+
+    /// An unread count fused with the time label is the row's
+    /// own time, never its sender, and the sender is carried forward.
+    #[test]
+    fn parse_rows_takes_an_unread_prefixed_time_as_the_row_time() {
+        let rows = vec![
+            row(
+                0,
+                true,
+                &[
+                    "Nari Cho",
+                    "plan.pdf",
+                    "Expiry : ~10/13/2026",
+                    "Size: 1.0MB",
+                ],
+            ),
+            row(1, false, &["11:44\u{202f}AM"]),
+            row(
+                2,
+                true,
+                &[
+                    "1\n3:55\u{202f}PM",
+                    "budget.xlsx",
+                    "Expiry : ~10/16/2026",
+                    "Size: 2.0MB",
+                ],
+            ),
+            row(
+                3,
+                true,
+                &[
+                    "12\n오후 4:38",
+                    "notes.hwp",
+                    "Expiry : ~10/16/2026",
+                    "Size: 3.0KB",
+                ],
+            ),
+        ];
+        let parsed = parse_rows(&rows);
+        assert_eq!(parsed.len(), 3);
+        // A plain time keeps its exact text (no capture-key churn).
+        assert_eq!(parsed[0].time_raw.as_deref(), Some("11:44\u{202f}AM"));
+        assert_eq!(parsed[1].name, "budget.xlsx");
+        assert_eq!(parsed[1].sender.as_deref(), Some("Nari Cho"));
+        assert_eq!(parsed[1].time_raw.as_deref(), Some("3:55\u{202f}PM"));
+        assert_eq!(parsed[2].name, "notes.hwp");
+        assert_eq!(parsed[2].sender.as_deref(), Some("Nari Cho"));
+        assert_eq!(parsed[2].time_raw.as_deref(), Some("오후 4:38"));
+        assert!(!is_sender_candidate("1\n3:55\u{202f}PM"));
+    }
+
+    /// The capture key must not change when the unread count drains.
+    #[test]
+    fn fused_and_drained_time_labels_share_a_capture_key() {
+        let parse = |label: &str| {
+            let rows = vec![
+                row(
+                    0,
+                    true,
+                    &["Nari Cho", "a.pdf", "Expiry : ~10/13/2026", "Size: 1.0MB"],
+                ),
+                row(
+                    1,
+                    true,
+                    &[label, "b.xlsx", "Expiry : ~10/16/2026", "Size: 2.0MB"],
+                ),
+            ];
+            parse_rows(&rows).remove(1)
+        };
+        let (fused, plain) = (parse("1\n3:55\u{202f}PM"), parse("3:55\u{202f}PM"));
+        assert_eq!(fused.time_raw, plain.time_raw);
+        let key = |f: &FileRow| {
+            file_key(
+                "room",
+                f.sender.as_deref(),
+                f.time_raw.as_deref(),
+                &f.name,
+                &f.size_label,
+            )
+        };
+        assert_eq!(key(&fused), key(&plain));
+    }
+
+    /// An unread count shown on its own (`"1"`) is never the sender or
+    /// the filename, so the capture key survives the count draining.
+    #[test]
+    fn bare_unread_count_is_not_a_sender_and_keeps_the_capture_key() {
+        let parse = |count: Option<&str>| {
+            let mut texts = count.into_iter().collect::<Vec<_>>();
+            texts.extend(["b.xlsx", "Expiry : ~10/16/2026", "Size: 2.0MB"]);
+            let rows = vec![
+                row(
+                    0,
+                    true,
+                    &["Nari Cho", "a.pdf", "Expiry : ~10/13/2026", "Size: 1.0MB"],
+                ),
+                row(1, true, &texts),
+                row(2, false, &["3:55\u{202f}PM"]),
+            ];
+            parse_rows(&rows).remove(1)
+        };
+        let (unread, drained) = (parse(Some("1")), parse(None));
+        assert_eq!(unread.sender.as_deref(), Some("Nari Cho"));
+        assert_eq!(unread.name, "b.xlsx");
+        assert_eq!(unread, drained);
+        let key = |f: &FileRow| {
+            file_key(
+                "room",
+                f.sender.as_deref(),
+                f.time_raw.as_deref(),
+                &f.name,
+                &f.size_label,
+            )
+        };
+        assert_eq!(key(&unread), key(&drained));
+        assert!(!is_sender_candidate("1"));
+    }
+
+    #[test]
+    fn parse_rows_ignores_rows_without_save_or_filename() {
+        let rows = vec![
+            // No Save button: never a file, even though it looks like one.
+            row(0, false, &["이나래", "안내문서.pdf", "Size: 1.0KB"]),
+            // Has Save, but nothing is left once the time and size labels
+            // are dropped: no text can be the filename.
+            row(1, true, &["3:13 PM", "Size: 1.0KB"]),
+        ];
+        assert!(parse_rows(&rows).is_empty());
+    }
+
+    fn fixture_driver_rows(dump: &crate::native::ReadDump) -> Vec<RowSnapshot> {
+        // Dump types intentionally only Deserialize. Use the original JSON
+        // fixture to encode the driver's backwards-compatible rows contract.
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/own-file-run-label.json"))
+                .unwrap();
+        let lines = dump
+            .rows
+            .iter()
+            .zip(json["rows"].as_array().unwrap())
+            .map(|(row, raw)| {
+                let texts: Vec<_> = row
+                    .items
+                    .iter()
+                    .filter(|item| item.role == "AXStaticText")
+                    .filter_map(|item| item.value.as_ref())
+                    .collect();
+                let has_save = row.items.iter().any(|item| {
+                    item.role == "AXButton"
+                        && (item.title.as_deref() == Some("Save")
+                            || item.description.as_deref() == Some("Save"))
+                });
+                serde_json::json!({"index":row.index,"texts":texts,"has_save":has_save,
+                "items":raw["items"],"frame":raw["frame"],"transcript":json["transcript"], "message_index":row.index})
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_helper_rows(&lines, &mut BTreeSet::new())
+    }
+
+    #[test]
+    fn a_nested_save_row_uses_its_logical_parent_time_and_own_press_index() {
+        let source: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/own-file-run-label.json"))
+                .unwrap();
+        let mut message = source["rows"][3].clone();
+        // The logical file parent owns its label, while its nested row owns
+        // the filename and Save. Native read collects both into one message.
+        message["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "role":"AXStaticText","value":"4:51 PM",
+                "frame":{"x":490,"y":520,"w":45,"h":16}
+            }));
+        let parent = serde_json::json!({"index":1,"message_index":1,"texts":["4:51 PM"],
+            "has_save":false,"items":message["items"],"frame":message["frame"],"transcript":source["transcript"]});
+        let child = serde_json::json!({"index":2,"message_index":1,
+            "texts":["survey-notes-draft.pdf","Size: 371.6KB"],"has_save":true,
+            "items":message["items"],"frame":message["frame"],"transcript":source["transcript"]});
+        let raw = format!("{parent}\n{child}");
+        let files = parse_rows(&parse_helper_rows(&raw, &mut BTreeSet::new()));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].index, 2);
+        assert_eq!(files[0].time_raw.as_deref(), Some("4:51 PM"));
+        let mut dump: crate::native::ReadDump =
+            crate::native::parse_dump(&source.to_string()).unwrap();
+        dump.rows = vec![serde_json::from_value(message).unwrap()];
+        assert_eq!(
+            crate::native::extract_messages(&dump, 30).messages[0].time_raw,
+            files[0].time_raw.as_deref().unwrap()
+        );
+    }
+
+    /// The actual intervening member label makes distance-only
+    /// matching choose 4:48 for the first file. Driver raw metadata resolves
+    /// both own files to 4:51 with the native rule and preserves the message links.
+    #[test]
+    fn the_own_file_run_fixture_links_the_files_to_their_messages() {
+        let dump =
+            crate::native::parse_dump(include_str!("../fixtures/native/own-file-run-label.json"))
+                .unwrap();
+        let out = crate::native::extract_messages(&dump, 30);
+        let reference = chrono::DateTime::parse_from_rfc3339("2026-10-03T17:00:00+09:00").unwrap();
+        let mut index = MessageIndex::default();
+        for message in &out.messages {
+            if message.attachment_names.is_empty() {
+                continue;
+            }
+            let envelope = crate::kakao::build_envelope(
+                &dump.chat,
+                "room",
+                message,
+                &reference,
+                1,
+                crate::kakao::ENGINE_NATIVE,
+            );
+            index.add_message(
+                &message.attachment_names,
+                &envelope.message.id,
+                &message.time_raw,
+                true,
+            );
+        }
+        let rows = fixture_driver_rows(&dump);
+        assert_eq!(rows[3].index, 3);
+        let parsed = parse_rows(&rows);
+        assert_eq!(parsed.len(), 2);
+        for file in &parsed {
+            let native = out
+                .messages
+                .iter()
+                .find(|message| {
+                    message
+                        .attachment_names
+                        .iter()
+                        .any(|name| name == &file.name)
+                })
+                .unwrap();
+            assert_eq!(native.time_raw, "4:51 PM");
+            assert_eq!(file.time_raw.as_deref(), Some(native.time_raw.as_str()));
+            assert_eq!(
+                index.link(&file.name, file.time_raw.as_deref()),
+                Some(
+                    crate::kakao::build_envelope(
+                        &dump.chat,
+                        "room",
+                        native,
+                        &reference,
+                        1,
+                        crate::kakao::ENGINE_NATIVE,
+                    )
+                    .message
+                    .id
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rows_accepts_an_extensionless_or_unknown_extension_filename() {
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["최라온", "회의록", "Expiry : ~9/30/2026", "Size: 12.0KB"],
+            ),
+            // No sender text on this bubble: carried forward from above.
+            row(
+                1,
+                true,
+                &["report.pages", "Expiry : ~9/30/2026", "Size: 1.2MB"],
+            ),
+        ];
+        let parsed = parse_rows(&rows);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].sender.as_deref(), Some("최라온"));
+        assert_eq!(parsed[0].name, "회의록");
+        assert_eq!(parsed[0].expiry, NaiveDate::from_ymd_opt(2026, 9, 30));
+        assert_eq!(parsed[0].size_bytes, Some(12288));
+        assert_eq!(parsed[1].sender.as_deref(), Some("최라온"));
+        assert_eq!(parsed[1].name, "report.pages");
+    }
+
+    #[test]
+    fn parse_size_uses_1024_based_units() {
+        assert_eq!(parse_size("36.5KB"), Some(37376));
+        assert_eq!(parse_size("Size: 36.5KB"), Some(37376));
+        assert_eq!(parse_size("867.9KB"), Some(888730));
+        assert_eq!(parse_size("2.3MB"), Some(2411725));
+        assert_eq!(parse_size("1.2GB"), Some(1288490189));
+        assert_eq!(parse_size("Size: 512 B"), Some(512));
+        assert_eq!(parse_size("Size:  4 KB"), Some(4096));
+        assert_eq!(parse_size("3:13 PM"), None);
+        assert_eq!(parse_size("보고서.pdf"), None);
+        assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn parse_expiry_handles_us_and_korean_forms() {
+        let expected = NaiveDate::from_ymd_opt(2026, 8, 26);
+        assert_eq!(parse_expiry("Expiry : ~8/26/2026"), expected);
+        assert_eq!(parse_expiry("만료 : ~2026.8.26"), expected);
+        assert_eq!(parse_expiry("~2026-08-26"), expected);
+        assert_eq!(
+            parse_expiry("Expiry : ~6/3/2026"),
+            NaiveDate::from_ymd_opt(2026, 6, 3)
+        );
+        assert_eq!(parse_expiry("Expiry : ~13/40/2026"), None);
+        assert_eq!(parse_expiry("Size: 36.5KB"), None);
+    }
+
+    #[test]
+    fn file_key_is_stable_and_name_sensitive() {
+        let key = file_key("방", Some("박다온"), Some("3:13 PM"), "a.hwp", "36.5KB");
+        assert_eq!(
+            key,
+            file_key("방", Some("박다온"), Some("3:13 PM"), "a.hwp", "36.5KB")
+        );
+        assert_eq!(key.len(), 64);
+        assert_ne!(
+            key,
+            file_key("방", Some("박다온"), Some("3:13 PM"), "b.hwp", "36.5KB")
+        );
+        assert_ne!(
+            key,
+            file_key("방", None, Some("3:13 PM"), "a.hwp", "36.5KB")
+        );
+    }
+
+    #[test]
+    fn file_ring_roundtrips_and_survives_a_corrupt_file() {
+        let dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(dir.path());
+        assert!(!ring.contains("방", "k1"));
+        ring.record("방", "k1");
+        ring.record("방", "k1");
+        ring.record("방", "k2");
+        ring.save(dir.path()).unwrap();
+
+        let reloaded = FileRing::load(dir.path());
+        assert!(reloaded.contains("방", "k1"));
+        assert!(reloaded.contains("방", "k2"));
+        assert!(!reloaded.contains("다른방", "k1"));
+        assert_eq!(reloaded.ring_len("방"), 2);
+
+        fs::write(dir.path().join("files.json"), "{ not json").unwrap();
+        assert_eq!(FileRing::load(dir.path()).ring_len("방"), 0);
+    }
+
+    #[test]
+    fn parse_row_lines_reads_the_applescript_output() {
+        let raw = "0\t1\tsender\u{1f}a.pdf\u{1f}Size: 1.0KB\n1\t0\t4:00 PM\nbroken";
+        let rows = parse_row_lines(raw);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].index, 0);
+        assert!(rows[0].has_save);
+        assert_eq!(rows[0].texts, vec!["sender", "a.pdf", "Size: 1.0KB"]);
+        assert!(!rows[1].has_save);
+        assert_eq!(rows[1].texts, vec!["4:00 PM"]);
+    }
+
+    #[test]
+    fn wait_for_download_returns_a_file_that_appears_late() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("보고서.hwp");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            fs::write(&path, vec![b'x'; 1024]).unwrap();
+        });
+        let found = wait_for_download(
+            dir.path(),
+            "보고서.hwp",
+            Some(1024),
+            &HashSet::new(),
+            Duration::from_secs(5),
+        );
+        handle.join().unwrap();
+        assert_eq!(found, Some(dir.path().join("보고서.hwp")));
+    }
+
+    #[test]
+    fn wait_for_download_accepts_the_duplicate_name_form() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
+        let before = dir_snapshot(dir.path());
+        fs::write(dir.path().join("보고서 (1).hwp"), vec![b'x'; 1024]).unwrap();
+
+        let found = wait_for_download(
+            dir.path(),
+            "보고서.hwp",
+            Some(1024),
+            &before,
+            Duration::from_secs(5),
+        );
+        assert_eq!(found, Some(dir.path().join("보고서 (1).hwp")));
+    }
+
+    #[test]
+    fn wait_for_download_rejects_a_size_mismatch() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("보고서.hwp"), vec![b'x'; 4096]).unwrap();
+        let found = wait_for_download(
+            dir.path(),
+            "보고서.hwp",
+            Some(1024),
+            &HashSet::new(),
+            Duration::from_millis(400),
+        );
+        assert_eq!(found, None);
+    }
+
+    // KakaoTalk for Mac writes downloaded Korean filenames NFD-normalized
+    // while the accessibility tree reports them NFC; name_matches must
+    // compare both sides normalized or every Korean name fails to match.
+    #[test]
+    fn name_matches_an_nfd_disk_entry_against_an_nfc_row_name() {
+        let name = "보고서.hwp"; // as read from the accessibility tree (NFC)
+        let nfd_stem: String = "보고서".nfd().collect();
+
+        let exact: String = format!("{nfd_stem}.hwp");
+        assert!(name_matches(&exact, name));
+
+        let duplicate: String = format!("{nfd_stem} (1).hwp");
+        assert!(name_matches(&duplicate, name));
+    }
+
+    #[test]
+    fn name_matches_still_matches_an_ascii_name() {
+        assert!(name_matches("report.pdf", "report.pdf"));
+        assert!(name_matches("report (1).pdf", "report.pdf"));
+        assert!(!name_matches("other.pdf", "report.pdf"));
+    }
+
+    // -----------------------------------------------------------------
+    // capture_room
+
+    struct FakeUi {
+        /// The loaded transcript rows, served on every listing.
+        rows: Vec<RowSnapshot>,
+        download_dir: PathBuf,
+        /// row index -> (saved file name, byte length)
+        saves: HashMap<u32, (String, usize)>,
+        save_fails: bool,
+        /// row index -> what the driver saw after that press
+        replies: HashMap<u32, PressReply>,
+        /// What the scroll fails with, if it does.
+        scroll_error: Option<String>,
+        /// What every press fails with, if it does.
+        press_error: Option<String>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeUi {
+        fn new(dir: &Path, rows: Vec<RowSnapshot>) -> Self {
+            Self {
+                rows,
+                download_dir: dir.to_path_buf(),
+                saves: HashMap::new(),
+                save_fails: false,
+                replies: HashMap::new(),
+                scroll_error: None,
+                press_error: None,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with_save(mut self, index: u32, name: &str, len: usize) -> Self {
+            self.saves.insert(index, (name.to_string(), len));
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl RoomFileUi for FakeUi {
+        fn scroll_to_bottom(&self, _room: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push("scroll".to_string());
+            match &self.scroll_error {
+                Some(err) => Err(err.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn list_rows(&self, _room: &str) -> Result<Vec<RowSnapshot>, String> {
+            self.calls.borrow_mut().push("list".to_string());
+            Ok(self.rows.clone())
+        }
+
+        fn press_save(&self, _room: &str, row_index: u32) -> Result<PressReply, String> {
+            self.calls.borrow_mut().push(format!("save:{row_index}"));
+            if self.save_fails {
+                return Err("button vanished".to_string());
+            }
+            if let Some(err) = &self.press_error {
+                return Err(err.clone());
+            }
+            if let Some((name, len)) = self.saves.get(&row_index) {
+                fs::write(self.download_dir.join(name), vec![b'x'; *len]).unwrap();
+            }
+            Ok(self.replies.get(&row_index).cloned().unwrap_or_default())
+        }
+
+        fn close_window(&self, _room: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push("close".to_string());
+            Ok(())
+        }
+    }
+
+    /// The driver's refusal while the room's window has a sheet, as
+    /// `run_driver` surfaces it.
+    fn dialog_refusal(subcommand: &str, room: &str) -> String {
+        format!("{DRIVER_NAME} {subcommand}: [REFUSED] {DIALOG_OPEN} ('{room}')")
+    }
+
+    /// A dialog as the driver reports it, in invented wording: none has been
+    /// observed yet.
+    fn test_dialog() -> SaveDialog {
+        SaveDialog {
+            owner: "sheet".to_string(),
+            role: "AXSheet".to_string(),
+            subrole: None,
+            titled: false,
+            texts: vec!["Download a file from someone who is not a friend?".to_string()],
+            buttons: vec!["Download".to_string(), "Cancel".to_string()],
+        }
+    }
+
+    fn files_config(download_dir: &Path) -> FilesConfig {
+        FilesConfig {
+            enabled: true,
+            download_dir: Some(download_dir.display().to_string()),
+            ..FilesConfig::default()
+        }
+    }
+
+    fn manifest_lines(sync_root: &Path) -> Vec<String> {
+        fs::read_to_string(sync_root.join("media/captured.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 9, 2).unwrap()
+    }
+
+    #[test]
+    fn room_folders_move_quick_arrivals_and_preserve_flat_defaults() {
+        for enabled in [false, true] {
+            let root = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let mut cfg = files_config(root.path());
+            cfg.room_folders = enabled;
+            let name = "item.pdf";
+            let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])])
+                .with_save(0, name, 1024);
+            let mut ring = FileRing::default();
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &cfg,
+                "",
+                "a-1",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert_eq!(report.captured, 1, "{:?}", report.errors);
+            let folder = root.path().join("a-1");
+            let target = if enabled {
+                folder.join(name)
+            } else {
+                root.path().join(name)
+            };
+            assert!(target.is_file() && ring.path_claimed(&target));
+            assert_eq!(root.path().join(name).exists(), !enabled);
+            assert_eq!(folder.exists(), enabled);
+            let lines = manifest_lines(sync.path());
+            assert_eq!(lines.len(), 1);
+            let captured: Captured = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(Path::new(&captured.saved_path), target);
+            assert!(!captured.adopted);
+        }
+    }
+
+    #[test]
+    fn room_folders_recover_link_and_unlink_without_another_press_or_line() {
+        for interrupted_link in [true, false] {
+            let root = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let mut cfg = files_config(root.path());
+            cfg.room_folders = true;
+            let folder = root.path().join("r");
+            fs::create_dir(&folder).unwrap();
+            let name = "item.pdf";
+            let source = root.path().join(name);
+            let target = folder.join(name);
+            fs::write(&target, vec![0; 1024]).unwrap();
+            if interrupted_link {
+                fs::hard_link(&target, &source).unwrap();
+            }
+            let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])]);
+            // The second invocation loses just the ring update after append.
+            for expected in [1, 0] {
+                let mut ring = FileRing::default();
+                let report = capture_room(
+                    &ui,
+                    &mut ring,
+                    &cfg,
+                    "",
+                    "r",
+                    sync.path(),
+                    today(),
+                    &MessageIndex::default(),
+                    &|| false,
+                    None,
+                );
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                assert_eq!(report.captured, expected);
+                assert!(ring.path_claimed(&target));
+                assert!(!source.exists());
+                assert_eq!(manifest_lines(sync.path()).len(), 1);
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+            }
+            assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+        }
+    }
+
+    #[test]
+    fn room_folders_disabled_after_failed_append_recovers_and_keeps_new_files_flat() {
+        let root = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let mut cfg = files_config(root.path());
+        cfg.room_folders = true;
+        let name = "item.pdf";
+        let next = "next.pdf";
+        let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])])
+            .with_save(0, name, 1024);
+        let pass = |ui: &FakeUi, cfg: &FilesConfig, ring: &mut FileRing| {
+            capture_room(
+                ui,
+                ring,
+                cfg,
+                "",
+                "a-1",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            )
+        };
+        let mut ring = FileRing::default();
+        // Block the append only after seeding so the first pass can press Save.
+        ring.seed(sync.path(), today()).unwrap();
+        fs::write(sync.path().join("media"), b"").unwrap();
+        assert_eq!(pass(&ui, &cfg, &mut ring).failed, 1);
+        let moved = root.path().join("a-1").join(name);
+        assert!(moved.is_file() && !root.path().join(name).exists());
+        fs::remove_file(sync.path().join("media")).unwrap();
+
+        // A restart without the pending entry must still adopt the moved file.
+        cfg.room_folders = false;
+        let mut ring = FileRing::default();
+        let ui = FakeUi::new(
+            root.path(),
+            vec![
+                row(0, true, &[name, "Size: 1KB"]),
+                row(1, true, &[next, "Size: 1KB"]),
+            ],
+        )
+        .with_save(0, name, 1024)
+        .with_save(1, next, 1024);
+        assert_eq!(pass(&ui, &cfg, &mut ring).captured, 2);
+        assert_eq!(pass(&ui, &cfg, &mut ring).captured, 0);
+        assert!(!ui.calls().iter().any(|call| call == "save:0"));
+        assert!(ring.path_claimed(&moved));
+        assert!(ring.path_claimed(&root.path().join(next)));
+        assert!(!root.path().join(name).exists());
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn room_folders_pending_collision_survives_failed_append_and_restart() {
+        let root = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let name = "item.pdf";
+        let key = file_key("", None, None, name, "1.0KB");
+        let entry = PendingFile {
+            sender: None,
+            time_raw: None,
+            expiry: None,
+            ..pending_entry(&key, name, 1024, &now_kst_string())
+        };
+        let slug = entry.slug.clone();
+        let folder = root.path().join(&entry.slug);
+        fs::create_dir(&folder).unwrap();
+        // A stale exact match must not hide the fresh suffixed download.
+        let occupant = folder.join(name);
+        fs::write(&occupant, vec![0; 1024]).unwrap();
+        fs::File::open(&occupant)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(5 * 24 * 60 * 60))
+            .unwrap();
+        ring.add_pending("", entry);
+        ring.persist().unwrap();
+        let run = |ring: &mut FileRing| {
+            reconcile_pending_with_folders(ring, root.path(), sync.path(), today(), true)
+        };
+        assert_eq!(run(&mut ring).still_pending, 1);
+        fs::write(root.path().join(name), vec![1; 1024]).unwrap();
+        fs::write(sync.path().join("media"), b"").unwrap();
+        assert_eq!(run(&mut ring).still_pending, 1);
+        assert_eq!(ring.ring_len(""), 0);
+        let target = folder.join("item (1).pdf");
+        assert_eq!(fs::read(&target).unwrap(), vec![1; 1024]);
+        assert_eq!(fs::read(&occupant).unwrap(), vec![0; 1024]);
+        fs::remove_file(sync.path().join("media")).unwrap();
+        let mut ring = FileRing::load(state.path());
+        // Recovery also works if room folders were disabled before restart.
+        assert_eq!(
+            reconcile_pending(&mut ring, root.path(), sync.path(), today()).promoted,
+            1
+        );
+        assert!(ring.path_claimed(&target));
+        assert_eq!(run(&mut ring).promoted, 0);
+        let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1.0KB"])]);
+        let pass = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(root.path()),
+            "",
+            &slug,
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(pass.skipped, 1);
+        assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 1);
+        let captured: Captured = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(Path::new(&captured.saved_path), target);
+    }
+
+    #[test]
+    fn room_folders_errors_identify_the_slug_and_file_before_press_and_on_retry() {
+        let root = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let name = "item.pdf";
+        let mut cfg = files_config(root.path());
+        cfg.room_folders = true;
+        let mut ring = FileRing::default();
+        let entry = pending_entry("key", name, 1024, &now_kst_string());
+        let slug = entry.slug.clone();
+        fs::write(root.path().join(&slug), b"").unwrap();
+        let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])]);
+        let pass = capture_room(
+            &ui,
+            &mut ring,
+            &cfg,
+            "",
+            &slug,
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(pass.failed, 1);
+        assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+        ring.add_pending("", entry);
+        let retry =
+            reconcile_pending_with_folders(&mut ring, root.path(), sync.path(), today(), true);
+        for errors in [pass.errors, retry.errors] {
+            assert!(errors.iter().any(|err| err.contains(&slug)
+                && err.contains(name)
+                && err.contains("non-directory")));
+        }
+    }
+
+    #[test]
+    fn room_folders_refuse_unsafe_components_and_symlinks() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let downloads = Downloads {
+            root: root.path(),
+            room_folders: true,
+        };
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        let source = root.path().join("item");
+        fs::write(&source, b"saved").unwrap();
+        for (slug, name) in [
+            ("link", "item"),
+            ("../outside", "item"),
+            ("", "item"),
+            ("safe", "../item"),
+        ] {
+            assert!(downloads
+                .place(slug, &source, name, &HashSet::new())
+                .is_err());
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"saved");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn migration_reserves_the_seed_for_the_later_legacy_match() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = &verified_rows()[0].texts[1];
+        let cfg = files_config(downloads.path());
+        let pass = |both: bool| {
+            let rows = (if both { 0..2 } else { 1..2 })
+                .map(|i| {
+                    row(
+                        i,
+                        true,
+                        &[
+                            name,
+                            "Expiry : ~6/3/2027",
+                            "Size: 1.0KB",
+                            &format!("1:0{i} PM"),
+                        ],
+                    )
+                })
+                .collect();
+            let ui = FakeUi::new(downloads.path(), rows)
+                .with_save(1, name, 1024)
+                .with_save(0, &name.replace(".pdf", " (1).pdf"), 1024);
+            let report = capture_room(
+                &ui,
+                &mut FileRing::load(state.path()),
+                &cfg,
+                "",
+                "",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(report.errors.is_empty());
+            ui.calls()
+        };
+        assert_eq!(pass(false), ["scroll", "list", "save:1"]);
+        let mut old = FileRing::load(state.path());
+        old.stable.clear();
+        old.seeded = false;
+        old.persist().unwrap();
+        assert_eq!(pass(true), ["scroll", "list", "save:0"]);
+        assert_eq!(pass(true), ["scroll", "list"]);
+        assert_eq!(FileRing::load(state.path()).stable[""].len(), 2);
+    }
+
+    #[test]
+    fn migration_refuses_unreadable_manifest_and_finishes_if_absent() {
+        let sync = TempDir::new().unwrap();
+        let downloads = TempDir::new().unwrap();
+        let mut ring = FileRing::default();
+        let manifest = sync.path().join("media/captured.jsonl");
+        fs::create_dir_all(&manifest).unwrap();
+        let ui = FakeUi::new(downloads.path(), vec![verified_rows()[0].clone()]);
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "",
+            "",
+            sync.path(),
+            NaiveDate::MIN,
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert!(!report.errors.is_empty() && !ring.seeded);
+        fs::remove_dir(manifest).unwrap();
+        ring.seed(sync.path(), today()).unwrap();
+        assert!(ring.seeded);
+    }
+
+    #[test]
+    fn migrated_pending_keys_use_unique_ordinals() {
+        let mut ring = FileRing::default();
+        let name = &verified_rows()[0].texts[1];
+        let base = stable_key("", name, "1.0KB", "2027-06-03");
+        for key in ["a", "b"] {
+            ring.add_pending("", pending_entry(key, name, 1024, &now_kst_string()));
+        }
+        assert!(ring.contains("", &format!("{base}#2")));
+        ring.settle("", "a", None);
+        ring.settle("", "b", None);
+        assert_eq!(ring.stable[""].len(), 2);
+
+        let mut mixed = FileRing::default();
+        mixed.add_pending("", pending_entry("c", name, 1024, &now_kst_string()));
+        mixed.record("", &base);
+        let sync = TempDir::new().unwrap();
+        mixed.seed(sync.path(), today()).unwrap();
+        assert!(mixed.contains("", &format!("{base}#2")));
+    }
+
+    #[test]
+    fn legacy_migration_counts_each_night_separately_and_keeps_the_next_copy_new() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = &verified_rows()[0].texts[1];
+        let legacy = file_key("", None, None, name, "1.0KB");
+        fs::write(
+            state.path().join("files.json"),
+            serde_json::json!({"rings":{"":[legacy]}}).to_string(),
+        )
+        .unwrap();
+        let mut ring = FileRing::load(state.path());
+        let mut entry = Captured {
+            schema: MANIFEST_SCHEMA.into(),
+            chat: String::new(),
+            room_slug: String::new(),
+            sender: None,
+            name: name.replace(' ', "   ").nfd().collect(),
+            size_label: "1.0KB".into(),
+            size_bytes: Some(1024),
+            expiry: Some("2027-06-03".into()),
+            time_raw: None,
+            saved_path: downloads.path().display().to_string(),
+            captured_at: String::new(),
+            adopted: false,
+            message_id: None,
+        };
+        for day in [1, 1, 2] {
+            entry.captured_at = format!("2026-09-0{day}T03:00:00+09:00");
+            append_manifest(sync.path(), &entry).unwrap();
+        }
+        let mut sparse = FileRing::default();
+        let original = file_key("", None, None, &entry.name, &entry.size_label);
+        sparse.record("", &format!("{original}#2"));
+        sparse
+            .seed_lines(&serde_json::to_vec(&entry).unwrap()[..], today())
+            .unwrap();
+        let stable = stable_key("", name, "1.0KB", "2027-06-03");
+        assert!(!sparse.contains("", &stable));
+        assert!(sparse.contains("", &format!("{stable}#2")));
+
+        entry.expiry = Some("2026-09-01".into());
+        append_manifest(sync.path(), &entry).unwrap();
+        entry.expiry = None;
+        append_manifest(sync.path(), &entry).unwrap();
+        ring.seed(sync.path(), today()).unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.seed(sync.path(), today()).unwrap();
+        assert_eq!(ring.stable[""].len(), 2);
+        assert!(ring.contains("", &legacy));
+
+        let rows = (0..3)
+            .map(|i| {
+                row(
+                    i,
+                    true,
+                    &[
+                        name,
+                        "Expiry : ~6/3/2027",
+                        "Size: 1.0KB",
+                        &format!("1:0{i} PM"),
+                    ],
+                )
+            })
+            .collect();
+        let ui = FakeUi::new(downloads.path(), rows).with_save(2, name, 1024);
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "",
+            "",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!((report.skipped, report.captured), (2, 1));
+        assert_eq!(ui.calls(), ["scroll", "list", "save:2"]);
+    }
+
+    #[test]
+    fn legacy_pending_aliases_follow_decline_drop_and_unknown_press() {
+        let state = TempDir::new().unwrap();
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let name = &verified_rows()[0].texts[1];
+        let base = stable_key("", name, "1.0KB", "2027-06-03");
+        let mut ring = FileRing::load(state.path());
+        for (key, reason) in [
+            ("k", Some(AWAITING_CONFIRMATION)),
+            ("k#2", None),
+            ("k#3", Some(AWAITING_PRESS_UNKNOWN)),
+        ] {
+            let mut entry = pending_entry(key, name, 1024, "2020-01-01T00:00:00+09:00");
+            entry.awaiting = reason.map(str::to_owned);
+            ring.add_pending("", entry);
+        }
+        ring.pending_aliases.clear(); // simulate a state written before stable keys
+        ring.persist().unwrap();
+        let mut ring = FileRing::load(state.path());
+        assert!(ring.contains("", &format!("{base}#2")));
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!(
+            (report.declined, report.expired, report.still_pending),
+            (1, 1, 1)
+        );
+        assert!(ring.contains("", &base) && ring.contains("", "k"));
+        assert!(!ring.contains("", &format!("{base}#2")));
+        assert!(ring.contains("", &format!("{base}#3")));
+        assert!(!ring.room_settled(""));
+    }
+
+    #[test]
+    fn aliases_do_not_displace_legacy_history() {
+        let mut ring = FileRing::default();
+        for n in 0..FILE_RING_CAPACITY {
+            ring.record("", &n.to_string());
+            ring.record("", &format!("v2:{n}"));
+        }
+        assert!(ring.contains("", "0") && ring.contains("", "v2:0"));
+        ring.record("", "next");
+        ring.record("", "v2:next");
+        assert!(!ring.contains("", "0") && !ring.contains("", "v2:0"));
+    }
+
+    #[test]
+    fn pass_counts_even_empty_listings_and_only_reveals_known_buttons() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let ui = FakeUi::new(downloads.path(), vec![]);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::default(),
+            &files_config(downloads.path()),
+            "",
+            "",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(
+            report.notes,
+            ["listed=0 already=0 expired=0 too_big=0 capped=0 no_save=0"]
+        );
+        let mut counts = PassCounts::default();
+        let raw = r#"{"index":0,"texts":["Size: 1KB","Expiry : ~6/3/2027"],"buttons":["Save As","private","Open","Show in Finder","private"]}
+{"index":1,"texts":["Size: 1KB"],"buttons":["저장"]}
+{"index":2,"texts":["Size: L","Expiry : ~6/3/2027"]}
+{"index":3,"texts":["~6/3/2027"]}"#;
+        let rows = parse_helper_rows(raw, &mut counts.labels);
+        assert!(counts.listed_files(&rows).is_empty());
+        assert_eq!(counts.finish(CaptureReport::default()).notes,
+            ["listed=0 already=0 expired=0 too_big=0 capped=0 no_save=1 button=Open button=Save As button=Show in Finder button=unknown"]);
+    }
+
+    #[test]
+    fn moving_window_does_not_repress_a_saved_occurrence() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let cfg = files_config(downloads.path());
+        let name = &verified_rows()[0].texts[1];
+        let pass = |night: u64, copies: u32| {
+            let mut rows = Vec::new();
+            for index in 0..copies {
+                rows.push(row(
+                    index,
+                    true,
+                    &[
+                        &format!("s{night}"),
+                        name,
+                        "Expiry : ~6/3/2027",
+                        "Size: 1.0KB",
+                        &format!("1:0{night} PM"),
+                    ],
+                ));
+                rows.push(row(index + copies, false, &[]));
+            }
+            rows.resize(crate::config::MAX_READ_LIMIT as usize, row(999, false, &[]));
+            rows.rotate_right(night as usize);
+            let ui = FakeUi::new(downloads.path(), rows)
+                .with_save(0, name, 1024)
+                .with_save(1, &name.replace(".pdf", " (1).pdf"), 1024);
+            let report = capture_room(
+                &ui,
+                &mut FileRing::load(state.path()),
+                &cfg,
+                "",
+                "",
+                sync.path(),
+                today() + chrono::Days::new(night),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(report.errors.is_empty());
+            (
+                report.captured,
+                ui.calls().iter().filter(|c| c.starts_with("save:")).count(),
+            )
+        };
+        assert_eq!(pass(0, 1), (1, 1));
+        assert_eq!(pass(1, 2), (1, 1));
+        assert_eq!(pass(2, 2), (0, 0));
+        assert_eq!(pass(3, 1), (0, 0));
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn capture_room_saves_new_files_and_writes_the_manifest() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &[
+                    "박다온 ABC-HI",
+                    "보고서.hwp",
+                    "Expiry : ~6/3/2027",
+                    "Size: 1.0KB",
+                ],
+            ),
+            row(
+                1,
+                true,
+                &["계획서.pdf", "Expiry : ~6/3/2027", "Size: 2.0KB"],
+            ),
+            row(2, false, &["3:13 PM"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "보고서.hwp", 1024)
+            .with_save(1, "계획서.pdf", 2048);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "가을 텃밭 가꾸기",
+            "autumn-garden",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed), (2, 0));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(ring.ring_len("가을 텃밭 가꾸기"), 2);
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["schema"], MANIFEST_SCHEMA);
+        assert_eq!(first["chat"], "가을 텃밭 가꾸기");
+        assert_eq!(first["room_slug"], "autumn-garden");
+        assert_eq!(first["sender"], "박다온 ABC-HI");
+        assert_eq!(first["name"], "보고서.hwp");
+        assert_eq!(first["size_label"], "1.0KB");
+        assert_eq!(first["size_bytes"], 1024);
+        assert_eq!(first["expiry"], "2027-06-03");
+        assert_eq!(first["time_raw"], "3:13 PM");
+        assert_eq!(
+            first["saved_path"],
+            downloads.path().join("보고서.hwp").display().to_string()
+        );
+        // Sender carried forward onto the second bubble.
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(second["sender"], "박다온 ABC-HI");
+        // Closing the window is the poller's job now, in one place for every
+        // outcome; the pass itself never closes.
+        assert!(!ui.calls().contains(&"close".to_string()));
+    }
+
+    #[test]
+    fn capture_room_skips_expired_captured_and_oversized_rows() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "만료.pdf", "Expiry : ~6/3/2026", "Size: 1.0KB"],
+            ),
+            row(
+                1,
+                true,
+                &[
+                    "박다온",
+                    "이미받음.pdf",
+                    "Expiry : ~6/3/2027",
+                    "Size: 1.0KB",
+                ],
+            ),
+            row(
+                2,
+                true,
+                &[
+                    "박다온",
+                    "큰파일.zip",
+                    "Expiry : ~6/3/2027",
+                    "Size: 900.0MB",
+                ],
+            ),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows);
+        let mut ring = FileRing::load(state.path());
+        ring.record(
+            "방",
+            &file_key("방", Some("박다온"), None, "이미받음.pdf", "1.0KB"),
+        );
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(
+            report,
+            CaptureReport {
+                captured: 0,
+                failed: 0,
+                skipped: 3,
+                pending: 0,
+                scroll_failed: false,
+                awaiting: 0,
+                confirmed: 0,
+                keep_windows: false,
+                dialog_refusals: 0,
+                stopped: false,
+                capped: 0,
+                deferred: None,
+                state_unsaved: None,
+                errors: Vec::new(),
+                notes: vec!["listed=3 already=1 expired=1 too_big=1 capped=0 no_save=0".into()]
+            }
+        );
+        assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+        assert!(manifest_lines(sync.path()).is_empty());
+    }
+
+    #[test]
+    fn capture_room_reports_a_failed_save_without_closing_the_window() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let mut ui = FakeUi::new(downloads.path(), rows);
+        ui.save_fails = true;
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed), (0, 1));
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0].contains("press Save"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(ring.ring_len("방"), 0);
+        assert!(!ui.calls().contains(&"close".to_string()));
+    }
+
+    #[test]
+    fn capture_room_reports_a_missing_download_dir() {
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let ui = FakeUi::new(Path::new("/nonexistent"), Vec::new());
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &FilesConfig::default(),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(report.captured, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0].contains("download_dir"),
+            "{:?}",
+            report.errors
+        );
+        assert!(!ui.calls().contains(&"close".to_string()));
+    }
+
+    #[test]
+    fn capture_room_honors_the_per_cycle_limit() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "a.pdf", 1024)
+            .with_save(1, "b.pdf", 1024);
+        let mut ring = FileRing::load(state.path());
+        let cfg = FilesConfig {
+            per_cycle_limit: 1,
+            ..files_config(downloads.path())
+        };
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &cfg,
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.skipped), (1, 1));
+        assert!(ring.stable.is_empty());
+        assert!(report.notes.last().unwrap().contains("capped=1"));
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+    }
+
+    #[test]
+    fn capture_room_does_not_record_when_the_manifest_write_fails() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        // A file standing where `media/` needs to be a directory makes
+        // `append_manifest`'s create_dir_all fail without touching real
+        // filesystem permissions.
+        fs::write(sync.path().join("media"), "not a directory").unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서.hwp", 1024);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed), (0, 1));
+        assert!(
+            report.errors.iter().any(|err| err.contains("manifest")),
+            "{:?}",
+            report.errors
+        );
+        let key = file_key("방", Some("박다온"), None, "보고서.hwp", "1.0KB");
+        // Not captured, but still parked: reconcile_pending retries the
+        // manifest line on the next cycle instead of losing the file.
+        assert_eq!(ring.ring_len("방"), 0);
+        assert_eq!(ring.pending_for("방").len(), 1);
+        assert_eq!(ring.pending_for("방")[0].key, key);
+        fs::remove_file(sync.path().join("media")).unwrap();
+        let mut reloaded = FileRing::load(state.path());
+        let alias = reloaded.pending_aliases[&key].clone();
+        let report = reconcile_pending(&mut reloaded, downloads.path(), sync.path(), today());
+        assert_eq!(report.promoted, 1);
+        assert!(reloaded.pending_aliases.is_empty());
+        assert!(reloaded.stable.values().flatten().any(|k| k == &alias));
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+    }
+
+    #[test]
+    fn capture_room_captures_repeated_identical_attachments_separately() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        // Two rows with identical sender, name and size, separated by a
+        // plain text row: a real duplicate send, not the same bubble's
+        // nested row reported twice (that case collapses to one — see
+        // `capture_room_collapses_a_nested_duplicate_row`). KakaoTalk
+        // itself would save the second one under its own "(1)" name.
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+            row(1, false, &["확인 부탁드립니다"]),
+            row(
+                2,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "보고서.hwp", 1024)
+            .with_save(2, "보고서 (1).hwp", 1024);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(
+            (report.captured, report.failed),
+            (2, 0),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(
+            ui.calls()
+                .iter()
+                .filter(|call| call.starts_with("save:"))
+                .count(),
+            2
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(ring.ring_len("방"), 2);
+        let base_key = file_key("방", Some("박다온"), None, "보고서.hwp", "1.0KB");
+        assert!(ring.contains("방", &base_key));
+        assert!(ring.contains("방", &format!("{base_key}#2")));
+    }
+
+    #[test]
+    fn capture_room_collapses_a_nested_duplicate_row() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        // An outer AXRow and its Save-owning inner AXRow reporting the same
+        // file bubble twice, with identical texts and both has_save — the
+        // nested-row artifact SystemEventsUi's own text/button walk avoids,
+        // guarded here too. Adjacent, unlike the two-real-attachments case.
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+            row(
+                1,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서.hwp", 1024);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(
+            (report.captured, report.failed),
+            (1, 0),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(
+            ui.calls()
+                .iter()
+                .filter(|call| call.starts_with("save:"))
+                .count(),
+            1
+        );
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        assert_eq!(ring.ring_len("방"), 1);
+        let base_key = file_key("방", Some("박다온"), None, "보고서.hwp", "1.0KB");
+        assert!(ring.contains("방", &base_key));
+        assert!(!ring.contains("방", &format!("{base_key}#2")));
+    }
+
+    // -----------------------------------------------------------------
+    // one listing
+
+    /// The listing holds every loaded row, near the bottom or far above it,
+    /// so the pass lists once, handles each file in it and never pages: a
+    /// page-up that loaded older history would relist handled rows as `#2`.
+    #[test]
+    fn capture_room_lists_the_loaded_rows_once_and_never_pages() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &[
+                    "Hana Seo",
+                    "minutes.pdf",
+                    "Expiry : ~6/3/2027",
+                    "Size: 2.0KB",
+                ],
+            ),
+            row(1, false, &["See you at the gate at nine"]),
+            row(2, false, &["3:13 PM"]),
+            row(
+                3,
+                true,
+                &[
+                    "Hana Seo",
+                    "agenda.pdf",
+                    "Expiry : ~6/3/2027",
+                    "Size: 1.0KB",
+                ],
+            ),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "minutes.pdf", 2048)
+            .with_save(3, "agenda.pdf", 1024);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "Garden Club",
+            "garden-club",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(
+            (report.captured, report.failed),
+            (2, 0),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0", "save:3"]);
+    }
+
+    #[test]
+    fn a_failed_scroll_is_flagged_and_the_rows_are_still_listed_once() {
+        let state = tempfile::tempdir().unwrap();
+        let sync = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let mut ui = FakeUi::new(downloads.path(), Vec::new());
+        ui.scroll_error = Some("the transcript has no vertical scroll bar".to_string());
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "Garden Club",
+            "garden-club",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert!(report.scroll_failed);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].starts_with("scroll Garden Club to bottom:"));
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+    }
+
+    // -----------------------------------------------------------------
+    // should_stop / pause
+
+    #[test]
+    fn capture_room_stops_early_when_should_stop_flips_mid_room() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "a.pdf", 1024)
+            .with_save(1, "b.pdf", 1024);
+        let mut ring = FileRing::load(state.path());
+        // False for the page check and the first Save-attempt check, true
+        // from the second Save-attempt check onward: exactly one press.
+        let calls = Cell::new(0u32);
+        let should_stop = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 2
+        };
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &should_stop,
+            None,
+        );
+
+        assert_eq!(report.captured, 1);
+        assert_eq!(
+            ui.calls()
+                .iter()
+                .filter(|call| call.starts_with("save:"))
+                .count(),
+            1
+        );
+        assert!(!ui.calls().contains(&"close".to_string()));
+    }
+
+    #[test]
+    fn capture_room_stops_and_counts_a_skip_when_the_room_budget_is_spent() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서.hwp", 1024);
+        let mut ring = FileRing::load(state.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            // Already spent: the pass must stop before listing anything.
+            Some(Instant::now()),
+        );
+
+        assert_eq!((report.captured, report.failed, report.skipped), (0, 0, 1));
+        assert!(
+            report.errors.iter().any(|err| err.contains("budget")),
+            "{:?}",
+            report.errors
+        );
+        assert!(!ui.calls().contains(&"list".to_string()));
+    }
+
+    #[test]
+    fn file_ring_round_trips_claimed_paths() {
+        let state = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let path = Path::new("/tmp/보고서.hwp");
+        assert!(!ring.path_claimed(path));
+        ring.claim_path(path);
+        assert!(ring.path_claimed(path));
+        ring.save(state.path()).unwrap();
+
+        let reloaded = FileRing::load(state.path());
+        assert!(reloaded.path_claimed(path));
+
+        // A files.json written before claimed paths existed still loads.
+        fs::write(
+            state.path().join("files.json"),
+            r#"{"rings":{"방":["key"]}}"#,
+        )
+        .unwrap();
+        let legacy = FileRing::load(state.path());
+        assert!(!legacy.path_claimed(path));
+    }
+
+    // -----------------------------------------------------------------
+    // pending / reconcile
+
+    fn pending_entry(key: &str, name: &str, size: u64, pressed_at: &str) -> PendingFile {
+        PendingFile {
+            key: key.to_string(),
+            slug: "bang".to_string(),
+            sender: Some("박다온".to_string()),
+            time_raw: Some("3:13 PM".to_string()),
+            name: name.to_string(),
+            size_bytes: Some(size),
+            size_label: "1.0KB".to_string(),
+            expiry: Some("2027-06-03".to_string()),
+            pressed_at: pressed_at.to_string(),
+            message_id: None,
+            awaiting: None,
+            dialog: None,
+        }
+    }
+
+    fn now_kst_string() -> String {
+        state::fmt_kst(&state::now_kst())
+    }
+
+    #[test]
+    fn capture_room_parks_a_press_whose_file_does_not_arrive() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "느린.pdf", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        // No `with_save`: the press is accepted but nothing lands within
+        // QUICK_ARRIVAL — a download queued behind a bigger one.
+        let ui = FakeUi::new(downloads.path(), rows);
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed, report.pending), (0, 0, 1));
+        assert!(manifest_lines(sync.path()).is_empty());
+        let key = file_key("방", Some("박다온"), None, "느린.pdf", "1.0KB");
+        assert_eq!(ring.pending_for("방").len(), 1);
+        assert_eq!(ring.pending_for("방")[0].key, key);
+        assert_eq!(ring.pending_for("방")[0].name, "느린.pdf");
+        assert_eq!(ring.pending_for("방")[0].slug, "bang");
+        // Parked and on disk before capture_room returned: a relay killed
+        // during the quick-arrival wait must not press this row again.
+        let reloaded = FileRing::load(state_dir.path());
+        assert_eq!(reloaded.pending_for("방").len(), 1);
+        assert_eq!(reloaded.pending_for("방")[0].key, key);
+        // Pending counts as handled: the next pass must not press it again.
+        assert!(ring.contains("방", &key));
+        assert_eq!(ring.ring_len("방"), 0);
+    }
+
+    /// A press that shows a confirmation dialog is parked as pending,
+    /// awaiting the operator, with no download wait; the pass presses nothing
+    /// more and tells the caller to leave the window open.
+    #[test]
+    fn capture_room_leaves_a_save_dialog_to_the_operator_and_stops_the_pass() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &[
+                    "박다온",
+                    "확인필요.pdf",
+                    "Expiry : ~6/3/2027",
+                    "Size: 1.0KB",
+                ],
+            ),
+            row(
+                1,
+                true,
+                &["박다온", "다음.pdf", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+        ];
+        let mut ui = FakeUi::new(downloads.path(), rows).with_save(1, "다음.pdf", 1024);
+        ui.replies.insert(
+            0,
+            PressReply {
+                dialog: Some(test_dialog()),
+                snapshot: Some("/state/snapshots/dialog-1.json".to_string()),
+                ..PressReply::default()
+            },
+        );
+        let mut ring = FileRing::load(state_dir.path());
+
+        let started = Instant::now();
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        // Nothing lands until the operator answers: waiting would cost
+        // QUICK_ARRIVAL for nothing.
+        assert!(started.elapsed() < QUICK_ARRIVAL);
+        assert_eq!(
+            (
+                report.captured,
+                report.failed,
+                report.pending,
+                report.awaiting
+            ),
+            (0, 0, 0, 1)
+        );
+        assert!(report.keep_windows);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0"]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains(
+                "Save for \"확인필요.pdf\" in 방 opened a confirmation dialog \
+                 (buttons: Download, Cancel); left for the operator; collected once it lands \
+                 (snapshot /state/snapshots/dialog-1.json)"
+            ),
+            "{:?}",
+            report.errors
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+        // Parked on disk with the dialog, so the row is never pressed again.
+        let reloaded = FileRing::load(state_dir.path());
+        let entry = &reloaded.pending_for("방")[0];
+        assert_eq!(entry.awaiting.as_deref(), Some(AWAITING_CONFIRMATION));
+        assert_eq!(entry.dialog, Some(test_dialog()));
+        assert!(ring.contains("방", &entry.key));
+        assert_eq!(
+            reloaded.awaiting_confirmation(),
+            [state::AwaitingFile {
+                room: "방".to_string(),
+                name: "확인필요.pdf".to_string(),
+                pressed_at: entry.pressed_at.clone(),
+                awaiting: AWAITING_CONFIRMATION.to_string(),
+            }]
+        );
+    }
+
+    /// The non-friend download warning as observed in the English UI.
+    pub(crate) fn warning_reply(confirmed: Option<bool>) -> PressReply {
+        PressReply {
+            dialog: Some(SaveDialog {
+                owner: "sheet".to_string(),
+                role: "AXSheet".to_string(),
+                subrole: None,
+                titled: false,
+                texts: vec![
+                    "This user is not on your friends list. Do you still want to download \
+                     this file?"
+                        .to_string(),
+                ],
+                buttons: vec!["Cancel".to_string(), "OK".to_string()],
+            }),
+            snapshot: Some("/state/snapshots/dialog-2.json".to_string()),
+            confirmed,
+            ..PressReply::default()
+        }
+    }
+
+    /// A press whose warning the driver accepted (`confirmed: true`) is
+    /// an ordinary press: parked without `awaiting`, linked to its message,
+    /// given the quick-arrival wait, and the pass goes on to the next file;
+    /// the room's windows close as usual.
+    #[test]
+    fn capture_room_treats_an_accepted_warning_as_an_ordinary_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "경고.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "다음.pdf", "Size: 1.0KB"]),
+        ];
+        // Row 0 does not land within QUICK_ARRIVAL; row 1 does.
+        let mut ui = FakeUi::new(downloads.path(), rows).with_save(1, "다음.pdf", 1024);
+        ui.replies.insert(0, warning_reply(Some(true)));
+        let mut messages = MessageIndex::default();
+        messages.add("경고.pdf", "msg-1", "3:13 PM", true);
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &messages,
+            &|| false,
+            None,
+        );
+
+        assert_eq!(
+            (
+                report.captured,
+                report.failed,
+                report.pending,
+                report.awaiting,
+                report.confirmed
+            ),
+            (1, 0, 1, 0, 1)
+        );
+        assert!(!report.keep_windows);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0", "save:1"]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            report.notes[..1],
+            ["Save for \"경고.pdf\" in 방: accepted the non-friend download warning"]
+        );
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        let reloaded = FileRing::load(state_dir.path());
+        let entry = &reloaded.pending_for("방")[0];
+        assert_eq!(entry.name, "경고.pdf");
+        assert_eq!(
+            (entry.awaiting.as_deref(), entry.dialog.as_ref()),
+            (None, None)
+        );
+        assert_eq!(entry.message_id.as_deref(), Some("msg-1"));
+        assert!(!reloaded.has_awaiting());
+        assert!(reloaded.awaiting_confirmation().is_empty());
+    }
+
+    /// A warning not confirmed gone after `OK` (`confirmed: false`) or a reply
+    /// from a driver without the acceptance (no `confirmed`) keeps the
+    /// awaiting path: parked for the operator, the pass stops, windows kept.
+    #[test]
+    fn capture_room_leaves_a_warning_that_stayed_to_the_operator() {
+        for confirmed in [Some(false), None] {
+            let downloads = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let state_dir = TempDir::new().unwrap();
+            let rows = vec![
+                row(0, true, &["박다온", "경고.pdf", "Size: 1.0KB"]),
+                row(1, true, &["박다온", "다음.pdf", "Size: 1.0KB"]),
+            ];
+            let mut ui = FakeUi::new(downloads.path(), rows).with_save(1, "다음.pdf", 1024);
+            ui.replies.insert(0, warning_reply(confirmed));
+            let mut ring = FileRing::load(state_dir.path());
+
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &files_config(downloads.path()),
+                "방",
+                "bang",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+
+            assert_eq!(
+                (report.pending, report.awaiting, report.confirmed),
+                (0, 1, 0),
+                "{confirmed:?}"
+            );
+            assert!(report.keep_windows, "{confirmed:?}");
+            assert_eq!(ui.calls(), ["scroll", "list", "save:0"], "{confirmed:?}");
+            assert_eq!(
+                report.errors[0]
+                    .contains("OK was pressed but the sheet could not be confirmed gone"),
+                confirmed == Some(false),
+                "{:?}",
+                report.errors
+            );
+            let reloaded = FileRing::load(state_dir.path());
+            let entry = &reloaded.pending_for("방")[0];
+            assert_eq!(entry.awaiting.as_deref(), Some(AWAITING_CONFIRMATION));
+            assert_eq!(entry.dialog, warning_reply(None).dialog);
+        }
+    }
+
+    /// A `press-save` refused for its window (not exactly one standard
+    /// room window) pressed nothing and is final for the room: the pass
+    /// stops, the file counts failed, and the windows are kept.
+    #[test]
+    fn capture_room_stops_on_a_press_refused_for_its_window() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let mut ui = FakeUi::new(downloads.path(), rows);
+        ui.press_error = Some(format!(
+            "{DRIVER_NAME} press-save: [REFUSED] 2 windows have the room's title ('방')"
+        ));
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0"]);
+        assert_eq!(
+            (report.failed, report.pending, report.dialog_refusals),
+            (1, 0, 0)
+        );
+        assert!(report.keep_windows);
+        assert!(ring.pending_for("방").is_empty());
+    }
+
+    /// A scroll or press refused because a dialog is open (elsewhere:
+    /// the room awaits nothing) ends the pass with no further input and no
+    /// failure; it is counted, and the room's windows close as usual.
+    #[test]
+    fn capture_room_stops_without_a_failure_when_a_dialog_is_already_open() {
+        for refused in ["scroll", "save"] {
+            let downloads = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let state_dir = TempDir::new().unwrap();
+            let rows = vec![
+                row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+                row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+            ];
+            let mut ui = FakeUi::new(downloads.path(), rows);
+            ui.scroll_error = (refused == "scroll").then(|| dialog_refusal("scroll-bottom", "방"));
+            ui.press_error = (refused == "save").then(|| dialog_refusal("press-save", "방"));
+            let mut ring = FileRing::load(state_dir.path());
+
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &files_config(downloads.path()),
+                "방",
+                "bang",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+
+            assert!(!report.keep_windows, "{refused}");
+            assert_eq!(report.dialog_refusals, 1, "{refused}");
+            assert_eq!(report.scroll_failed, refused == "scroll", "{refused}");
+            assert_eq!(
+                (
+                    report.captured,
+                    report.failed,
+                    report.pending,
+                    report.awaiting
+                ),
+                (0, 0, 0, 0),
+                "{refused}"
+            );
+            let expected: &[&str] = if refused == "scroll" {
+                &["scroll"]
+            } else {
+                &["scroll", "list", "save:0"]
+            };
+            assert_eq!(ui.calls(), expected, "{refused}");
+            assert!(
+                report.errors[0].contains("[REFUSED] a dialog is open on the room's window"),
+                "{:?}",
+                report.errors
+            );
+            assert!(ring.pending_for("방").is_empty());
+        }
+    }
+
+    /// A `press-save` cut off by its timeout may have pressed: it is
+    /// parked like a press (never failed), and the pass ends with the
+    /// windows kept, so a slow driver never leads to a second Save.
+    #[test]
+    fn capture_room_parks_a_press_cut_off_by_its_timeout() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let mut ui = FakeUi::new(downloads.path(), rows);
+        ui.press_error = Some(format!(
+            "{DRIVER_NAME} press-save: {DRIVER_TIMEOUT} no reply within 20s"
+        ));
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.failed, report.pending, report.awaiting), (0, 1, 0));
+        assert!(report.keep_windows);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0"]);
+        assert!(
+            report.errors[0].contains("parked as pending in case it went through"),
+            "{:?}",
+            report.errors
+        );
+        let reloaded = FileRing::load(state_dir.path());
+        assert_eq!(reloaded.pending_for("방").len(), 1);
+        assert_eq!(reloaded.pending_for("방")[0].name, "a.pdf");
+        assert_eq!(
+            reloaded.pending_for("방")[0].awaiting.as_deref(),
+            Some(AWAITING_PRESS_UNKNOWN)
+        );
+        assert!(
+            reloaded.has_awaiting(),
+            "next-room guard must keep stray windows"
+        );
+        assert_eq!(
+            reloaded.awaiting_confirmation()[0].awaiting,
+            AWAITING_PRESS_UNKNOWN
+        );
+        let mut reloaded = reloaded;
+        for _ in 0..2 {
+            let next = capture_room(
+                &ui,
+                &mut reloaded,
+                &files_config(downloads.path()),
+                "방",
+                "bang",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(next.keep_windows);
+            assert_eq!(ui.calls(), ["scroll", "list", "save:0"]);
+        }
+        let future = today() + chrono::Duration::days(4);
+        let reconciled = reconcile_pending(&mut reloaded, downloads.path(), sync.path(), future);
+        assert_eq!(
+            (
+                reconciled.expired,
+                reconciled.declined,
+                reconciled.still_pending
+            ),
+            (0, 0, 1)
+        );
+        assert!(reloaded.has_awaiting());
+        fs::write(downloads.path().join("a.pdf"), vec![b'x'; 1024]).unwrap();
+        let landed = reconcile_pending(&mut reloaded, downloads.path(), sync.path(), future);
+        assert_eq!(landed.promoted, 1);
+        assert!(!reloaded.has_awaiting());
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        let again = reconcile_pending(&mut reloaded, downloads.path(), sync.path(), future);
+        assert_eq!(again.promoted, 0);
+    }
+
+    /// A window or sheet after a press that is not a dialog is only
+    /// recorded: a log line with its snapshot, no awaiting mark, and the pass
+    /// goes on.
+    #[test]
+    fn capture_room_records_an_observed_window_and_goes_on() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let mut ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "a.pdf", 1024)
+            .with_save(1, "b.pdf", 1024);
+        ui.replies.insert(
+            0,
+            PressReply {
+                observed: Some(SaveDialog {
+                    owner: "window".to_string(),
+                    role: "AXWindow".to_string(),
+                    subrole: Some("AXDialog".to_string()),
+                    ..SaveDialog::default()
+                }),
+                snapshot: Some("/state/snapshots/dialog-2.json".to_string()),
+                ..PressReply::default()
+            },
+        );
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.awaiting), (2, 0), "{report:?}");
+        assert!(!report.keep_windows);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0", "save:1"]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains(
+                "Save for \"a.pdf\" in 방: a window that is not a dialog showed (role \
+                 AXWindow, subrole AXDialog, titled false, buttons: ); recorded only \
+                 (snapshot /state/snapshots/dialog-2.json)"
+            ),
+            "{:?}",
+            report.errors
+        );
+        assert!(ring.awaiting_confirmation().is_empty());
+    }
+
+    /// An awaiting entry that ages out moves into the ring with its log
+    /// line: the next pass does not press its row again, while the room's
+    /// other file is pressed.
+    #[test]
+    fn an_aged_out_awaiting_entry_is_not_offered_again() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let key = file_key("방", Some("박다온"), None, "a.pdf", "1.0KB");
+        let long_ago = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        ring.add_pending(
+            "방",
+            PendingFile {
+                awaiting: Some(AWAITING_CONFIRMATION.to_string()),
+                dialog: Some(test_dialog()),
+                ..pending_entry(&key, "a.pdf", 1024, &long_ago)
+            },
+        );
+
+        let reconciled = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (reconciled.expired, reconciled.declined),
+            (0, 1),
+            "{:?}",
+            reconciled.errors
+        );
+        assert_eq!(
+            reconciled.errors,
+            [
+                "\"a.pdf\" in 방: confirmation declined or unanswered; not offered again; save it \
+              manually; automatic attribution is no longer available"
+            ]
+        );
+        assert!(ring.pending_for("방").is_empty());
+        assert!(ring.contains("방", &key));
+
+        let rows = vec![
+            row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"]),
+            row(1, true, &["박다온", "b.pdf", "Size: 1.0KB"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(1, "b.pdf", 1024);
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!(ui.calls(), ["scroll", "list", "save:1"]);
+        assert_eq!((report.captured, report.skipped), (1, 1));
+    }
+
+    /// Any `scroll-bottom` refusal ends the pass with no further driver
+    /// call and keeps the room's windows open (no close by title); a scroll
+    /// that merely failed still lists the loaded rows once.
+    #[test]
+    fn capture_room_ends_the_pass_on_a_scroll_refusal_but_not_on_a_scroll_failure() {
+        let cases = [
+            (
+                "maru-kakao-driver scroll-bottom: [REFUSED] 2 windows have the room's title ('방')",
+                &["scroll"][..],
+            ),
+            (
+                "maru-kakao-driver scroll-bottom: the transcript has no vertical scroll bar",
+                &["scroll", "list", "save:0"][..],
+            ),
+        ];
+        for (error, expected) in cases {
+            let downloads = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let state_dir = TempDir::new().unwrap();
+            let rows = vec![row(0, true, &["박다온", "a.pdf", "Size: 1.0KB"])];
+            let mut ui = FakeUi::new(downloads.path(), rows).with_save(0, "a.pdf", 1024);
+            ui.scroll_error = Some(error.to_string());
+            let mut ring = FileRing::load(state_dir.path());
+
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &files_config(downloads.path()),
+                "방",
+                "bang",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+
+            assert_eq!(ui.calls(), expected, "{error}");
+            assert!(report.scroll_failed, "{error}");
+            assert_eq!(report.keep_windows, error.contains("[REFUSED]"), "{error}");
+            assert_eq!(report.failed, 0, "{error}");
+            assert!(report.errors[0].contains(error), "{:?}", report.errors);
+        }
+    }
+
+    #[test]
+    fn capture_room_adopts_a_file_already_in_the_download_dir() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        // Saved by hand, or landed after a previous cycle gave up waiting.
+        fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows);
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
+        assert!(
+            !ui.calls().iter().any(|call| call.starts_with("save:")),
+            "{:?}",
+            ui.calls()
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("adopted") && note.contains("already in")),
+            "{:?}",
+            report.notes
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let lines = manifest_lines(sync.path());
+        assert!(
+            lines.iter().any(|line| line.contains("\"adopted\":true")),
+            "an adopted entry is marked in the manifest"
+        );
+        assert_eq!(lines.len(), 1);
+        let entry: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            entry["saved_path"],
+            downloads.path().join("보고서.hwp").display().to_string()
+        );
+        assert!(ring.contains(
+            "방",
+            &file_key("방", Some("박다온"), None, "보고서.hwp", "1.0KB")
+        ));
+        // Adoption records the path as claimed, so a later attachment
+        // sharing this name cannot adopt the same file again.
+        assert!(ring.path_claimed(&downloads.path().join("보고서.hwp")));
+    }
+
+    #[test]
+    fn capture_room_does_not_adopt_a_stale_file_and_presses_save_instead() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        // A same-named file from long ago: an unrelated leftover, not
+        // today's attachment. KakaoTalk writes the `(1)` duplicate form when
+        // Save is pressed and a file of that name already exists.
+        let stale = downloads.path().join("보고서.hwp");
+        fs::write(&stale, vec![b'x'; 1024]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서 (1).hwp", 1024);
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
+        assert!(
+            ui.calls().iter().any(|call| call == "save:0"),
+            "{:?}",
+            ui.calls()
+        );
+        assert!(
+            !report.notes.iter().any(|note| note.contains("adopted")),
+            "{:?}",
+            report.notes
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("보고서 (1).hwp"), "{lines:?}");
+    }
+
+    #[test]
+    fn capture_room_does_not_adopt_a_path_already_claimed() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        // Fresh, right size — would otherwise be adopted — but already
+        // attributed to an earlier attachment.
+        let existing = downloads.path().join("보고서.hwp");
+        fs::write(&existing, vec![b'x'; 1024]).unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서 (1).hwp", 1024);
+        let mut ring = FileRing::load(state_dir.path());
+        ring.claim_path(&existing);
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
+        assert!(
+            ui.calls().iter().any(|call| call == "save:0"),
+            "{:?}",
+            ui.calls()
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("보고서 (1).hwp"), "{lines:?}");
+    }
+
+    #[test]
+    fn capture_room_never_adopts_when_the_row_has_no_parsed_size() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        // Fresh, name-matching, but the row never carried a "Size:" text —
+        // matching by name alone is too weak to trust.
+        fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 999]).unwrap();
+        let rows = vec![row(
+            0,
+            true,
+            &["박다온", "보고서.hwp", "Expiry : ~6/3/2027"],
+        )];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서 (1).hwp", 500);
+        let mut ring = FileRing::load(state_dir.path());
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
+        assert!(
+            ui.calls().iter().any(|call| call == "save:0"),
+            "{:?}",
+            ui.calls()
+        );
+        assert!(
+            !report.notes.iter().any(|note| note.contains("adopted")),
+            "{:?}",
+            report.notes
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("보고서 (1).hwp"), "{lines:?}");
+    }
+
+    #[test]
+    fn reconcile_pending_promotes_a_shared_download_once_across_rooms() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let now = now_kst_string();
+        // Two rooms, each pending the same name and size — the classic
+        // "sent to two group chats" case. Only one physical file exists.
+        ring.add_pending("방1", pending_entry("k1", "보고서.hwp", 1024, &now));
+        ring.add_pending("방2", pending_entry("k2", "보고서.hwp", 1024, &now));
+        fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.still_pending),
+            (1, 1),
+            "{:?}",
+            report.errors
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // Exactly one of the two rooms was promoted; the other is still
+        // waiting for its own file to land.
+        let room1_done = ring.pending_for("방1").is_empty();
+        let room2_done = ring.pending_for("방2").is_empty();
+        assert_ne!(room1_done, room2_done, "one room should still be pending");
+    }
+
+    #[test]
+    fn renamed_pending_promotes_once_and_retains_stable_and_legacy_keys() {
+        let downloads = TempDir::new().unwrap();
+        let bus = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let dir = state.path();
+        let mut ring = FileRing::load(dir);
+        let mut p = pending_entry("", "synthetic.bin", 1024, &now_kst_string());
+        p.sender = None;
+        p.key = file_key("A", None, p.time_raw.as_deref(), &p.name, &p.size_label);
+        let stable = stable_key("A", &p.name, &p.size_label, p.expiry.as_ref().unwrap());
+        ring.add_pending("A", p.clone());
+        ring.save(dir).unwrap();
+        fs::write(
+            dir.join("files.json"),
+            renamed_files(dir, "A", "B").unwrap(),
+        )
+        .unwrap();
+        let mut ring = FileRing::load(dir);
+        assert_eq!(ring.pending_for("B").len(), 1);
+        fs::write(downloads.path().join(&p.name), vec![0; 1024]).unwrap();
+        assert_eq!(
+            reconcile_pending(&mut ring, downloads.path(), bus.path(), today()).promoted,
+            1
+        );
+        let mut ring = FileRing::load(dir);
+        assert!(ring.contains("B", &p.key) && ring.contains("B", &stable));
+        assert_eq!(ring.origin("B"), "A");
+        assert_eq!(
+            reconcile_pending(&mut ring, downloads.path(), bus.path(), today()).promoted,
+            0
+        );
+    }
+
+    #[test]
+    fn reconcile_pending_persists_each_promotion_before_returning() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let now = now_kst_string();
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!(report.promoted, 1, "{:?}", report.errors);
+
+        // No explicit save: a relay killed right after the promotion must
+        // find the key captured, not pending, or it appends the manifest
+        // line a second time.
+        let reloaded = FileRing::load(state_dir.path());
+        assert!(reloaded.pending_for("방").is_empty());
+        assert!(reloaded.contains("방", "k1"));
+    }
+
+    #[test]
+    fn reconcile_pending_promotes_a_landed_file_in_either_name_form() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let now = now_kst_string();
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        ring.add_pending("방", pending_entry("k2", "계획서.pdf", 2048, &now));
+        // One under its own name, one under KakaoTalk's duplicate form.
+        fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
+        fs::write(downloads.path().join("계획서 (1).pdf"), vec![b'x'; 2048]).unwrap();
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (2, 0, 0),
+            "{:?}",
+            report.errors
+        );
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines.iter().any(|line| line.contains("계획서 (1).pdf")),
+            "{lines:?}"
+        );
+        let promoted: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(promoted["chat"], "방");
+        assert_eq!(promoted["room_slug"], "bang");
+        assert_eq!(promoted["sender"], "박다온");
+        assert_eq!(promoted["time_raw"], "3:13 PM");
+        assert!(ring.pending_for("방").is_empty());
+        assert!(ring.contains("방", "k1"));
+        assert!(ring.contains("방", "k2"));
+        assert_eq!(ring.ring_len("방"), 2);
+    }
+
+    #[test]
+    fn reconcile_pending_promotes_an_nfc_pending_name_against_an_nfd_disk_file() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let now = now_kst_string();
+        // The pending entry's name is NFC, as read from the accessibility
+        // tree; the file KakaoTalk actually wrote to disk is NFD, as macOS
+        // stores Korean filenames.
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        let nfd_name: String = "보고서.hwp".nfd().collect();
+        fs::write(downloads.path().join(&nfd_name), vec![b'x'; 1024]).unwrap();
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (1, 0, 0),
+            "{:?}",
+            report.errors
+        );
+        assert!(ring.pending_for("방").is_empty());
+        assert!(ring.contains("방", "k1"));
+    }
+
+    #[test]
+    fn reconcile_pending_leaves_a_missing_file_pending() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        ring.add_pending(
+            "방",
+            pending_entry("k1", "아직.pdf", 1024, &now_kst_string()),
+        );
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (0, 0, 1)
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert_eq!(ring.pending_for("방").len(), 1);
+    }
+
+    #[test]
+    fn reconcile_pending_drops_entries_after_three_days_or_past_expiry() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let long_ago = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        ring.add_pending("방", pending_entry("k1", "오래된.pdf", 1024, &long_ago));
+        let mut expired = pending_entry("k2", "만료.pdf", 1024, &now_kst_string());
+        expired.expiry = Some("2026-08-01".to_string());
+        ring.add_pending("방", expired);
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (0, 2, 0)
+        );
+        assert!(ring.pending_for("방").is_empty());
+        assert!(!ring.contains("방", "k1"));
+        assert!(
+            report.errors.iter().any(|err| err.contains("3 days")),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            report.errors.iter().any(|err| err.contains("expiry")),
+            "{:?}",
+            report.errors
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+    }
+
+    #[test]
+    fn reconcile_pending_does_not_promote_a_stale_file_that_predates_the_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        // Pressed just now, but a same-name/size file already sat in the
+        // download folder from 5 days ago — an unrelated leftover, not the
+        // file this press is waiting for.
+        let stale = downloads.path().join("오래된.pdf");
+        fs::write(&stale, vec![b'x'; 1024]).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(5 * 24 * 60 * 60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        ring.add_pending(
+            "방",
+            pending_entry("k1", "오래된.pdf", 1024, &now_kst_string()),
+        );
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (0, 0, 1),
+            "{:?}",
+            report.errors
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert_eq!(ring.pending_for("방").len(), 1);
+    }
+
+    #[test]
+    fn reconcile_pending_promotes_a_file_that_lands_after_the_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        ring.add_pending(
+            "방",
+            pending_entry("k1", "방금.pdf", 1024, &now_kst_string()),
+        );
+        // Landed just now, at (or after) the press: this is the download.
+        fs::write(downloads.path().join("방금.pdf"), vec![b'x'; 1024]).unwrap();
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (1, 0, 0),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        assert!(ring.pending_for("방").is_empty());
+        assert!(ring.contains("방", "k1"));
+    }
+
+    #[test]
+    fn reconcile_pending_never_promotes_an_unparseable_pressed_at() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        fs::write(downloads.path().join("깨짐.pdf"), vec![b'x'; 1024]).unwrap();
+        ring.add_pending(
+            "방",
+            pending_entry("k1", "깨짐.pdf", 1024, "not-a-timestamp"),
+        );
+
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (report.promoted, report.expired, report.still_pending),
+            (0, 1, 0),
+            "{:?}",
+            report.errors
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert!(ring.pending_for("방").is_empty());
+        assert!(!ring.contains("방", "k1"));
+    }
+
+    /// An entry awaiting a confirmation dialog is promoted, with its
+    /// message link, only once its file lands.
+    #[test]
+    fn reconcile_pending_promotes_an_awaiting_entry_only_once_its_file_lands() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let awaiting = |key: &str, name: &str, pressed_at: &str| PendingFile {
+            message_id: Some("sha256:dialog".to_string()),
+            awaiting: Some(AWAITING_CONFIRMATION.to_string()),
+            dialog: Some(test_dialog()),
+            ..pending_entry(key, name, 1024, pressed_at)
+        };
+        ring.add_pending("방", awaiting("k1", "확인필요.pdf", &now_kst_string()));
+
+        // Not answered yet: nothing on disk.
+        let first = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(
+            (
+                first.promoted,
+                first.expired,
+                first.declined,
+                first.still_pending
+            ),
+            (0, 0, 0, 1),
+            "{:?}",
+            first.errors
+        );
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert_eq!(ring.awaiting_confirmation().len(), 1);
+
+        // The operator answered; the file landed.
+        fs::write(downloads.path().join("확인필요.pdf"), vec![b'x'; 1024]).unwrap();
+        let second = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+
+        assert_eq!(second.promoted, 1, "{:?}", second.errors);
+        assert_eq!(
+            manifest_values(sync.path())[0]["message_id"],
+            "sha256:dialog"
+        );
+        assert!(ring.contains("방", "k1"));
+        assert!(ring.pending_for("방").is_empty());
+        assert!(ring.awaiting_confirmation().is_empty());
+    }
+
+    #[test]
+    fn file_ring_round_trips_pending_entries_and_counts_them_as_contained() {
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let entry = pending_entry("k1", "보고서.hwp", 1024, &now_kst_string());
+        ring.add_pending("방", entry.clone());
+        // The same key twice is one entry: pressing Save twice is what makes
+        // KakaoTalk write a duplicate.
+        ring.add_pending("방", entry.clone());
+        assert_eq!(ring.pending_for("방").len(), 1);
+        assert!(ring.contains("방", "k1"));
+        assert!(!ring.contains("다른방", "k1"));
+        ring.save(state_dir.path()).unwrap();
+
+        let mut reloaded = FileRing::load(state_dir.path());
+        assert_eq!(reloaded.pending_for("방"), [entry].as_slice());
+        assert!(reloaded.contains("방", "k1"));
+        reloaded.remove_pending("방", "k1");
+        assert!(!reloaded.contains("방", "k1"));
+        assert!(reloaded.pending_for("방").is_empty());
+
+        // A files.json written before pending entries existed still loads.
+        fs::write(
+            state_dir.path().join("files.json"),
+            r#"{"rings":{"방":["key"]},"last_seen":{}}"#,
+        )
+        .unwrap();
+        let legacy = FileRing::load(state_dir.path());
+        assert!(legacy.contains("방", "key"));
+        assert!(legacy.pending_for("방").is_empty());
+    }
+
+    #[test]
+    fn file_ring_load_normalizes_a_pending_name_to_nfc() {
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let nfd_name: String = "느린.pdf".nfd().collect();
+        ring.add_pending(
+            "방",
+            pending_entry("k1", &nfd_name, 1024, &now_kst_string()),
+        );
+        ring.save(state_dir.path()).unwrap();
+
+        let reloaded = FileRing::load(state_dir.path());
+
+        let nfc_name: String = "느린.pdf".nfc().collect();
+        assert_eq!(reloaded.pending_for("방")[0].name, nfc_name);
+    }
+
+    // -----------------------------------------------------------------
+    // Message links
+
+    fn index(entries: &[(&str, &str, &str)]) -> MessageIndex {
+        let mut index = MessageIndex::default();
+        for (name, id, time_raw) in entries {
+            index.add(name, id, time_raw, true);
+        }
+        index
+    }
+
+    fn manifest_values(sync_root: &Path) -> Vec<serde_json::Value> {
+        manifest_lines(sync_root)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn message_index_links_only_exactly_one_candidate() {
+        // One candidate links when the row's time matches it or the row has
+        // no parseable time, NFD or NFC; a row time that contradicts it does
+        // not link (a file older than the read window).
+        let nfd: String = "보고서.hwp".nfd().collect();
+        let one = index(&[(&nfd, "sha256:a", "오후 3:13")]);
+        assert_eq!(one.link("보고서.hwp", None).as_deref(), Some("sha256:a"));
+        assert_eq!(
+            one.link("보고서.hwp", Some("not a time")).as_deref(),
+            Some("sha256:a")
+        );
+        assert_eq!(
+            one.link("보고서.hwp", Some("3:13 PM")).as_deref(),
+            Some("sha256:a")
+        );
+        assert_eq!(one.link("보고서.hwp", Some("9:00 AM")), None);
+        // Several are split by HH:MM, whatever the time format.
+        let two = index(&[
+            ("보고서.hwp", "sha256:a", "오후 3:13"),
+            ("보고서.hwp", "sha256:b", "4:00 PM"),
+        ]);
+        assert_eq!(
+            two.link("보고서.hwp", Some("3:13 PM")).as_deref(),
+            Some("sha256:a")
+        );
+        assert_eq!(
+            two.link("보고서.hwp", Some("16:00")).as_deref(),
+            Some("sha256:b")
+        );
+        // No time, no match at that time, no candidate, or a tie: no link.
+        assert_eq!(two.link("보고서.hwp", None), None);
+        assert_eq!(two.link("보고서.hwp", Some("5:00 PM")), None);
+        assert_eq!(two.link("계획서.pdf", Some("3:13 PM")), None);
+        let tie = index(&[
+            ("보고서.hwp", "sha256:a", "3:13 PM"),
+            ("보고서.hwp", "sha256:b", "오후 3:13"),
+        ]);
+        assert_eq!(tie.link("보고서.hwp", Some("3:13 PM")), None);
+        // A same-name, same-minute message with no envelope still makes a
+        // tie: the filed one must not take the link by default.
+        let mut unfiled_tie = index(&[("보고서.hwp", "sha256:a", "3:13 PM")]);
+        unfiled_tie.add("보고서.hwp", "sha256:b", "3:13 PM", false);
+        assert_eq!(unfiled_tie.link("보고서.hwp", Some("3:13 PM")), None);
+        assert_eq!(unfiled_tie.link("보고서.hwp", None), None);
+        // A sole candidate with no envelope is no link target.
+        let mut unfiled = MessageIndex::default();
+        unfiled.add("보고서.hwp", "sha256:a", "3:13 PM", false);
+        assert_eq!(unfiled.link("보고서.hwp", Some("3:13 PM")), None);
+        // One message naming the same file twice is still one candidate.
+        let mut repeated = MessageIndex::default();
+        let names = ["0".to_string(), "0".to_string()];
+        repeated.add_message(&names, "sha256:a", "3:13 PM", true);
+        assert_eq!(repeated.link("0", None).as_deref(), Some("sha256:a"));
+        // The next bubble is a separate candidate even if its legacy
+        // path and displayed time match the first bubble's exactly.
+        repeated.add_message(&names, "sha256:a", "3:13 PM", true);
+        assert_eq!(repeated.link("0", None), None);
+        assert_eq!(repeated.link("0", Some("15:13")), None);
+    }
+
+    /// A file captured in the same pass as its message, by a
+    /// press or by adoption, carries that message's envelope id.
+    #[test]
+    fn capture_room_links_pressed_and_adopted_files_to_their_message() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(downloads.path().join("계획서.pdf"), vec![b'x'; 2048]).unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+            row(
+                1,
+                true,
+                &["계획서.pdf", "Expiry : ~6/3/2027", "Size: 2.0KB"],
+            ),
+            row(2, false, &["3:13 PM"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows).with_save(0, "보고서.hwp", 1024);
+        let mut ring = FileRing::load(state.path());
+        let messages = index(&[
+            ("보고서.hwp", "sha256:report", "오후 3:13"),
+            ("계획서.pdf", "sha256:plan", "오후 3:13"),
+        ]);
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &messages,
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed), (2, 0), "{report:?}");
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines[0]["name"], "보고서.hwp");
+        assert_eq!(lines[0]["message_id"], "sha256:report");
+        assert_eq!(lines[1]["adopted"], true);
+        assert_eq!(lines[1]["message_id"], "sha256:plan");
+    }
+
+    /// With no candidate, or two at the row's time, the line
+    /// carries no `message_id` and is otherwise the line it always was.
+    #[test]
+    fn capture_room_writes_no_message_id_without_exactly_one_candidate() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "보고서.hwp", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+            row(
+                1,
+                true,
+                &["계획서.pdf", "Expiry : ~6/3/2027", "Size: 2.0KB"],
+            ),
+            row(2, false, &["3:13 PM"]),
+        ];
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "보고서.hwp", 1024)
+            .with_save(1, "계획서.pdf", 2048);
+        let mut ring = FileRing::load(state.path());
+        // 보고서.hwp has no candidate; 계획서.pdf has two in the row's minute.
+        let messages = index(&[
+            ("계획서.pdf", "sha256:a", "3:13 PM"),
+            ("계획서.pdf", "sha256:b", "오후 3:13"),
+        ]);
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &messages,
+            &|| false,
+            None,
+        );
+
+        assert_eq!((report.captured, report.failed), (2, 0), "{report:?}");
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            let mut keys: Vec<&str> = line
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "captured_at",
+                    "chat",
+                    "expiry",
+                    "name",
+                    "room_slug",
+                    "saved_path",
+                    "schema",
+                    "sender",
+                    "size_bytes",
+                    "size_label",
+                    "time_raw"
+                ]
+            );
+        }
+    }
+
+    /// A press whose file lands on a later cycle keeps the id
+    /// resolved at press time, across a reload of `files.json` and with no
+    /// read in memory when `reconcile_pending` promotes it.
+    #[test]
+    fn a_pending_press_keeps_its_message_id_until_reconcile_promotes_it() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let rows = vec![
+            row(
+                0,
+                true,
+                &["박다온", "느린.pdf", "Expiry : ~6/3/2027", "Size: 1.0KB"],
+            ),
+            row(1, false, &["3:13 PM"]),
+        ];
+        // Nothing lands within QUICK_ARRIVAL: the press is parked.
+        let ui = FakeUi::new(downloads.path(), rows);
+        let mut ring = FileRing::load(state_dir.path());
+        let messages = index(&[("느린.pdf", "sha256:slow", "3:13 PM")]);
+
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "방",
+            "bang",
+            sync.path(),
+            today(),
+            &messages,
+            &|| false,
+            None,
+        );
+        assert_eq!(report.pending, 1, "{report:?}");
+
+        let mut next_cycle = FileRing::load(state_dir.path());
+        assert_eq!(
+            next_cycle.pending_for("방")[0].message_id.as_deref(),
+            Some("sha256:slow")
+        );
+        fs::write(downloads.path().join("느린.pdf"), vec![b'x'; 1024]).unwrap();
+        let reconciled = reconcile_pending(&mut next_cycle, downloads.path(), sync.path(), today());
+
+        assert_eq!(reconciled.promoted, 1, "{:?}", reconciled.errors);
+        assert_eq!(manifest_values(sync.path())[0]["message_id"], "sha256:slow");
+    }
+
+    /// A pending entry parked before `message_id` existed loads.
+    #[test]
+    fn file_ring_loads_a_pending_entry_without_message_id() {
+        let state_dir = TempDir::new().unwrap();
+        fs::write(
+            state_dir.path().join("files.json"),
+            r#"{"rings":{},"pending":{"방":[{"key":"k1","slug":"bang","sender":"박다온",
+                "time_raw":"3:13 PM","name":"보고서.hwp","size_bytes":1024,"size_label":"1.0KB",
+                "expiry":"2027-06-03","pressed_at":"2026-09-02T10:00:00+09:00"}]}}"#,
+        )
+        .unwrap();
+
+        let ring = FileRing::load(state_dir.path());
+
+        assert_eq!(ring.pending_for("방").len(), 1);
+        assert_eq!(ring.pending_for("방")[0].key, "k1");
+        assert_eq!(ring.pending_for("방")[0].message_id, None);
+        // Nor the dialog fields, which a plain entry does not write back either.
+        assert_eq!(ring.pending_for("방")[0].awaiting, None);
+        assert_eq!(ring.pending_for("방")[0].dialog, None);
+        ring.save(state_dir.path()).unwrap();
+        let raw = fs::read_to_string(state_dir.path().join("files.json")).unwrap();
+        assert!(
+            !raw.contains("awaiting") && !raw.contains("dialog"),
+            "{raw}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Native helper
+
+    #[cfg(unix)]
+    fn fake_helper(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join(name);
+        fs::write(&binary, body).unwrap();
+        let mut permissions = fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&binary, permissions).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ax_helper_invokes_one_subcommand_per_operation() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "fake-axhelper",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+case "$1" in
+  rows)
+    printf '{"index":0,"texts":[" 박다온 ","","보고서.hwp"],"buttons":["Save","Save As"],"has_save":true,"image":false}\n'
+    printf 'not json at all\n'
+    printf '{"index":1,"texts":["3:13 PM"],"buttons":[],"has_save":false,"image":true}\n'
+    ;;
+  *)
+    printf '{"ok":true}\n'
+    ;;
+esac
+"#,
+        );
+        let ui = AxHelperUi {
+            binary: binary.clone(),
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+
+        let rows = ui.list_rows("가을 텃밭 가꾸기").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                RowSnapshot {
+                    index: 0,
+                    texts: vec!["박다온".to_string(), "보고서.hwp".to_string()],
+                    has_save: true,
+                },
+                RowSnapshot {
+                    index: 1,
+                    texts: vec!["3:13 PM".to_string()],
+                    has_save: false,
+                },
+            ]
+        );
+        ui.scroll_to_bottom("방").unwrap();
+        ui.press_save("방", 7).unwrap();
+        ui.close_window("방").unwrap();
+
+        let args = fs::read_to_string(binary.with_extension("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                "rows 가을 텃밭 가꾸기",
+                "scroll-bottom 방",
+                "press-save 방 7",
+                "close 방",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ax_helper_surfaces_the_helpers_json_error() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "failing-axhelper",
+            "#!/bin/sh\nprintf '{\"error\":\"row 3 is gone\"}\\n'\nexit 1\n",
+        );
+        let ui = AxHelperUi {
+            binary,
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+        let err = ui.press_save("방", 3).unwrap_err();
+        assert!(err.contains("press-save"), "{err}");
+        assert!(err.contains("row 3 is gone"), "{err}");
+    }
+
+    /// `press-save` passes `--snapshot-dir` and reads the dialog the
+    /// driver reports; a plain `{"ok":true}` is no dialog.
+    #[cfg(unix)]
+    #[test]
+    fn ax_helper_reads_a_save_dialog_and_passes_the_snapshot_dir() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "dialog-driver",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+[ "$3" = 1 ] && printf '{"ok":true}\n' && exit 0
+printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","subrole":null,"titled":false,"texts":["Download a file from someone who is not a friend?"],"buttons":["Download","Cancel"]},"snapshot":"/s/dialog-1.json"}\n'
+"#,
+        );
+        let snapshots = temp.path().join("snapshots");
+        let ui = AxHelperUi {
+            binary: binary.clone(),
+            snapshot_dir: Some(snapshots.clone()),
+            accept_nonfriend_warning: false,
+        };
+
+        assert_eq!(
+            ui.press_save("방", 0).unwrap(),
+            PressReply {
+                dialog: Some(test_dialog()),
+                observed: None,
+                snapshot: Some("/s/dialog-1.json".to_string()),
+                confirmed: None,
+            }
+        );
+        assert_eq!(ui.press_save("방", 1).unwrap(), PressReply::default());
+        let args = fs::read_to_string(binary.with_extension("args")).unwrap();
+        assert_eq!(
+            args.lines().next().unwrap(),
+            format!("press-save 방 0 --snapshot-dir {}", snapshots.display())
+        );
+    }
+
+    /// `--accept-nonfriend-warning` is passed only with
+    /// `files.accept_nonfriend_warning` on, and `confirmed` is read back.
+    #[cfg(unix)]
+    #[test]
+    fn ax_helper_passes_the_acceptance_flag_only_when_it_is_on() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "accepting-driver",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"buttons":["Cancel","OK"]},"confirmed":true}\n'
+"#,
+        );
+        for on in [true, false] {
+            let ui = AxHelperUi {
+                binary: binary.clone(),
+                snapshot_dir: None,
+                accept_nonfriend_warning: on,
+            };
+            assert_eq!(ui.press_save("방", 0).unwrap().confirmed, Some(true));
+        }
+        let args = fs::read_to_string(binary.with_extension("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "press-save 방 0 --accept-nonfriend-warning",
+                "press-save 방 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_driver_disables_every_driver_alias() {
+        for alias in ["auto", "", DRIVER_NAME, LEGACY_DRIVER_NAME] {
+            let cfg = FilesConfig {
+                helper: alias.into(),
+                ..FilesConfig::default()
+            };
+            match resolve_file_backend(&cfg, None) {
+                FileUiBackend::Disabled(reason) => {
+                    assert!(
+                        reason.contains("no maru-kakao-driver binary found"),
+                        "{reason}"
+                    );
+                    assert!(
+                        reason.contains("no Save presses or window closes"),
+                        "{reason}"
+                    );
+                }
+                FileUiBackend::AxHelper(_) => panic!("no driver may not select a file UI"),
+            }
+        }
+        let cfg = FilesConfig::default();
+        assert!(matches!(
+            resolve_file_backend(&cfg, Some(PathBuf::from("driver"))),
+            FileUiBackend::AxHelper(_)
+        ));
+    }
+
+    #[test]
+    fn system_events_never_presses_save_or_closes_a_window() {
+        struct NeverRun;
+        impl crate::kakao_window::ScriptRunner for NeverRun {
+            fn run_osascript(&self, _script: &str) -> Result<String, String> {
+                panic!("unsupported file actions must not run AppleScript");
+            }
+        }
+        let ui = SystemEventsUi { runner: &NeverRun };
+        assert!(ui.press_save("room", 0).unwrap_err().contains("disabled"));
+        assert!(ui.close_window("room").unwrap_err().contains("disabled"));
+        let cfg = FilesConfig {
+            helper: "system-events".into(),
+            ..FilesConfig::default()
+        };
+        assert!(matches!(
+            resolve_file_backend(&cfg, Some(PathBuf::from("driver"))),
+            FileUiBackend::Disabled(_)
+        ));
+    }
+
+    #[test]
+    fn resolve_ax_helper_honors_system_events_and_reports_unknown_values() {
+        let system = FilesConfig {
+            helper: "system-events".to_string(),
+            ..FilesConfig::default()
+        };
+        assert!(matches!(
+            resolve_ax_helper(&system),
+            FileUiBackend::Disabled(_)
+        ));
+
+        let bogus = FilesConfig {
+            helper: "applescript".to_string(),
+            ..FilesConfig::default()
+        };
+        match resolve_ax_helper(&bogus) {
+            FileUiBackend::Disabled(warning) => {
+                assert!(warning.contains("applescript"), "{warning}");
+            }
+            _ => panic!("an unknown files.helper must disable the file pass with a warning"),
+        }
+    }
+
+    /// The driver in use must have `status`, so a legacy `axhelper` is
+    /// never picked up, alone or next to the current driver.
+    #[cfg(unix)]
+    #[test]
+    fn driver_lookup_finds_only_the_current_name() {
+        let temp = TempDir::new().unwrap();
+        let legacy_dir = temp.path().join("legacy");
+        let both_dir = temp.path().join("both");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&both_dir).unwrap();
+        fake_helper(&legacy_dir, LEGACY_DRIVER_NAME, "#!/bin/sh\nexit 0\n");
+        fake_helper(&both_dir, LEGACY_DRIVER_NAME, "#!/bin/sh\nexit 0\n");
+
+        // PATH may hold a real driver on this machine; never the legacy one.
+        let found = find_driver(std::slice::from_ref(&legacy_dir));
+        assert!(
+            found
+                .as_ref()
+                .is_none_or(|path| !path.ends_with(LEGACY_DRIVER_NAME)),
+            "{found:?}"
+        );
+
+        fake_helper(&both_dir, DRIVER_NAME, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            find_driver(&[legacy_dir.clone(), both_dir.clone()]),
+            Some(both_dir.join(DRIVER_NAME))
+        );
+    }
+
+    #[test]
+    fn files_helper_accepts_both_driver_names() {
+        // Whether a driver is installed on this machine decides which arm
+        // comes back; what must never happen is the "unknown value" arm.
+        for alias in ["auto", "", DRIVER_NAME, LEGACY_DRIVER_NAME] {
+            let cfg = FilesConfig {
+                helper: alias.to_string(),
+                ..FilesConfig::default()
+            };
+            match resolve_ax_helper(&cfg) {
+                FileUiBackend::AxHelper(_) => {}
+                FileUiBackend::Disabled(warning) => assert!(
+                    warning.contains(&format!("no {DRIVER_NAME} binary found")),
+                    "{alias:?}: {warning}"
+                ),
+            }
+        }
+    }
+
+    /// A ring that was seeded but could not be saved is not an
+    /// unreadable manifest.
+    #[test]
+    fn a_failed_ring_save_is_not_reported_as_an_unreadable_manifest() {
+        let (sync, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let downloads = tempfile::tempdir().unwrap();
+        let ui = FakeUi::new(downloads.path(), Vec::new());
+        let cfg = files_config(downloads.path());
+        let run = |ring: &mut FileRing| {
+            capture_room(
+                &ui,
+                ring,
+                &cfg,
+                "Room A",
+                "a-1",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            )
+        };
+        std::fs::write(state.path().join("files.json"), r#"{"rings":{}}"#).unwrap();
+        let mut ring = FileRing::load(state.path());
+        // A directory in the file's place fails the replace.
+        std::fs::remove_file(state.path().join("files.json")).unwrap();
+        std::fs::create_dir(state.path().join("files.json")).unwrap();
+        let report = run(&mut ring);
+        assert_eq!(report.deferred, None);
+        assert!(report.state_unsaved.is_some(), "{:?}", report.errors);
+        // The next room goes on with the seeded ring.
+        let report = run(&mut ring);
+        assert_eq!((report.deferred, report.state_unsaved), (None, None));
+    }
+
+    #[test]
+    fn recent_files_lists_pending_first_and_skips_bad_lines() {
+        let (sync, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert_eq!(recent_files(sync.path(), state.path(), 50), Ok(Vec::new()));
+        std::fs::create_dir(sync.path().join("media")).unwrap();
+        let mut lines = String::from("not json\n");
+        for n in 0..60 {
+            let line = serde_json::json!({
+                "schema": MANIFEST_SCHEMA, "chat": "Room A", "room_slug": "a-1",
+                "sender": "Alice", "name": format!("{n}.pdf"), "size_label": "1 KB",
+                "size_bytes": 1024, "expiry": null, "time_raw": null,
+                "saved_path": "/private/secret/x.pdf",
+                "captured_at": format!("2026-12-01T03:{n:02}:00+09:00"),
+                "message_id": (n % 2 == 0).then_some("m"),
+            });
+            lines.push_str(&format!("{line}\n{{\n"));
+        }
+        std::fs::write(sync.path().join("media/captured.jsonl"), lines).unwrap();
+        let entry = |key: &str, awaiting: Option<&str>| {
+            serde_json::json!({
+                "key": key, "slug": "a-1", "sender": null, "time_raw": null,
+                "name": format!("{key}.zip"), "size_bytes": 1, "size_label": "1 B",
+                "expiry": null, "pressed_at": format!("2026-12-02T0{key}:00:00+09:00"),
+                "awaiting": awaiting,
+            })
+        };
+        let ring = serde_json::json!({"rings": {}, "seeded": true, "pending": {"Room A": [
+            entry("1", None),
+            entry("2", Some(AWAITING_CONFIRMATION)),
+            entry("3", Some(AWAITING_PRESS_UNKNOWN)),
+        ]}});
+        std::fs::write(state.path().join("files.json"), ring.to_string()).unwrap();
+        let rows = recent_files(sync.path(), state.path(), 50).unwrap();
+        assert_eq!(rows.len(), 50);
+        let states: Vec<_> = rows[..4].iter().map(|row| row.state).collect();
+        assert_eq!(states, ["unknown", "awaiting", "downloading", "captured"]);
+        assert_eq!((rows[3].name.as_str(), rows[3].linked), ("59.pdf", false));
+        assert_eq!((rows[49].name.as_str(), rows[4].linked), ("13.pdf", true));
+        let json = serde_json::to_string(&rows).unwrap();
+        assert!(!json.contains("secret"), "no path leaves the relay");
+
+        // Pending files must not vanish without a word.
+        std::fs::write(state.path().join("files.json"), "{").unwrap();
+        let err = recent_files(sync.path(), state.path(), 50).unwrap_err();
+        assert!(err.contains("files.json"), "{err}");
+        std::fs::remove_file(state.path().join("files.json")).unwrap();
+
+        let manifest = sync.path().join("media/captured.jsonl");
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let err = recent_files(sync.path(), state.path(), 50).unwrap_err();
+        assert!(err.contains("media/ under the sync root"), "{err}");
+    }
+}

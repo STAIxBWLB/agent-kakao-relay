@@ -1,0 +1,20 @@
+ maru-kakao-relay Doctor
+
+▸ Attention (2)
+  ✗  Driver: maru-kakao-driver is not installed
+    →  Run helpers/maru-kakao-driver/build.sh in the relay checkout
+  ✗  File collection: files.helper
+     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+     xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" is not supported
+    →  Set files.helper to auto in the config
+
+▸ Checks
+  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Sync root: /Users/me/bus (writable)
+  ✓  Rooms: 12 managed rooms
+  ✓  Automation: System Events granted (85 processes visible)
+  ✗  Driver: failed
+  ✗  File collection: failed
+  ?  KakaoTalk: not read, the driver check failed
+
+✗ 2 failed  ? 1 unknown  ✓ 4 ok

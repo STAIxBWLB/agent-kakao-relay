@@ -1,0 +1,511 @@
+//! Decide what to file in transcript order.
+use super::{occurrence_counts, read_window, DedupeStore, RawMessage};
+use crate::kakao;
+use chrono::{DateTime, FixedOffset};
+use std::collections::HashMap;
+
+pub(crate) struct FilingRow {
+    pub envelope: kakao::Envelope,
+    legacy: String,
+    // Outside the window, equal rows all use legacy occurrence 1. Only
+    // hits predating this batch can suppress a dated twin at the mark.
+    legacy_seen_at_start: bool,
+    in_window: bool,
+    anchored: bool,
+    key: String,
+    mark: Option<String>,
+}
+
+impl FilingRow {
+    pub fn find_existing(&mut self, root: &std::path::Path) -> bool {
+        if super::envelope_path(root, &self.envelope).is_file() {
+            return true;
+        }
+        self.envelope.message.id = format!("sha256:{}", self.legacy);
+        super::envelope_path(root, &self.envelope).is_file()
+    }
+
+    pub fn failed(&self, store: &mut DedupeStore, room: &str) {
+        let msg = &self.envelope.message;
+        if !msg.sent_at_estimated {
+            store.resume.insert(
+                room.to_owned(),
+                super::Resume {
+                    key: self.key.clone(),
+                    sent_at: msg.sent_at.clone(),
+                    mark: self.mark.clone().unwrap_or_default(),
+                },
+            );
+        }
+    }
+
+    // The caller updates high_water only after the batch, even if a write fails.
+    pub fn should_write(&self, store: &mut DedupeStore, room: &str) -> bool {
+        if self.anchored {
+            return false;
+        }
+        let msg = &self.envelope.message;
+        if let Some(mark) = self.mark.as_ref().filter(|_| !msg.sent_at_estimated) {
+            return msg.sent_at > *mark
+                || (msg.sent_at == *mark
+                    && !store.seen(room, &self.key)
+                    && !self.legacy_seen_at_start);
+        }
+        if !self.in_window || store.seen(room, &self.legacy) {
+            return false;
+        }
+        if self.mark.as_ref().is_some_and(|mark| msg.sent_at < *mark) {
+            store.record(room, &self.legacy);
+            return false;
+        }
+        true
+    }
+
+    pub fn record(&self, store: &mut DedupeStore, room: &str) {
+        store.record(room, &self.legacy);
+        if !self.envelope.message.sent_at_estimated {
+            store.record(room, &self.key);
+        }
+    }
+}
+
+pub(crate) fn filing_plan(
+    messages: &[RawMessage],
+    limit: usize,
+    room: &str,
+    slug: &str,
+    reference: &DateTime<FixedOffset>,
+    engine: &str,
+    store: &mut DedupeStore,
+) -> Vec<FilingRow> {
+    // No usable transcript means no attempt to resume.
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let origin = store.origins.get(room).map_or(room, String::as_str);
+    let window = read_window(messages, limit);
+    let first = messages.len() - window.len();
+    let mut counts = HashMap::new();
+    let mut rows = Vec::with_capacity(messages.len());
+    let legacy_counts = std::iter::repeat_n(1, first).chain(occurrence_counts(window));
+    for (raw, occurrence) in messages.iter().zip(legacy_counts) {
+        let mut envelope = kakao::build_envelope(room, slug, raw, reference, occurrence, engine);
+        let msg = &mut envelope.message;
+        let minute = kakao::identity_time_key(raw, Some(&msg.sent_at));
+        let n = counts
+            .entry((
+                minute.clone(),
+                kakao::normalize_hash_input(&raw.author),
+                kakao::normalize_hash_input(&raw.body),
+            ))
+            .or_insert(0u32);
+        *n += 1;
+        // Even an estimated row participates in numbering the whole read
+        // and can match the resume point, but never becomes an anchor.
+        let key = kakao::identity_hash(origin, raw, minute, *n);
+        let legacy =
+            kakao::identity_hash(origin, raw, kakao::identity_time_key(raw, None), occurrence);
+        let identity = if msg.sent_at_estimated { &legacy } else { &key };
+        msg.id = format!("sha256:{identity}");
+        rows.push(FilingRow {
+            envelope,
+            key,
+            legacy_seen_at_start: store.seen(room, &legacy),
+            legacy,
+            in_window: rows.len() >= first,
+            anchored: false,
+            mark: store.high_water.get(room).cloned(),
+        });
+    }
+    let after_anchor = rows
+        .iter()
+        .rposition(|r| {
+            r.mark.is_some() && !r.envelope.message.sent_at_estimated && store.seen(room, &r.key)
+        })
+        .map_or(0, |i| i + 1);
+    for row in &mut rows[..after_anchor] {
+        row.anchored = true;
+    }
+    // Consume the old point once. Only another dated failure sets a new one.
+    if let Some(point) = store.resume.remove(room) {
+        let tail = &mut rows[after_anchor..];
+        let start = tail.iter().position(|r| r.key == point.key).or_else(|| {
+            let first = &tail.first()?.envelope.message;
+            (after_anchor == 0 && !first.sent_at_estimated && first.sent_at >= point.sent_at)
+                .then_some(0)
+        });
+        if let Some(start) = start {
+            for row in &mut tail[start..] {
+                row.mark = Some(point.mark.clone());
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod phase_two_model {
+    use super::*;
+
+    fn cycle(dir: &std::path::Path, view: &[RawMessage], fail: Option<usize>) -> Vec<usize> {
+        let mut store = DedupeStore::load(dir);
+        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let plan = filing_plan(view, 3, "0", "0", &now, "native", &mut store);
+        let mut written = Vec::new();
+        for (i, row) in plan.iter().enumerate() {
+            if !row.should_write(&mut store, "0") {
+                continue;
+            }
+            if Some(i) == fail {
+                row.failed(&mut store, "0");
+                break;
+            }
+            row.record(&mut store, "0");
+            store.rings.get_mut("0").unwrap().truncate(24);
+            written.push(i);
+        }
+        for &i in &written {
+            store.observe_high_water("0", &plan[i].envelope.message.sent_at);
+        }
+        store.save(dir).unwrap();
+        written
+    }
+
+    fn row(minute: u8) -> RawMessage {
+        RawMessage {
+            date: Some("2026-12-02".into()),
+            time_raw: format!("00:{minute:02}"),
+            author: "0".into(),
+            body: "0".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rename_across_restarts_preserves_retry_and_both_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let mut view: Vec<_> = (0..100)
+            .map(|i| RawMessage {
+                body: i.to_string(),
+                ..row(1)
+            })
+            .collect();
+        view[99].date = None;
+        let mut written = std::collections::HashSet::new();
+        let mut previous = "A";
+        for (step, room) in ["A", "B", "B", "C", "C"].into_iter().enumerate() {
+            if room != previous {
+                let json = crate::poller::renamed_dedupe(dir, previous, room).unwrap();
+                std::fs::write(dir.join("dedupe.json"), json).unwrap();
+                previous = room;
+            }
+            if step == 1 || step == 3 {
+                view.remove(0);
+                view.push(RawMessage {
+                    body: format!("extra{step}"),
+                    ..row(1)
+                });
+            }
+            let mut store = DedupeStore::load(dir);
+            if step == 2 {
+                assert!(store.resume.contains_key(room));
+            }
+            let plan = filing_plan(&view, 100, room, "stable", &now, "native", &mut store);
+            let mut added = 0;
+            for item in &plan {
+                if !item.should_write(&mut store, room) {
+                    continue;
+                }
+                if step == 1 {
+                    item.failed(&mut store, room);
+                    break;
+                }
+                assert_eq!(item.envelope.message.chat, room);
+                assert!(written.insert(item.envelope.message.text.clone()));
+                item.record(&mut store, room);
+                added += 1;
+            }
+            assert_eq!(added, [100, 0, 1, 1, 0][step]);
+            store.observe_high_water(room, "2026-12-02T00:01:00+09:00");
+            store.save(dir).unwrap();
+        }
+        assert_eq!(written.len(), 102);
+    }
+
+    #[test]
+    fn equal_new_rows_at_the_mark_above_the_window_are_both_filed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let anchor = RawMessage {
+            body: "1".into(),
+            ..row(1)
+        };
+        assert_eq!(cycle(dir, std::slice::from_ref(&anchor), None), [0]);
+        let view = [anchor, row(1), row(1), row(2), row(3), row(4)];
+        assert_eq!(cycle(dir, &view, None), [1, 2, 3, 4, 5]);
+        assert!(cycle(dir, &view, None).is_empty());
+    }
+
+    #[test]
+    fn retry_at_window_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(cycle(dir, &[row(0)], None), [0]);
+        let view = [row(0), row(1), row(1), row(2), row(3)];
+        assert_eq!(cycle(dir, &view, Some(2)), [1]);
+        assert_eq!(cycle(dir, &view, None), [2, 3, 4]);
+        assert!(cycle(dir, &view, None).is_empty());
+    }
+
+    #[test]
+    fn retry_distinct_minutes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(cycle(dir, &[row(0)], None), [0]);
+        let view = [row(0), row(1), row(2), row(3), row(4)];
+        assert_eq!(cycle(dir, &view, Some(2)), [1]);
+        assert_eq!(cycle(dir, &view, None), [2, 3, 4]);
+        assert!(cycle(dir, &view, None).is_empty());
+    }
+    #[test]
+    fn lost_night_files_all_45_in_order_and_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(cycle(dir, &[row(0)], None), [0]);
+        let view: Vec<_> = (1..=45).map(row).collect();
+        assert_eq!(cycle(dir, &view, None), (0..45).collect::<Vec<_>>());
+        assert!(cycle(dir, &view, None).is_empty());
+    }
+
+    #[test]
+    fn same_minute_resume_survives_another_failure_or_scroll() {
+        for prior in [false, true] {
+            for scroll in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                let view: Vec<_> = (0..3)
+                    .map(|i| RawMessage {
+                        body: i.to_string(),
+                        ..row(1)
+                    })
+                    .collect();
+                if prior {
+                    let old: Vec<_> = view[1..]
+                        .iter()
+                        .cloned()
+                        .map(|mut r| {
+                            r.date = Some("2026-12-01".into());
+                            r
+                        })
+                        .collect();
+                    assert_eq!(cycle(dir, &old, None), [0, 1]);
+                }
+                assert_eq!(cycle(dir, &view, Some(1)), [0]);
+                let tail = if scroll { &view[2..] } else { &view[..] };
+                let last = tail.len() - 1;
+                let expected = if scroll { vec![] } else { vec![1] };
+                assert_eq!(cycle(dir, tail, Some(last)), expected);
+                assert_eq!(cycle(dir, tail, None), [last]);
+                assert!(cycle(dir, tail, None).is_empty());
+                assert!(DedupeStore::load(dir).resume.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn upgrade_preserves_the_legacy_window_then_files_only_the_new_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut view = vec![row(0), row(1), row(1), row(1), row(1)];
+        let ring: Vec<_> = ["00:01#3", "00:01#2", "00:01"]
+            .into_iter()
+            .map(|time| kakao::message_hash("0", time, "0", "0"))
+            .collect();
+        let prior = serde_json::json!({"rings":{"0":ring},"high_water":{"0":"2026-12-02T00:01:00+09:00"},"retry":{}});
+        std::fs::write(dir.join("dedupe.json"), prior.to_string()).unwrap();
+        assert!(cycle(dir, &view, None).is_empty());
+        view.push(RawMessage {
+            date: Some("2026-12-03".into()),
+            ..row(1)
+        });
+        assert_eq!(cycle(dir, &view, None), [5]);
+        assert!(cycle(dir, &view, None).is_empty());
+    }
+
+    #[test]
+    fn failed_estimate_replaces_a_dated_resume_with_no_point() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(cycle(dir, &[row(1)], Some(0)).is_empty());
+        assert!(DedupeStore::load(dir).resume.contains_key("0"));
+        let view = [RawMessage {
+            date: None,
+            ..row(1)
+        }];
+        assert!(cycle(dir, &view, Some(0)).is_empty());
+        assert!(DedupeStore::load(dir).resume.is_empty());
+        assert_eq!(cycle(dir, &view, None), [0]);
+    }
+
+    #[test]
+    fn legacy_ring_skips_existing_envelopes_and_files_link_to_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let raw = RawMessage {
+            has_attachment: true,
+            ..row(1)
+        };
+        let mut old = kakao::build_envelope("0", "0", &raw, &now, 1, "native");
+        let hash = kakao::message_hash("0", "00:01", "0", "0");
+        old.message.id = format!("sha256:{hash}");
+        super::super::write_envelope(dir, &old).unwrap();
+        let json = serde_json::json!({"rings":{"0":[hash]},"high_water":{"0":old.message.sent_at},"retry":{}});
+        std::fs::write(dir.join("dedupe.json"), json.to_string()).unwrap();
+        let mut store = DedupeStore::load(dir);
+        let mut plan = filing_plan(&[raw], 3, "0", "0", &now, "native", &mut store);
+        let row = &mut plan[0];
+        assert!(!row.should_write(&mut store, "0"));
+        assert_ne!(row.envelope.message.id, old.message.id);
+        assert!(row.find_existing(dir));
+        assert_eq!(row.envelope.message.id, old.message.id);
+    }
+
+    #[test]
+    fn consecutive_days_have_distinct_ids_for_text_and_photos() {
+        let tmp = tempfile::tempdir().unwrap();
+        for day in 1..=2 {
+            let text = RawMessage {
+                date: Some(format!("2026-12-0{day}")),
+                ..row(1)
+            };
+            let photo = RawMessage {
+                has_image: true,
+                image_count: 2,
+                body: String::new(),
+                ..text.clone()
+            };
+            let view = [text, photo];
+            assert_eq!(cycle(tmp.path(), &view, None), [0, 1]);
+            assert!(cycle(tmp.path(), &view, None).is_empty());
+            let store = DedupeStore::load(tmp.path());
+            for d in 1..=day {
+                let time = format!("2026-12-0{d}T00:01");
+                assert!(store.seen("0", &kakao::message_hash("0", &time, "0", "0")));
+                assert!(store.seen(
+                    "0",
+                    &kakao::message_hash("0", &format!("photo:2:{time}"), "0", "")
+                ));
+            }
+        }
+    }
+
+    /// Uses Python only for its exact random streams, so the 4,000-seed totals
+    /// pinned below are reproducible. All decisions, writes
+    /// to the ring, and save/load boundaries use the Rust implementation.
+    #[test]
+    #[ignore = "160,000 atomic saves; run explicitly with python3 installed"]
+    fn four_thousand_seeds() {
+        use std::collections::HashSet;
+        // Consume the draws for undated and moved rows even at probability 0.
+        const INPUT: &str = r#"
+import json, random, sys
+for seed in range(4000):
+    r, f = random.Random(seed), random.Random(seed+1000000)
+    days, n = [], 0
+    for day in range(10):
+        minutes = sorted(r.randrange(4) for _ in range(r.choice([0,1,2,3,5,8])))
+        arrivals = [(m, r.randrange(2), r.randrange(int(sys.argv[1]))) for m in minutes]
+        n += len(arrivals)
+        reads = r.choice([0,1,1,2])
+        for _ in range(reads * (1 + min(7,n))):
+            r.random()
+        days.append((arrivals,reads))
+    print(json.dumps((days,[f.random()<.2 for _ in range(140)])))
+"#;
+        type Day = (Vec<(u8, u8, u8)>, usize);
+        let now = DateTime::parse_from_rfc3339("2026-12-11T03:00:00+09:00").unwrap();
+        for (texts, expected_skips) in [(2, 151), (40, 7)] {
+            let data = std::process::Command::new("python3")
+                .args(["-c", INPUT, &texts.to_string()])
+                .output()
+                .unwrap();
+            assert!(data.status.success());
+            let data = String::from_utf8(data.stdout).unwrap();
+            assert_eq!(data.lines().count(), 4000);
+            for failures in [false, true] {
+                let mut lost = 0;
+                let mut skipped = 0;
+                for (seed, line) in data.lines().enumerate() {
+                    let (days, errors): (Vec<Day>, Vec<bool>) = serde_json::from_str(line).unwrap();
+                    let mut errors = errors.into_iter();
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut log = Vec::new();
+                    let mut filed = HashSet::new();
+                    let mut ids = HashSet::new();
+                    let mut seen_new = HashSet::new();
+                    let mut again = HashSet::new();
+                    for (day, (arrivals, reads)) in days.into_iter().enumerate() {
+                        for (m, a, t) in arrivals {
+                            log.push(RawMessage {
+                                date: Some(format!("2026-12-{:02}", day + 1)),
+                                author: a.to_string(),
+                                body: t.to_string(),
+                                ..row(m)
+                            });
+                        }
+                        for _ in 0..reads {
+                            let mut store = DedupeStore::load(dir.path());
+                            let first = log.len().saturating_sub(7);
+                            let plan =
+                                filing_plan(&log[first..], 3, "0", "0", &now, "native", &mut store);
+                            if let Some(mark) = store.high_water.get("0") {
+                                for (i, r) in plan.iter().enumerate() {
+                                    if r.envelope.message.sent_at > *mark {
+                                        seen_new.insert(first + i);
+                                    }
+                                }
+                            }
+                            let mut newest = None;
+                            for (i, r) in plan.iter().enumerate() {
+                                if !r.should_write(&mut store, "0") {
+                                    continue;
+                                }
+                                if failures && errors.next().unwrap() {
+                                    r.failed(&mut store, "0");
+                                    break;
+                                }
+                                assert!(filed.insert(first + i), "twice at seed {seed}");
+                                assert!(
+                                    ids.insert(r.envelope.message.id.clone()),
+                                    "shared id at seed {seed}"
+                                );
+                                r.record(&mut store, "0");
+                                store.rings.get_mut("0").unwrap().truncate(24);
+                                newest = Some(&r.envelope.message.sent_at);
+                            }
+                            if let Some(sent) = newest {
+                                store.observe_high_water("0", sent);
+                            }
+                            if store.resume.is_empty() {
+                                again.extend((first..log.len()).filter(|n| seen_new.contains(n)));
+                            }
+                            store.save(dir.path()).unwrap();
+                        }
+                    }
+                    lost += seen_new.difference(&filed).count();
+                    skipped += again.difference(&filed).count();
+                }
+                eprintln!("{texts} texts, failures {failures}: lost {lost}, skipped {skipped}");
+                assert_eq!(skipped, if failures { expected_skips } else { 0 });
+                if !failures {
+                    assert_eq!(lost, 0);
+                } else if texts == 40 {
+                    assert_eq!(lost, 21643);
+                }
+            }
+        }
+    }
+}

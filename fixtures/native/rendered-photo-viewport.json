@@ -1,0 +1,731 @@
+{
+  "chat": "Field Office",
+  "dead_items": 0,
+  "fetched_at": "2026-10-18T20:40:00.000Z",
+  "framed_rows": 13,
+  "polls": 2,
+  "populated_rows": 12,
+  "ready": true,
+  "ready_wait_ms": 1715,
+  "rows": [
+    {
+      "frame": {
+        "h": 313,
+        "w": 760,
+        "x": 16,
+        "y": -663
+      },
+      "index": 47,
+      "items": [
+        {
+          "frame": {
+            "h": 313,
+            "w": 760,
+            "x": 16,
+            "y": -663
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 111.1669921875,
+            "y": -376
+          },
+          "role": "AXButton"
+        },
+        {
+          "description": "Profile",
+          "frame": {
+            "h": 36,
+            "w": 36,
+            "x": 26,
+            "y": -653
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 50,
+            "x": 285,
+            "y": -394
+          },
+          "help": "9/24/26",
+          "role": "AXStaticText",
+          "value": "12:06 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 300,
+            "y": -517
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 18,
+            "w": 68,
+            "x": 71,
+            "y": -654
+          },
+          "role": "AXStaticText",
+          "value": "Minji Park"
+        },
+        {
+          "frame": {
+            "h": 247,
+            "w": 212,
+            "x": 70,
+            "y": -625
+          },
+          "role": "AXImage"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 315,
+        "w": 760,
+        "x": 16,
+        "y": -350
+      },
+      "index": 48,
+      "items": [
+        {
+          "frame": {
+            "h": 315,
+            "w": 760,
+            "x": 16,
+            "y": -350
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 111.1669921875,
+            "y": -61
+          },
+          "role": "AXButton"
+        },
+        {
+          "description": "Profile",
+          "frame": {
+            "h": 36,
+            "w": 36,
+            "x": 26,
+            "y": -340
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 50,
+            "x": 532,
+            "y": -79
+          },
+          "help": "9/24/26",
+          "role": "AXStaticText",
+          "value": "12:46 PM"
+        },
+        {
+          "frame": {
+            "h": 18,
+            "w": 68,
+            "x": 71,
+            "y": -341
+          },
+          "role": "AXStaticText",
+          "value": "Jiwoo Han"
+        },
+        {
+          "frame": {
+            "h": 127,
+            "w": 460,
+            "x": 68,
+            "y": -191
+          },
+          "role": "AXImage"
+        },
+        {
+          "frame": {
+            "h": 122,
+            "w": 122,
+            "x": 70,
+            "y": -317
+          },
+          "role": "AXImage"
+        },
+        {
+          "frame": {
+            "h": 112,
+            "w": 447,
+            "x": 76,
+            "y": -183
+          },
+          "role": "AXTextArea",
+          "value": "Hello all,\nThe room booking moved to the second floor.\n\nPlease check the new map before you come.\nThanks."
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 36,
+        "w": 760,
+        "x": 16,
+        "y": -35
+      },
+      "index": 49,
+      "items": [
+        {
+          "frame": {
+            "h": 36,
+            "w": 760,
+            "x": 16,
+            "y": -35
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 28,
+            "w": 179,
+            "x": 306.5,
+            "y": -26
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 94,
+        "w": 760,
+        "x": 16,
+        "y": 1
+      },
+      "index": 50,
+      "items": [
+        {
+          "frame": {
+            "h": 94,
+            "w": 760,
+            "x": 16,
+            "y": 1
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 111.1669921875,
+            "y": 69
+          },
+          "role": "AXButton"
+        },
+        {
+          "description": "Profile",
+          "frame": {
+            "h": 36,
+            "w": 36,
+            "x": 26,
+            "y": 11
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 49.5,
+            "x": 442,
+            "y": 51
+          },
+          "help": "10/2/26",
+          "role": "AXStaticText",
+          "value": "12:24 PM"
+        },
+        {
+          "frame": {
+            "h": 18,
+            "w": 68,
+            "x": 71,
+            "y": 10
+          },
+          "role": "AXStaticText",
+          "value": "Seojun Kim"
+        },
+        {
+          "frame": {
+            "h": 31,
+            "w": 370,
+            "x": 68,
+            "y": 35
+          },
+          "role": "AXImage"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 357,
+            "x": 76,
+            "y": 43
+          },
+          "role": "AXTextArea",
+          "value": "The agenda for Thursday is in the shared folder."
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 36,
+        "w": 760,
+        "x": 16,
+        "y": 95
+      },
+      "index": 51,
+      "items": [
+        {
+          "frame": {
+            "h": 36,
+            "w": 760,
+            "x": 16,
+            "y": 95
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 28,
+            "w": 189,
+            "x": 301.5,
+            "y": 104
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 41,
+        "w": 760,
+        "x": 16,
+        "y": 131
+      },
+      "index": 52,
+      "items": [
+        {
+          "frame": {
+            "h": 41,
+            "w": 760,
+            "x": 16,
+            "y": 131
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 42.5,
+            "x": 430.5,
+            "y": 157
+          },
+          "help": "10/5/26",
+          "role": "AXStaticText",
+          "value": "5:21 PM"
+        },
+        {
+          "frame": {
+            "h": 31,
+            "w": 289,
+            "x": 477,
+            "y": 141
+          },
+          "role": "AXImage"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 276,
+            "x": 482,
+            "y": 149
+          },
+          "role": "AXTextArea",
+          "value": "Here is the draft I mentioned this morning."
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 174,
+        "w": 760,
+        "x": 16,
+        "y": 172
+      },
+      "index": 53,
+      "items": [
+        {
+          "frame": {
+            "h": 174,
+            "w": 760,
+            "x": 16,
+            "y": 172
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 740,
+            "y": 320
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 44,
+            "x": 505,
+            "y": 302
+          },
+          "help": "10/5/26",
+          "role": "AXStaticText",
+          "value": "5:22 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 503,
+            "y": 236.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 132,
+            "w": 212,
+            "x": 552,
+            "y": 186
+          },
+          "role": "AXImage"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 174,
+        "w": 760,
+        "x": 16,
+        "y": 346
+      },
+      "index": 54,
+      "items": [
+        {
+          "frame": {
+            "h": 174,
+            "w": 760,
+            "x": 16,
+            "y": 346
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 740,
+            "y": 494
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 41.5,
+            "x": 507.5,
+            "y": 476
+          },
+          "help": "10/5/26",
+          "role": "AXStaticText",
+          "value": "7:17 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 503,
+            "y": 410.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 132,
+            "w": 212,
+            "x": 552,
+            "y": 360
+          },
+          "role": "AXImage"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 173,
+        "w": 760,
+        "x": 16,
+        "y": 520
+      },
+      "index": 55,
+      "items": [
+        {
+          "frame": {
+            "h": 173,
+            "w": 760,
+            "x": 16,
+            "y": 520
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 740,
+            "y": 667
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 44,
+            "x": 485,
+            "y": 649
+          },
+          "help": "10/5/26",
+          "role": "AXStaticText",
+          "value": "7:33 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 483,
+            "y": 581.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 50,
+            "w": 161.5,
+            "x": 542,
+            "y": 542
+          },
+          "role": "AXStaticText",
+          "value": "workshop_plan_v2.pdf"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 110,
+            "x": 542,
+            "y": 598
+          },
+          "role": "AXStaticText",
+          "value": "Expiry : ~10/19/2026"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 76,
+            "x": 542,
+            "y": 615
+          },
+          "role": "AXStaticText",
+          "value": "Size: 635.0KB"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 9,
+            "x": 577.5,
+            "y": 637.5
+          },
+          "role": "AXStaticText",
+          "value": "· "
+        },
+        {
+          "description": "Open",
+          "frame": {
+            "h": 18,
+            "w": 36.5,
+            "x": 542,
+            "y": 637
+          },
+          "role": "AXButton",
+          "title": "Open"
+        },
+        {
+          "description": "Show in Finder",
+          "frame": {
+            "h": 18,
+            "w": 89.5,
+            "x": 585.5,
+            "y": 637
+          },
+          "role": "AXButton",
+          "title": "Show in Finder"
+        },
+        {
+          "frame": {
+            "h": 42,
+            "w": 42,
+            "x": 714,
+            "y": 537
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 36,
+        "w": 760,
+        "x": 16,
+        "y": 693
+      },
+      "index": 56,
+      "items": [
+        {
+          "frame": {
+            "h": 36,
+            "w": 760,
+            "x": 16,
+            "y": 693
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 28,
+            "w": 200,
+            "x": 296,
+            "y": 702
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 174,
+        "w": 760,
+        "x": 16,
+        "y": 729
+      },
+      "index": 57,
+      "items": [
+        {
+          "frame": {
+            "h": 174,
+            "w": 760,
+            "x": 16,
+            "y": 729
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 740,
+            "y": 877
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 48.5,
+            "x": 500.5,
+            "y": 859
+          },
+          "help": "10/10/26",
+          "role": "AXStaticText",
+          "value": "11:24 AM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 503,
+            "y": 793.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 132,
+            "w": 212,
+            "x": 552,
+            "y": 743
+          },
+          "role": "AXImage"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 15,
+        "w": 760,
+        "x": 16,
+        "y": 903
+      },
+      "index": 58,
+      "items": [
+        {
+          "frame": {
+            "h": 15,
+            "w": 760,
+            "x": 16,
+            "y": 903
+          },
+          "role": "AXCell"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 8543,
+        "w": 760,
+        "x": 16,
+        "y": -7625
+      },
+      "index": 59,
+      "items": []
+    }
+  ],
+  "transcript": {
+    "h": 692,
+    "w": 760,
+    "x": 16,
+    "y": 226
+  },
+  "viewport_readable": 0,
+  "viewport_rows": 7
+}

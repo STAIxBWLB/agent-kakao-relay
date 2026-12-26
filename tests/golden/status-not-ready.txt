@@ -1,0 +1,14 @@
+ maru-kakao-relay Status
+  running, heartbeat 12s ago, /Users/me/bus
+
+▸ Attention (1)
+  ⚠  KakaoTalk is not ready: running, main window without the chat UI
+    →  Open the KakaoTalk chat list on this Mac
+
+▸ Collection
+  State:       running
+  Last cycle:  finished 5h3m ago
+  Next run:    in 18h44m
+  Rooms:       2 read, 1 with news, 0 failed, 0 truncated
+  Files:       1 captured in the last cycle
+  Send:        disabled

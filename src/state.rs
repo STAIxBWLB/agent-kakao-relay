@@ -1,0 +1,1259 @@
+//! Relay-local state under `~/.maru-kakao-relay/state/` plus the sync-bus
+//! heartbeat writer (`status/relay.json`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+
+pub const LOG_MAX_BYTES: u64 = 1024 * 1024;
+pub const ERROR_TAIL_LEN: usize = 50;
+pub const DAILY_CLAIM_FILE: &str = "daily-claimed-kst-date";
+pub const DAILY_CLAIM_PREFIX: &str = "daily-claimed-";
+
+/// Korea Standard Time, fixed +09:00 (no DST in Korea).
+pub fn kst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("+09:00 is a valid offset")
+}
+
+pub fn now_kst() -> DateTime<FixedOffset> {
+    Utc::now().with_timezone(&kst())
+}
+
+/// Seconds-precision RFC3339 with `+09:00`, e.g. `2026-01-02T03:04:05+09:00`.
+pub fn fmt_kst(dt: &DateTime<FixedOffset>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+pub fn now_kst_string() -> String {
+    fmt_kst(&now_kst())
+}
+
+pub fn default_state_dir() -> PathBuf {
+    crate::config::config_dir().join("state")
+}
+
+pub fn home_agents_dir() -> PathBuf {
+    crate::config::home_dir().join("Library/LaunchAgents")
+}
+
+// ---------------------------------------------------------------------------
+// Pause flag
+
+pub fn paused_flag_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("paused")
+}
+
+pub fn is_paused(state_dir: &Path) -> bool {
+    paused_flag_path(state_dir).exists()
+}
+
+pub fn set_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
+    let flag = paused_flag_path(state_dir);
+    if paused {
+        fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+        return crate::atomic_file::write_atomic(&flag, now_kst_string().as_bytes());
+    }
+    if flag.exists() {
+        fs::remove_file(&flag).map_err(|err| format!("cannot remove pause flag: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Read the KST calendar date claimed for the current daily collection run.
+pub fn claimed_kst_date(state_dir: &Path) -> Option<NaiveDate> {
+    let today = now_kst().date_naive();
+    is_daily_claimed(state_dir, today).then_some(today)
+}
+
+pub fn is_daily_claimed(state_dir: &Path, date: NaiveDate) -> bool {
+    let marker = daily_claim_marker_path(state_dir, date);
+    if marker.exists() {
+        return true;
+    }
+    // Read the pre-0.2 marker once for upgrade compatibility. New claims are
+    // always date-specific create_new markers.
+    fs::read_to_string(state_dir.join(DAILY_CLAIM_FILE))
+        .ok()
+        .and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
+        == Some(date)
+}
+
+pub fn daily_claim_marker_path(state_dir: &Path, date: NaiveDate) -> PathBuf {
+    state_dir.join(format!("{DAILY_CLAIM_PREFIX}{date}"))
+}
+
+/// Claim a daily run exactly once for a KST date. Paused runs intentionally
+/// remain unclaimed for a later resume.
+pub fn claim_daily_run(state_dir: &Path, date: NaiveDate) -> Result<bool, String> {
+    if is_paused(state_dir) {
+        return Ok(false);
+    }
+    if is_daily_claimed(state_dir, date) {
+        return Ok(false);
+    }
+    fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+    let marker = daily_claim_marker_path(state_dir, date);
+    use std::io::ErrorKind;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            let result = file
+                .write_all(format!("{}\n", date.format("%Y-%m-%d")).as_bytes())
+                .and_then(|_| file.sync_all());
+            if let Err(err) = result {
+                let _ = fs::remove_file(&marker);
+                return Err(format!("cannot persist daily claim marker: {err}"));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(format!("cannot create daily claim marker: {err}")),
+    }
+}
+
+/// Remove only the current process's date-specific claim when a pause landed
+/// before the first room attempt. Legacy markers are never removed.
+pub fn unclaim_daily_run(state_dir: &Path, date: NaiveDate) -> bool {
+    fs::remove_file(daily_claim_marker_path(state_dir, date)).is_ok()
+}
+
+/// Days a `daily-claimed-<date>` marker is kept.
+const DAILY_CLAIM_KEEP_DAYS: i64 = 30;
+
+/// Remove the `daily-claimed-YYYY-MM-DD` markers dated more than
+/// `DAILY_CLAIM_KEEP_DAYS` before `today`, and return how many. Only regular
+/// files with exactly that name go: a copy a person kept under a longer name,
+/// the legacy marker and a directory stay.
+pub fn prune_daily_claims(state_dir: &Path, today: NaiveDate) -> Result<usize, String> {
+    let entries = match fs::read_dir(state_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("cannot list {}: {err}", state_dir.display())),
+    };
+    let oldest_kept = today - chrono::Duration::days(DAILY_CLAIM_KEEP_DAYS);
+    let mut removed = 0;
+    let mut failed = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                failed = Some(format!("cannot list {}: {err}", state_dir.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(raw) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(DAILY_CLAIM_PREFIX))
+        else {
+            continue;
+        };
+        // The parser also takes `2031-2-3` and signed years; the marker has
+        // neither.
+        let old = raw.len() == "YYYY-MM-DD".len()
+            && NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .is_ok_and(|date| date.to_string() == raw && date < oldest_kept);
+        if !old {
+            continue;
+        }
+        let result = match entry.file_type() {
+            Ok(kind) if !kind.is_file() => continue,
+            Ok(_) => fs::remove_file(entry.path()),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                failed = Some(format!("cannot remove {}: {err}", entry.path().display()));
+            }
+        }
+    }
+    failed.map_or(Ok(removed), Err)
+}
+
+/// Convert a KST wall-clock minute to a timestamp on `date`.
+pub fn schedule_at(date: NaiveDate, minutes: u32) -> DateTime<FixedOffset> {
+    let hour = minutes / 60;
+    let minute = minutes % 60;
+    kst()
+        .from_local_datetime(
+            &date
+                .and_hms_opt(hour, minute, 0)
+                .expect("validated schedule minute"),
+        )
+        .single()
+        .expect("fixed KST has one local time")
+}
+
+/// Return the next unclaimed schedule timestamp, including today's target
+/// when it is due and still waiting to run.
+pub fn next_schedule_at(
+    now: &DateTime<FixedOffset>,
+    minutes: u32,
+    claimed: Option<NaiveDate>,
+) -> DateTime<FixedOffset> {
+    let today = now.date_naive();
+    let today_target = schedule_at(today, minutes);
+    if claimed != Some(today) {
+        return today_target;
+    }
+    schedule_at(
+        today
+            .succ_opt()
+            .expect("date range supports next daily schedule"),
+        minutes,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Log
+
+/// Test-only guard: no test may resolve a state dir under the developer's
+/// real `~/.maru-kakao-relay/state`: a defaulted state dir in a
+/// test writes its log lines into the live relay log. Every
+/// state-dir-consuming test must build its own path (typically a
+/// `tempfile::TempDir` join) instead of falling back to `default_state_dir`.
+#[cfg(test)]
+fn forbid_real_home_state_dir(state_dir: &Path) {
+    let real = default_state_dir();
+    assert!(
+        !state_dir.starts_with(&real),
+        "test attempted to write relay state into the real state dir {} (got {}); use a tempdir-derived state dir instead",
+        real.display(),
+        state_dir.display(),
+    );
+}
+
+/// Append one timestamped line to `relay.log`, rotating to `relay.log.old`
+/// when the file grows past the size cap.
+pub fn log_line(state_dir: &Path, message: &str) {
+    let _ = try_log_line(state_dir, message);
+}
+
+/// `log_line` for a caller that must know the line is in the log.
+pub fn try_log_line(state_dir: &Path, message: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    forbid_real_home_state_dir(state_dir);
+    let _ = fs::create_dir_all(state_dir);
+    let log_path = state_dir.join("relay.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let _ = fs::rename(&log_path, state_dir.join("relay.log.old"));
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let line = format!("{} {}\n", now_kst_string(), message.replace('\n', " | "));
+    file.write_all(line.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Runtime info + heartbeat
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RoomCycleCount {
+    pub chat: String,
+    pub slug: String,
+    pub read: usize,
+    pub new: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Files captured this cycle (only nonzero when `files.enabled`).
+    #[serde(default)]
+    pub files: u32,
+    pub files_failed: u32,
+    /// Wall time this room's file pass cost, window close included.
+    #[serde(default)]
+    pub files_pass_ms: u64,
+    /// 1 when this room's `scroll-bottom` failed this cycle, else 0.
+    /// A transcript that merely fits its window is not a failure: the driver
+    /// reports it as `scrollable:false`. The room's loaded rows were still
+    /// listed once.
+    #[serde(default)]
+    pub files_scroll_failed: u32,
+    /// Which reader produced this room's messages (`maru-kakao-driver`).
+    /// Empty when the room was never read.
+    #[serde(default)]
+    pub engine: String,
+    /// Reads of this room that failed this cycle.
+    #[serde(default)]
+    pub native_failures: u32,
+    /// Milliseconds this room's opens spent in whole chat-list passes this
+    /// cycle, the stale-retry re-open and a failed read's opens included
+    /// (`KakaoClient::read_scan_ms`).
+    #[serde(default)]
+    pub open_scan_ms: u64,
+    /// 1 when the read recovered through the stale-dump retry; a read
+    /// still stale after it is a `native_failures` instead.
+    #[serde(default)]
+    pub stale_retries: u32,
+    /// The driver's waits for the rendered transcript before this room's
+    /// dumps this cycle, summed (the stale retry's too), and the dumps that
+    /// came back not rendered (`ready` false; a driver that does not wait
+    /// counts none), failed reads included (`KakaoClient::read_waits`).
+    #[serde(default)]
+    pub read_wait_ms: u64,
+    #[serde(default)]
+    pub read_not_ready: u32,
+    /// Saves this cycle that opened a confirmation dialog, left for the
+    /// operator.
+    #[serde(default)]
+    pub files_awaiting: u32,
+    /// Saves this cycle whose non-friend download warning the driver accepted;
+    /// also counted in `files` once they land.
+    #[serde(default)]
+    pub files_confirmed: u32,
+    /// Shadow count: the skip-unchanged rule would have skipped this room.
+    /// Recorded only; the room was opened as usual.
+    #[serde(default)]
+    pub would_skip: bool,
+    /// The oldest loaded message was dated, newer than the prior
+    /// mark and filed this cycle. Earlier messages may be missing.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The KST date of each room's last successful read, by slug, in
+/// `state/last-read.json` as
+/// `{"rooms": {"<slug>": {"name": "<room>", "date": "YYYY-MM-DD"}}}`. The
+/// name guards against a slug that later passes to another room.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRead {
+    #[serde(default)]
+    pub rooms: BTreeMap<String, LastReadRoom>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastReadRoom {
+    pub name: String,
+    pub date: NaiveDate,
+}
+
+impl LastRead {
+    /// The room's date, only when the slug's entry names this room (NFC);
+    /// anything else is never read.
+    pub fn date_of(&self, slug: &str, name: &str) -> Option<NaiveDate> {
+        self.rooms
+            .get(slug)
+            .filter(|room| crate::rooms::nfc(&room.name) == crate::rooms::nfc(name))
+            .map(|room| room.date)
+    }
+
+    pub fn record(&mut self, slug: &str, name: &str, date: NaiveDate) {
+        let name = name.to_string();
+        self.rooms
+            .insert(slug.to_string(), LastReadRoom { name, date });
+    }
+
+    pub fn path(state_dir: &Path) -> PathBuf {
+        state_dir.join("last-read.json")
+    }
+
+    /// A missing, unreadable or old-shape file (bare dates) starts empty:
+    /// every room reads as never read, which never skips it.
+    pub fn load(state_dir: &Path) -> Self {
+        fs::read_to_string(Self::path(state_dir))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state_dir: &Path) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|err| err.to_string())?;
+        crate::atomic_file::write_atomic(&Self::path(state_dir), &json)
+    }
+}
+
+/// A pending `Save` press waiting on a confirmation dialog, as
+/// `/api/status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AwaitingFile {
+    /// Confirmed dialog or an uncertain timed-out press.
+    pub awaiting: String,
+    pub room: String,
+    pub name: String,
+    pub pressed_at: String,
+}
+
+/// Nights in a row a room fails before it is escalated.
+pub const ESCALATE_AFTER_NIGHTS: u32 = 3;
+
+/// Consecutive failed cycles per room slug, persisted in
+/// `state/rooms-failing.json` and published in the heartbeat as
+/// `rooms_failing`. A room counts a failed cycle when its read failed or its
+/// open was skipped; a clean read resets it. A room counts at most once per
+/// cycle id, so re-reading it when a blocked cycle is retried does not count
+/// again. A failed room also carries why (`blocker`), and the read that
+/// clears it is kept in `resolved` for 14 days. Both fields are
+/// optional so files that lack them, and readers of only `count`/`cycle`,
+/// keep working.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomsFailing {
+    #[serde(default)]
+    pub rooms: BTreeMap<String, FailingRoom>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "lenient_resolved"
+    )]
+    pub resolved: BTreeMap<String, Resolved>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingRoom {
+    #[serde(default)]
+    pub count: u32,
+    /// The cycle that counted last.
+    #[serde(default)]
+    pub cycle: String,
+    /// Nights in a row (KST dates) a scheduled cycle failed the room;
+    /// `count` also counts manual cycles. None in a file from before the
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nights: Option<u32>,
+    /// The night that counted last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub night: String,
+    /// When `nights` reached `ESCALATE_AFTER_NIGHTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_blocker"
+    )]
+    pub blocker: Option<Blocker>,
+}
+
+/// A malformed `blocker` (a newer relay's shape) reads as none rather than
+/// failing the file, which would drop every `count`/`cycle` on the next save.
+fn lenient_blocker<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Blocker>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Same for `resolved`: a malformed entry is skipped.
+fn lenient_resolved<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Resolved>, D::Error> {
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(slug, value)| Some((slug, serde_json::from_value(value).ok()?)))
+        .collect())
+}
+
+/// Why a room failed, as of its last failed cycle. `first_seen`
+/// stays while the cause does; another cause starts it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub cause: crate::kakao::BlockerCause,
+    pub detail: String,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
+/// A blocker a read without error cleared: the evidence the
+/// operator's step worked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolved {
+    pub cause: crate::kakao::BlockerCause,
+    pub blocked_since: String,
+    pub resolved_at: String,
+    /// Messages that read returned.
+    pub read: usize,
+}
+
+impl RoomsFailing {
+    pub fn path(state_dir: &Path) -> PathBuf {
+        state_dir.join("rooms-failing.json")
+    }
+
+    /// A missing or unreadable file starts empty: alerting is best effort,
+    /// never a reason to stop a cycle.
+    pub fn load(state_dir: &Path) -> Self {
+        fs::read_to_string(Self::path(state_dir))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(state_dir).map_err(|err| format!("cannot create state dir: {err}"))?;
+        let json = serde_json::to_vec_pretty(self).map_err(|err| err.to_string())?;
+        crate::atomic_file::write_atomic(&Self::path(state_dir), &json)
+    }
+
+    /// One room's cycle at `now`: `Ok(read)` for a read without error (the
+    /// messages it read), `Err((cause, detail))` for a failed one.
+    pub fn record(
+        &mut self,
+        slug: &str,
+        outcome: Result<usize, (crate::kakao::BlockerCause, String)>,
+        cycle: &str,
+        now: &DateTime<FixedOffset>,
+    ) {
+        let at = fmt_kst(now);
+        // ponytail: a fixed 14 days; make it configurable if operators need a longer trail.
+        let cutoff = *now - chrono::Duration::days(14);
+        self.resolved.retain(|_, resolved| {
+            DateTime::parse_from_rfc3339(&resolved.resolved_at).is_ok_and(|when| when >= cutoff)
+        });
+        let (cause, detail) = match outcome {
+            Ok(read) => {
+                let blocker = self.rooms.remove(slug).and_then(|room| room.blocker);
+                if let Some(blocker) = blocker {
+                    let resolved = Resolved {
+                        cause: blocker.cause,
+                        blocked_since: blocker.first_seen,
+                        resolved_at: at,
+                        read,
+                    };
+                    self.resolved.insert(slug.to_string(), resolved);
+                }
+                return;
+            }
+            Err(failure) => failure,
+        };
+        // Blocked again: the earlier resolution no longer holds.
+        self.resolved.remove(slug);
+        let room = self.rooms.entry(slug.to_string()).or_default();
+        if room.nights.is_none() {
+            // An entry from before `nights` existed: in daily mode its cycle id is a date
+            // and `count` counted dates. An interval-mode count says nothing
+            // about nights.
+            let daily = room.cycle.parse::<NaiveDate>().is_ok();
+            room.nights = Some(if daily { room.count } else { 0 });
+            if daily {
+                room.night = room.cycle.clone();
+            }
+        }
+        if room.count == 0 || room.cycle != cycle {
+            room.count += 1;
+            room.cycle = cycle.to_string();
+        }
+        let first_seen = match &room.blocker {
+            Some(blocker) if blocker.cause == cause => blocker.first_seen.clone(),
+            _ => at.clone(),
+        };
+        room.blocker = Some(Blocker {
+            cause,
+            detail,
+            first_seen,
+            last_seen: at,
+        });
+    }
+
+    /// Count the scheduled cycle of `night` against a room `record` has just
+    /// failed, once per night. Returns the nights in a row when this
+    /// escalates the room: once, until a read without error removes
+    /// the entry.
+    pub fn count_night(
+        &mut self,
+        slug: &str,
+        night: &str,
+        now: &DateTime<FixedOffset>,
+    ) -> Option<u32> {
+        let room = self.rooms.get_mut(slug)?;
+        let mut nights = room.nights.unwrap_or(0);
+        if room.night != night {
+            nights += 1;
+            room.nights = Some(nights);
+            room.night = night.to_string();
+        }
+        if nights < ESCALATE_AFTER_NIGHTS || room.escalated_at.is_some() {
+            return None;
+        }
+        room.escalated_at = Some(fmt_kst(now));
+        Some(nights)
+    }
+}
+
+#[derive(Serialize)]
+struct RoomFailing<'a> {
+    slug: &'a str,
+    count: u32,
+}
+
+/// In-memory view of the relay, shared between the poller thread and the UI.
+/// Serialized into `status/relay.json` every cycle.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RuntimeInfo {
+    pub started_at: Option<String>,
+    pub last_cycle_started: Option<String>,
+    pub last_cycle_finished: Option<String>,
+    pub next_poll_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub schedule_time: Option<String>,
+    pub schedule_timezone: Option<String>,
+    pub last_claimed_kst_date: Option<String>,
+    pub schedule_due: bool,
+    pub schedule_mode: Option<String>,
+    pub schedule_interval_seconds: Option<u64>,
+    pub cycle_in_progress: bool,
+    /// What started the current (or most recent) cycle: "scheduled" or
+    /// "manual". The UI labels the running cycle with it.
+    pub cycle_kind: Option<&'static str>,
+    /// Rooms queued by the UI for a manual run, taken by the poll loop on its
+    /// next tick. In-memory only: a queued request does not survive a restart.
+    #[serde(skip)]
+    pub pending_manual: Option<Vec<String>>,
+    pub room_counts: Vec<RoomCycleCount>,
+    pub files_captured_last_cycle: u32,
+    /// Total wall time the file pass cost across all rooms last cycle.
+    pub files_pass_ms_last_cycle: u64,
+    /// Every room's `open_scan_ms` last cycle, summed.
+    pub open_scan_ms_last_cycle: u64,
+    /// Every room's `stale_retries` last cycle, summed.
+    pub stale_retries_last_cycle: u32,
+    /// Every room's `read_wait_ms` and `read_not_ready` last cycle, summed.
+    pub read_wait_ms_last_cycle: u64,
+    pub read_not_ready_last_cycle: u32,
+    /// Scrolls and presses refused last cycle because a dialog is open:
+    /// a dialog that outlives its awaiting entry stays visible.
+    pub files_dialog_refusals_last_cycle: u32,
+    /// Every room's `files_confirmed` last cycle, summed.
+    pub files_confirmed_last_cycle: u32,
+    /// Rooms whose `truncated` was set last cycle.
+    pub truncated_last_cycle: u32,
+    /// Pending presses waiting on a confirmation dialog, from the file
+    /// ring after the cycle-start reconcile and at cycle end.
+    pub files_awaiting_confirmation: Vec<AwaitingFile>,
+    /// `kakao.ready`: the driver's `status` at cycle start, false on a
+    /// block.
+    pub kakao_ready: Option<bool>,
+    /// What `status` reported, or why the cycle blocked.
+    pub kakao_detail: Option<String>,
+    pub kakao_driver: Option<String>,
+    pub sync_root_writable: Option<bool>,
+    pub last_error: Option<String>,
+    #[serde(serialize_with = "serialize_tail")]
+    pub errors: VecDeque<String>,
+    /// The collection block last logged: retries in the
+    /// same state stay out of the log until a cycle runs unblocked.
+    #[serde(skip)]
+    pub block_logged: Option<String>,
+    /// The block a config that would not load replaced: back in force once
+    /// the config loads, since only a cycle that runs unblocked ends it.
+    #[serde(skip)]
+    pub block_under_config: Option<String>,
+    /// The newest cycle with news, so a failed write of
+    /// `status/last-cycle.json` does not lose it for the next record.
+    #[serde(skip)]
+    pub last_news_cycle: Option<crate::cycle_record::KnownNews>,
+    /// The last cycle that attempted a room.
+    pub last_cycle_summary: Option<crate::cycle_record::CycleSummary>,
+}
+
+fn serialize_tail<S>(tail: &VecDeque<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(tail.len()))?;
+    for item in tail {
+        seq.serialize_element(item)?;
+    }
+    seq.end()
+}
+
+impl RuntimeInfo {
+    pub fn push_error(&mut self, message: String) {
+        let line = format!("{} {message}", now_kst_string());
+        self.last_error = Some(line.clone());
+        self.errors.push_back(line);
+        while self.errors.len() > ERROR_TAIL_LEN {
+            self.errors.pop_front();
+        }
+    }
+}
+
+/// Relay is the ONLY writer of these sync-bus subtrees.
+pub fn ensure_bus_dirs(sync_root: &Path) -> Result<(), String> {
+    for sub in [
+        "status",
+        "rooms",
+        "messages",
+        "media/_incoming",
+        "outbox/pending",
+        "outbox/attachments",
+        "outbox/done",
+    ] {
+        fs::create_dir_all(sync_root.join(sub))
+            .map_err(|err| format!("cannot create {}: {err}", sync_root.join(sub).display()))?;
+    }
+    Ok(())
+}
+
+/// Probe that the sync root is writable (creates and removes a dotfile).
+pub fn sync_root_writable(sync_root: &Path) -> bool {
+    let probe = sync_root.join("status/.write-probe");
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[derive(Serialize)]
+struct Heartbeat<'a> {
+    state: &'static str,
+    heartbeat_at: String,
+    poll_interval_seconds: u64,
+    started_at: Option<&'a str>,
+    last_cycle_started: Option<&'a str>,
+    last_cycle_finished: Option<&'a str>,
+    next_poll_at: Option<&'a str>,
+    next_run_at: Option<&'a str>,
+    schedule_time: Option<&'a str>,
+    schedule_timezone: &'a str,
+    last_claimed_kst_date: Option<&'a str>,
+    schedule_due: bool,
+    heartbeat_interval_seconds: u64,
+    interval_seconds: u64,
+    schedule: ScheduleHeartbeat<'a>,
+    rooms: &'a [RoomCycleCount],
+    rooms_failing: Vec<RoomFailing<'a>>,
+    files_captured_last_cycle: u32,
+    truncated_last_cycle: u32,
+    last_cycle_summary: Option<&'a crate::cycle_record::CycleSummary>,
+    kakao: KakaoHeartbeat<'a>,
+    send_enabled: bool,
+    sync_root: String,
+    sync_root_writable: Option<bool>,
+    last_error: Option<&'a str>,
+    error_tail: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ScheduleHeartbeat<'a> {
+    mode: &'a str,
+    time: Option<&'a str>,
+    timezone: &'a str,
+    next_run_at: Option<&'a str>,
+    last_claimed_kst_date: Option<&'a str>,
+    due: bool,
+    heartbeat_interval_seconds: u64,
+    interval_seconds: Option<u64>,
+    running: bool,
+}
+
+#[derive(Serialize)]
+struct KakaoHeartbeat<'a> {
+    ready: Option<bool>,
+    detail: Option<&'a str>,
+    driver: Option<&'a str>,
+}
+
+/// Write `status/relay.json` on the bus. Called by the independent heartbeat
+/// thread every 60 seconds, even when paused or idle, so the consumer can tell
+/// a live-paused relay from a dead one.
+pub fn write_heartbeat(
+    config: &Config,
+    state_dir: &Path,
+    runtime: &RuntimeInfo,
+) -> Result<(), String> {
+    let sync_root = config.sync_root();
+    let paused = is_paused(state_dir);
+    // Read from the state file, not the runtime, so a restart publishes the
+    // counts at once instead of an empty list until the next cycle.
+    let failing = RoomsFailing::load(state_dir);
+    let schedule_time = runtime.schedule_time.as_deref().or_else(|| {
+        config
+            .schedule
+            .as_ref()
+            .map(|schedule| schedule.time.as_str())
+    });
+    let schedule_mode = runtime
+        .schedule_mode
+        .as_deref()
+        .unwrap_or(config.schedule_mode());
+    let heartbeat = Heartbeat {
+        state: if paused { "paused" } else { "running" },
+        heartbeat_at: now_kst_string(),
+        poll_interval_seconds: config.poll_interval_seconds,
+        started_at: runtime.started_at.as_deref(),
+        last_cycle_started: runtime.last_cycle_started.as_deref(),
+        last_cycle_finished: runtime.last_cycle_finished.as_deref(),
+        next_poll_at: runtime.next_poll_at.as_deref(),
+        next_run_at: runtime.next_run_at.as_deref(),
+        schedule_time,
+        schedule_timezone: runtime.schedule_timezone.as_deref().unwrap_or("Asia/Seoul"),
+        last_claimed_kst_date: runtime.last_claimed_kst_date.as_deref(),
+        schedule_due: runtime.schedule_due,
+        heartbeat_interval_seconds: 60,
+        interval_seconds: 60,
+        schedule: ScheduleHeartbeat {
+            mode: schedule_mode,
+            time: schedule_time,
+            timezone: runtime.schedule_timezone.as_deref().unwrap_or("Asia/Seoul"),
+            next_run_at: runtime.next_run_at.as_deref(),
+            last_claimed_kst_date: runtime.last_claimed_kst_date.as_deref(),
+            due: runtime.schedule_due,
+            heartbeat_interval_seconds: 60,
+            interval_seconds: runtime.schedule_interval_seconds,
+            running: runtime.cycle_in_progress,
+        },
+        rooms: &runtime.room_counts,
+        rooms_failing: failing
+            .rooms
+            .iter()
+            .filter(|(_, room)| room.count >= 1)
+            .map(|(slug, room)| RoomFailing {
+                slug,
+                count: room.count,
+            })
+            .collect(),
+        files_captured_last_cycle: runtime.files_captured_last_cycle,
+        truncated_last_cycle: runtime.truncated_last_cycle,
+        last_cycle_summary: runtime.last_cycle_summary.as_ref(),
+        kakao: KakaoHeartbeat {
+            ready: runtime.kakao_ready,
+            detail: runtime.kakao_detail.as_deref(),
+            driver: runtime.kakao_driver.as_deref(),
+        },
+        send_enabled: config.send.enabled,
+        sync_root: sync_root.display().to_string(),
+        sync_root_writable: runtime.sync_root_writable,
+        last_error: runtime.last_error.as_deref(),
+        error_tail: runtime.errors.iter().map(String::as_str).collect(),
+    };
+    let json = serde_json::to_string_pretty(&heartbeat)
+        .map_err(|err| format!("cannot serialize heartbeat: {err}"))?;
+    crate::atomic_file::write_atomic(&sync_root.join("status/relay.json"), json.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kakao::BlockerCause;
+
+    #[test]
+    fn pause_flag_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!is_paused(tmp.path()));
+        set_paused(tmp.path(), true).unwrap();
+        assert!(is_paused(tmp.path()));
+        set_paused(tmp.path(), false).unwrap();
+        assert!(!is_paused(tmp.path()));
+    }
+
+    #[test]
+    fn heartbeat_is_written_even_when_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_root = tmp.path().join("bus");
+        let state_dir = tmp.path().join("state");
+        let config = Config {
+            sync_root: sync_root.display().to_string(),
+            schedule: Some(crate::config::ScheduleConfig::default()),
+            ..Config::default()
+        };
+        ensure_bus_dirs(&sync_root).unwrap();
+        set_paused(&state_dir, true).unwrap();
+
+        write_heartbeat(&config, &state_dir, &RuntimeInfo::default()).unwrap();
+
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sync_root.join("status/relay.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["state"], "paused");
+        assert!(json["heartbeat_at"].is_string());
+        // The consumer needs the effective interval to compute staleness.
+        assert_eq!(json["poll_interval_seconds"], 300);
+        assert_eq!(json["schedule"]["time"], "03:00");
+        assert_eq!(json["schedule"]["mode"], "daily");
+        assert_eq!(json["schedule"]["timezone"], "Asia/Seoul");
+        assert_eq!(json["schedule"]["heartbeat_interval_seconds"], 60);
+        assert_eq!(
+            json["schedule"]["interval_seconds"],
+            serde_json::Value::Null
+        );
+        assert_eq!(json["heartbeat_interval_seconds"], 60);
+        assert_eq!(json["interval_seconds"], 60);
+    }
+
+    #[test]
+    fn legacy_heartbeat_preserves_interval_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_root = tmp.path().join("bus");
+        let state_dir = tmp.path().join("state");
+        let config = Config {
+            sync_root: sync_root.display().to_string(),
+            ..Config::default()
+        };
+        ensure_bus_dirs(&sync_root).unwrap();
+        write_heartbeat(
+            &config,
+            &state_dir,
+            &RuntimeInfo {
+                schedule_mode: Some("legacy_interval".to_string()),
+                schedule_interval_seconds: Some(300),
+                ..RuntimeInfo::default()
+            },
+        )
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sync_root.join("status/relay.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["schedule"]["mode"], "legacy_interval");
+        assert_eq!(json["schedule"]["time"], serde_json::Value::Null);
+        assert_eq!(json["poll_interval_seconds"], 300);
+        assert_eq!(json["interval_seconds"], 60);
+        assert_eq!(json["schedule"]["interval_seconds"], 300);
+    }
+
+    #[test]
+    fn only_exact_claim_markers_older_than_thirty_days_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let old = ["daily-claimed-2026-11-22", "daily-claimed-2025-01-01"];
+        let kept = [
+            "daily-claimed-2026-11-23", // exactly 30 days
+            "daily-claimed-2026-12-23",
+            "daily-claimed-2027-01-01",
+            "daily-claimed-2025-1-1",
+            "daily-claimed-2025-02-30",
+            "daily-claimed--0001-01-01",
+            "daily-claimed-+2025-01-01",
+            "daily-claimed-2025-01-01.recovery-backup",
+            "daily-claimed-2025-01-01 ",
+            "my-daily-claimed-2025-01-01",
+            DAILY_CLAIM_FILE,
+        ];
+        for name in old.iter().chain(&kept) {
+            fs::write(dir.join(name), "2025-01-01\n").unwrap();
+        }
+        fs::create_dir(dir.join("daily-claimed-2025-01-02")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join(DAILY_CLAIM_FILE),
+            dir.join("daily-claimed-2025-01-03"),
+        )
+        .unwrap();
+
+        assert_eq!(prune_daily_claims(dir, today), Ok(old.len()));
+
+        let mut left: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected: Vec<String> = kept.iter().map(|name| name.to_string()).collect();
+        expected.push("daily-claimed-2025-01-02".to_string());
+        expected.push("daily-claimed-2025-01-03".to_string());
+        expected.sort();
+        assert_eq!(left, expected);
+        assert_eq!(prune_daily_claims(dir, today), Ok(0));
+        assert_eq!(prune_daily_claims(&dir.join("missing"), today), Ok(0));
+    }
+
+    #[test]
+    fn daily_claim_is_persistent_and_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        // claimed_kst_date only reports today's claim, so the test must claim today.
+        let date = now_kst().date_naive();
+        assert_eq!(claimed_kst_date(tmp.path()), None);
+        set_paused(tmp.path(), true).unwrap();
+        assert!(!claim_daily_run(tmp.path(), date).unwrap());
+        assert_eq!(claimed_kst_date(tmp.path()), None);
+        set_paused(tmp.path(), false).unwrap();
+        assert!(claim_daily_run(tmp.path(), date).unwrap());
+        assert_eq!(claimed_kst_date(tmp.path()), Some(date));
+        assert!(!claim_daily_run(tmp.path(), date).unwrap());
+        assert!(!tmp
+            .path()
+            .join(format!("{DAILY_CLAIM_PREFIX}{date}"))
+            .to_string_lossy()
+            .is_empty());
+    }
+
+    #[test]
+    fn next_schedule_handles_before_exact_after_and_midnight() {
+        let date = NaiveDate::from_ymd_opt(2026, 8, 23).unwrap();
+        let before = kst().with_ymd_and_hms(2026, 8, 23, 2, 59, 59).unwrap();
+        let exact = kst().with_ymd_and_hms(2026, 8, 23, 3, 0, 0).unwrap();
+        let after = kst().with_ymd_and_hms(2026, 8, 23, 4, 0, 0).unwrap();
+        let midnight = kst().with_ymd_and_hms(2026, 8, 24, 0, 1, 0).unwrap();
+        assert_eq!(next_schedule_at(&before, 180, None), schedule_at(date, 180));
+        assert_eq!(next_schedule_at(&exact, 180, None), schedule_at(date, 180));
+        assert_eq!(next_schedule_at(&after, 180, None), schedule_at(date, 180));
+        assert_eq!(
+            next_schedule_at(&after, 180, Some(date)),
+            schedule_at(date.succ_opt().unwrap(), 180)
+        );
+        assert_eq!(
+            next_schedule_at(&midnight, 180, Some(date)),
+            schedule_at(date.succ_opt().unwrap(), 180)
+        );
+    }
+
+    #[test]
+    fn concurrent_daily_claim_has_one_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let date = now_kst().date_naive();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let state_dir = std::sync::Arc::new(tmp.path().to_path_buf());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = barrier.clone();
+            let state_dir = state_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                claim_daily_run(&state_dir, date).unwrap()
+            }));
+        }
+        let winners = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+        assert!(daily_claim_marker_path(tmp.path(), date).exists());
+    }
+
+    #[test]
+    fn legacy_claim_marker_remains_read_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let date = now_kst().date_naive();
+        fs::write(
+            tmp.path().join(DAILY_CLAIM_FILE),
+            format!("{}\n", date.format("%Y-%m-%d")),
+        )
+        .unwrap();
+        assert!(is_daily_claimed(tmp.path(), date));
+        assert!(!claim_daily_run(tmp.path(), date).unwrap());
+    }
+
+    #[test]
+    fn unclaim_only_removes_date_specific_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let date = now_kst().date_naive();
+        assert!(claim_daily_run(tmp.path(), date).unwrap());
+        assert!(unclaim_daily_run(tmp.path(), date));
+        assert!(!is_daily_claimed(tmp.path(), date));
+        fs::write(
+            tmp.path().join(DAILY_CLAIM_FILE),
+            format!("{}\n", date.format("%Y-%m-%d")),
+        )
+        .unwrap();
+        assert!(!unclaim_daily_run(tmp.path(), date));
+        assert!(is_daily_claimed(tmp.path(), date));
+    }
+
+    /// Nights in a row, once per night, escalated once; a manual
+    /// failure (`record` alone) never counts, even before the same night's
+    /// scheduled one, and a success starts over.
+    #[test]
+    fn a_room_escalates_once_after_three_failed_nights() {
+        let mut failing = RoomsFailing::default();
+        let now = now_kst();
+        let fail = |failing: &mut RoomsFailing, night: &str, scheduled: bool| {
+            let refused = Err((BlockerCause::SearchMiss, "missed".to_string()));
+            failing.record("garden-club", refused, night, &now);
+            scheduled
+                .then(|| failing.count_night("garden-club", night, &now))
+                .flatten()
+        };
+        assert_eq!(fail(&mut failing, "2026-12-01", true), None);
+        assert_eq!(fail(&mut failing, "2026-12-02", true), None);
+        failing.record("garden-club", Ok(1), "2026-12-03", &now);
+
+        assert_eq!(fail(&mut failing, "2026-12-04", false), None);
+        assert_eq!(failing.rooms["garden-club"].nights, Some(0));
+        assert_eq!(fail(&mut failing, "2026-12-04", true), None);
+        assert_eq!(fail(&mut failing, "2026-12-04", true), None);
+        assert_eq!(fail(&mut failing, "2026-12-05", true), None);
+        assert_eq!(fail(&mut failing, "2026-12-06", false), None);
+        assert_eq!(failing.rooms["garden-club"].nights, Some(2));
+        // The file carries the count and the flag over a restart.
+        let tmp = tempfile::tempdir().unwrap();
+        failing.save(tmp.path()).unwrap();
+        let mut failing = RoomsFailing::load(tmp.path());
+        assert_eq!(fail(&mut failing, "2026-12-06", true), Some(3));
+        failing.save(tmp.path()).unwrap();
+        let mut failing = RoomsFailing::load(tmp.path());
+        assert!(failing.rooms["garden-club"].escalated_at.is_some());
+        assert_eq!(fail(&mut failing, "2026-12-07", true), None);
+        assert_eq!(failing.rooms["garden-club"].nights, Some(4));
+        failing.record("garden-club", Ok(1), "2026-12-08", &now);
+        assert!(failing.rooms.is_empty());
+    }
+
+    /// A room that has been failing since before the night count is
+    /// escalated by its next failed night; an interval-mode count is not
+    /// nights.
+    #[test]
+    fn a_count_from_before_the_night_count_is_taken_over_in_daily_mode() {
+        for (cycle, expected) in [("2026-12-05", Some(24)), ("1800000000000000000", None)] {
+            let raw = format!(r#"{{"rooms":{{"garden-club":{{"count":23,"cycle":"{cycle}"}}}}}}"#);
+            let mut failing: RoomsFailing = serde_json::from_str(&raw).unwrap();
+            let refused = Err((BlockerCause::SearchMiss, "missed".to_string()));
+            failing.record("garden-club", refused, "2026-12-06", &now_kst());
+            assert_eq!(
+                failing.count_night("garden-club", "2026-12-06", &now_kst()),
+                expected
+            );
+        }
+    }
+
+    /// A room counts at most once per cycle id; a clean read resets it.
+    #[test]
+    fn rooms_failing_counts_a_room_once_per_cycle() {
+        let mut failing = RoomsFailing::default();
+        let now = now_kst();
+        let refused = || Err((BlockerCause::RefusedOther, "refused".to_string()));
+        for cycle in [
+            "2026-10-03",
+            "2026-10-03",
+            "2026-10-04",
+            "2026-10-04",
+            "2026-10-05",
+        ] {
+            failing.record("garden-club", refused(), cycle, &now);
+        }
+        assert_eq!(failing.rooms["garden-club"].count, 3);
+        failing.record("garden-club", Ok(0), "2026-10-05", &now);
+        assert!(failing.rooms.is_empty());
+        failing.record("garden-club", refused(), "2026-10-05", &now);
+        assert_eq!(failing.rooms["garden-club"].count, 1);
+    }
+
+    /// A blocker keeps its first sighting while the cause holds, starts
+    /// over on another cause, and a read without error moves it to
+    /// `resolved` with the messages read, kept 14 days and dropped when the
+    /// room fails again.
+    #[test]
+    fn a_blocker_lives_until_a_clean_read_resolves_it() {
+        let at = |day: u32, hour: u32| kst().with_ymd_and_hms(2026, 10, day, hour, 0, 0).unwrap();
+        let fail = |cause, detail: &str| Err((cause, detail.to_string()));
+        let mut failing = RoomsFailing::default();
+        failing.record(
+            "garden-club",
+            fail(BlockerCause::OpenWindowSharedTitle, "first"),
+            "2026-10-08",
+            &at(8, 3),
+        );
+        failing.record(
+            "garden-club",
+            fail(BlockerCause::OpenWindowSharedTitle, "second"),
+            "2026-10-09",
+            &at(9, 3),
+        );
+        let blocker = failing.rooms["garden-club"].blocker.clone().unwrap();
+        assert_eq!(blocker.cause, BlockerCause::OpenWindowSharedTitle);
+        assert_eq!(blocker.detail, "second");
+        assert_eq!(blocker.first_seen, "2026-10-08T03:00:00+09:00");
+        assert_eq!(blocker.last_seen, "2026-10-09T03:00:00+09:00");
+        assert_eq!(failing.rooms["garden-club"].count, 2);
+
+        failing.record(
+            "garden-club",
+            fail(BlockerCause::SeveralRows, "third"),
+            "2026-10-10",
+            &at(10, 3),
+        );
+        let blocker = failing.rooms["garden-club"].blocker.clone().unwrap();
+        assert_eq!(blocker.cause, BlockerCause::SeveralRows);
+        assert_eq!(blocker.first_seen, "2026-10-10T03:00:00+09:00");
+
+        failing.record("garden-club", Ok(30), "2026-10-10", &at(10, 9));
+        assert!(failing.rooms.is_empty());
+        assert_eq!(
+            failing.resolved["garden-club"],
+            Resolved {
+                cause: BlockerCause::SeveralRows,
+                blocked_since: "2026-10-10T03:00:00+09:00".to_string(),
+                resolved_at: "2026-10-10T09:00:00+09:00".to_string(),
+                read: 30,
+            }
+        );
+        // A clean read of a room never blocked records nothing.
+        failing.record("chess-circle", Ok(5), "2026-10-10", &at(10, 9));
+        assert_eq!(failing.resolved.len(), 1);
+
+        // Kept 14 days, then pruned by the next record.
+        failing.record("chess-circle", Ok(5), "2026-10-24", &at(24, 9));
+        assert_eq!(failing.resolved.len(), 1);
+        failing.record("chess-circle", Ok(5), "2026-10-24", &at(24, 10));
+        assert!(failing.resolved.is_empty());
+
+        // Failing again drops the room's earlier resolution.
+        failing.record(
+            "garden-club",
+            fail(BlockerCause::SearchMiss, "x"),
+            "a",
+            &at(24, 11),
+        );
+        failing.record("garden-club", Ok(1), "a", &at(24, 12));
+        failing.record(
+            "garden-club",
+            fail(BlockerCause::SearchMiss, "y"),
+            "b",
+            &at(25, 3),
+        );
+        assert!(failing.resolved.is_empty());
+    }
+
+    /// The file from before the blocker fields loads as it was and
+    /// saves without them, so readers of `rooms[slug].count/cycle` keep
+    /// working.
+    #[test]
+    fn a_rooms_failing_file_from_before_blockers_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = r#"{"rooms":{"ab-0a1b2c3d":{"count":1,"cycle":"2026-10-09"}}}"#;
+        fs::write(RoomsFailing::path(tmp.path()), old).unwrap();
+        let failing = RoomsFailing::load(tmp.path());
+        assert_eq!(failing.rooms["ab-0a1b2c3d"].count, 1);
+        assert_eq!(failing.rooms["ab-0a1b2c3d"].blocker, None);
+        failing.save(tmp.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(RoomsFailing::path(tmp.path())).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved,
+            serde_json::from_str::<serde_json::Value>(old).unwrap()
+        );
+    }
+
+    /// A cause or entry from a newer relay must not drop the file.
+    #[test]
+    fn a_rooms_failing_file_from_a_newer_relay_keeps_its_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = r#"{"rooms":{"a":{"count":3,"cycle":"c1","blocker":{"cause":"some_future_cause","detail":"d","first_seen":"x","last_seen":"y"}},"b":{"count":2,"cycle":"c2","blocker":{"cause":7}}},"resolved":{"a":{"cause":"search_miss"},"b":{"cause":"row_moved","blocked_since":"s","resolved_at":"r","read":1}}}"#;
+        fs::write(RoomsFailing::path(tmp.path()), raw).unwrap();
+        let failing = RoomsFailing::load(tmp.path());
+        let a = &failing.rooms["a"];
+        assert_eq!((a.count, a.cycle.as_str()), (3, "c1"));
+        assert_eq!(
+            a.blocker.as_ref().unwrap().cause,
+            BlockerCause::RefusedOther
+        );
+        assert_eq!(failing.rooms["b"].count, 2);
+        assert_eq!(failing.rooms["b"].blocker, None);
+        assert_eq!(failing.resolved.len(), 1);
+        assert!(failing.resolved.contains_key("b"));
+    }
+
+    #[test]
+    fn error_tail_is_capped() {
+        let mut runtime = RuntimeInfo::default();
+        for i in 0..(ERROR_TAIL_LEN + 10) {
+            runtime.push_error(format!("error {i}"));
+        }
+        assert_eq!(runtime.errors.len(), ERROR_TAIL_LEN);
+        assert!(runtime.last_error.unwrap().contains("error 59"));
+    }
+}

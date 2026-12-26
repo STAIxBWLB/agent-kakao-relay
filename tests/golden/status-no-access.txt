@@ -1,0 +1,7 @@
+ maru-kakao-relay Status
+  daemon not running, no heartbeat, /Users/me/bus
+
+▸ Attention (1)
+  ✗  No heartbeat yet: the daemon has not run with this sync root (LaunchAgent
+     plist cannot be checked).
+    →  Check that this account can read ~/Library/LaunchAgents

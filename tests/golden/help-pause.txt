@@ -1,0 +1,16 @@
+ maru-kakao-relay Help: pause
+
+▸ Usage
+  maru-kakao-relay pause
+
+▸ Description
+  Sets the pause flag. The daemon keeps running and reads the flag within a
+  second.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay pause

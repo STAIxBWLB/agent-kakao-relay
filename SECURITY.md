@@ -1,0 +1,30 @@
+# Security policy
+
+This project is in early development. Only the current `main` branch gets fixes. There are no releases yet.
+
+## Report a problem
+
+Use GitHub private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue for a vulnerability, and do not publish details before a fix is available.
+
+Say what you did, what happened, what an attacker gains, and which commit you used.
+
+**Never attach real KakaoTalk data**, in a private report either: no accessibility dumps, message files, logs, screenshots, room names, person names or tokens. Rebuild the case with invented names and text. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
+## What counts
+
+Examples of problems worth reporting:
+
+- a message sent to a room other than the requested one, or sent without `send_allowed`
+- a button pressed in KakaoTalk that the design does not allow
+- message text, names or tokens written to a place that this project does not document
+- a way for another web page, user or device to use the local controls
+
+## Known limits
+
+These are known and tracked. A new way to exploit them is still worth a private report.
+
+- The web UI has no token by default. Any program or user on the same Mac that can reach its port can use it ([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)).
+- `ui.bind` accepts an address that is not loopback. The UI speaks plain HTTP. Do not expose it to a network.
+- Collected messages are plain files. Anyone who can read the data folder, or a synced copy of it, can read the messages.
+- Whoever can write to `outbox/pending/` in the data folder can ask the relay to send, when `send.enabled` is true, to the rooms that have `send_allowed: true`.
+- The Accessibility permission lets the relay and the driver control other apps on the Mac. Grant it only to binaries that you built or trust.

@@ -1,0 +1,29 @@
+<ESC>[1;34m maru-kakao-relay Status<ESC>[0m
+  <ESC>[90mrunning, heartbeat 12s ago, /Users/me/bus<ESC>[0m
+
+<ESC>[1;35m▸ Attention<ESC>[0m<ESC>[90m (8)<ESC>[0m
+  <ESC>[1;31m✗ <ESC>[0m The relay cannot write to the sync root.
+    <ESC>[36m→ <ESC>[0m Check that this account can write to the sync root and that the disk has
+       free space, or set sync_root in the config to another folder
+  <ESC>[1;31m✗ <ESC>[0m KakaoTalk is not ready: KakaoTalk shows its login form
+    <ESC>[36m→ <ESC>[0m Log in to KakaoTalk on this Mac
+  <ESC>[1;31m✗ <ESC>[0m room-a: not read for 3 cycles in a row
+    <ESC>[36m→ <ESC>[0m See the detail in ~/.maru-kakao-relay/state/rooms-failing.json
+  <ESC>[1;33m⚠ <ESC>[0m room-b: an error in the last cycle
+    <ESC>[36m→  maru-kakao-relay status --json<ESC>[0m
+  <ESC>[1;33m⚠ <ESC>[0m room-b: the last read may miss older messages
+    <ESC>[36m→ <ESC>[0m Read them in KakaoTalk
+  <ESC>[1;33m⚠ <ESC>[0m 2 files wait for an answer in KakaoTalk.
+    <ESC>[36m→ <ESC>[0m Answer the save dialog in KakaoTalk
+  <ESC>[1;33m⚠ <ESC>[0m 1 file has not arrived after a Save press that timed out.
+    <ESC>[36m→ <ESC>[0m Answer the save dialog if KakaoTalk shows one; otherwise download the
+       file there by hand
+  <ESC>[1;33m⚠ <ESC>[0m Last error, 5h10m ago: the driver timed out
+
+<ESC>[1;35m▸ Collection<ESC>[0m
+  <ESC>[34mState:<ESC>[0m       running
+  <ESC>[34mLast cycle:<ESC>[0m  finished 5h3m ago
+  <ESC>[34mNext run:<ESC>[0m    in 18h44m
+  <ESC>[34mRooms:<ESC>[0m       0 read, 1 with news, 2 failed, 1 truncated
+  <ESC>[34mFiles:<ESC>[0m       1 captured in the last cycle
+  <ESC>[34mSend:<ESC>[0m        disabled

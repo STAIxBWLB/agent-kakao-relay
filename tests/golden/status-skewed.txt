@@ -1,0 +1,10 @@
+ maru-kakao-relay Status
+  running, heartbeat in 1m, /Users/me/bus
+
+▸ Collection
+  State:       running
+  Last cycle:  finished 5h2m ago
+  Next run:    in 18h46m
+  Rooms:       2 read, 1 with news, 0 failed, 0 truncated
+  Files:       1 captured in the last cycle
+  Send:        disabled

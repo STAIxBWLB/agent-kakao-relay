@@ -1,0 +1,17 @@
+ maru-kakao-relay Help: rooms
+
+▸ Usage
+  maru-kakao-relay rooms add TITLE | disable TITLE | rename OLD NEW
+
+▸ Description
+  Quote titles that contain spaces. Add and rename validate the exact title in
+  KakaoTalk. Disable stops collection and retains history. Rename keeps the
+  original slug.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay rooms rename "Old title" "New title"

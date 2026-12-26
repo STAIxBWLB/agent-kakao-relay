@@ -1,0 +1,105 @@
+//! Write-temp-then-rename file publishing.
+//!
+//! Same-directory tempfile, flush + fsync, atomic persist.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// Atomically replace `path` with `content` (tempfile in the same directory,
+/// then rename). Parent directories are created as needed.
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_with_create_mode(path, content, 0o666)
+}
+
+/// Atomically replace a potentially sensitive file. Existing permissions are
+/// preserved; a newly created file is owner-readable/writable on Unix.
+pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_atomic_with_create_mode(path, content, 0o600)
+}
+
+fn write_atomic_with_create_mode(
+    path: &Path,
+    content: &[u8],
+    create_mode: u32,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("cannot determine parent directory for {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let prefix = format!(".{file_name}.relay-tmp-");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix);
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(create_mode));
+    #[cfg(not(unix))]
+    let _ = create_mode;
+    let mut temp = builder
+        .tempfile_in(parent)
+        .map_err(|err| format!("cannot create temporary file: {err}"))?;
+    temp.write_all(content)
+        .map_err(|err| format!("cannot write temporary file: {err}"))?;
+    if let Ok(metadata) = fs::metadata(path) {
+        temp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|err| format!("cannot preserve {} permissions: {err}", path.display()))?;
+    }
+    temp.as_file()
+        .sync_all()
+        .map_err(|err| format!("cannot sync temporary file: {err}"))?;
+    temp.persist(path).map(|_| ()).map_err(|err| {
+        format!(
+            "cannot atomically replace {}: {}",
+            path.display(),
+            err.error
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn replaces_existing_file_without_leaving_a_temp_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("note.md");
+        fs::write(&path, "old").unwrap();
+
+        write_atomic(&path, b"new").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn creates_missing_parent_directories() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a/b/c.json");
+
+        write_atomic(&path, b"{}").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_create_uses_owner_only_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.yaml");
+
+        write_atomic_private(&path, b"token: x").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

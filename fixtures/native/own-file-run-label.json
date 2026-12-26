@@ -1,0 +1,57 @@
+{
+  "chat": "Sora Kim",
+  "fetched_at": "2026-10-03T07:50:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 372, "w": 760, "h": 36}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 372, "w": 760, "h": 36}},
+      {"role": "AXStaticText", "value": "4:40 PM", "frame": {"x": 498, "y": 393, "w": 45, "h": 16}},
+      {"role": "AXImage", "frame": {"x": 547, "y": 377, "w": 227, "h": 31}},
+      {"role": "AXTextArea", "value": "The watering run already used 85% of the tank.", "frame": {"x": 552, "y": 385, "w": 214, "h": 16}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 408, "w": 760, "h": 65}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 408, "w": 760, "h": 65}},
+      {"role": "AXButton", "title": "Profile", "frame": {"x": 34, "y": 418, "w": 36, "h": 36}},
+      {"role": "AXStaticText", "value": "Sora Kim", "frame": {"x": 79, "y": 417, "w": 68.5, "h": 18}},
+      {"role": "AXImage", "frame": {"x": 76, "y": 442, "w": 218, "h": 31}},
+      {"role": "AXTextArea", "value": "Asking what happens when it runs dry.", "frame": {"x": 84, "y": 450, "w": 205, "h": 16}}
+    ]},
+    {"index": 2, "frame": {"h": 36, "w": 760, "x": 24, "y": 473}, "items": [
+      {"frame": {"h": 36, "w": 760, "x": 24, "y": 473}, "role": "AXCell"},
+      {"frame": {"h": 16, "w": 45.5, "x": 262, "y": 494}, "role": "AXStaticText", "value": "4:48 PM"},
+      {"frame": {"h": 31, "w": 182, "x": 76, "y": 478}, "role": "AXImage"},
+      {"frame": {"h": 16, "w": 169, "x": 84, "y": 486}, "role": "AXTextArea", "value": "Here is the reply."}
+    ]},
+    {"index": 3, "frame": {"x": 24, "y": 509, "w": 760, "h": 128}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 509, "w": 760, "h": 128}},
+      {"role": "AXButton", "title": "Share", "frame": {"x": 491, "y": 562.5, "w": 31, "h": 31}},
+      {"role": "AXStaticText", "value": "survey-notes-draft.pdf", "frame": {"x": 550, "y": 531, "w": 159, "h": 34}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 550, "y": 571, "w": 106.5, "h": 17}},
+      {"role": "AXStaticText", "value": "Size: 371.6KB", "frame": {"x": 550, "y": 588, "w": 73.5, "h": 17}},
+      {"role": "AXStaticText", "value": "· ", "frame": {"x": 582.5, "y": 610.5, "w": 9, "h": 17}},
+      {"role": "AXButton", "title": "Save", "frame": {"x": 550, "y": 610, "w": 33.5, "h": 18}},
+      {"role": "AXButton", "title": "Save As", "frame": {"x": 590.5, "y": 610, "w": 51, "h": 18}}
+    ]},
+    {"index": 4, "frame": {"x": 24, "y": 637, "w": 760, "h": 155}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 637, "w": 760, "h": 155}},
+      {"role": "AXButton", "title": "Share", "frame": {"x": 491, "y": 701.5, "w": 31, "h": 31}},
+      {"role": "AXStaticText", "value": "survey-data-appendix.xlsx", "frame": {"x": 550, "y": 654, "w": 160, "h": 66}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 550, "y": 726, "w": 106.5, "h": 17}},
+      {"role": "AXStaticText", "value": "Size: 875.8KB", "frame": {"x": 550, "y": 743, "w": 75, "h": 17}},
+      {"role": "AXStaticText", "value": "· ", "frame": {"x": 582.5, "y": 765.5, "w": 9, "h": 17}},
+      {"role": "AXButton", "title": "Save", "frame": {"x": 550, "y": 765, "w": 33.5, "h": 18}},
+      {"role": "AXButton", "title": "Save As", "frame": {"x": 590.5, "y": 765, "w": 51, "h": 18}}
+    ]},
+    {"index": 5, "frame": {"x": 24, "y": 792, "w": 760, "h": 36}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 792, "w": 760, "h": 36}},
+      {"role": "AXStaticText", "value": "4:51 PM", "frame": {"x": 631.5, "y": 813, "w": 43.5, "h": 16}},
+      {"role": "AXImage", "frame": {"x": 679, "y": 797, "w": 95, "h": 31}},
+      {"role": "AXTextArea", "value": "Same bucket both times.", "frame": {"x": 684, "y": 805, "w": 82, "h": 16}}
+    ]},
+    {"index": 6, "frame": {"x": 24, "y": 834, "w": 760, "h": 36}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 834, "w": 760, "h": 36}},
+      {"role": "AXImage", "frame": {"x": 679, "y": 838, "w": 95, "h": 31}},
+      {"role": "AXTextArea", "value": "Tell me which one opens.", "frame": {"x": 684, "y": 846, "w": 110, "h": 16}}
+    ]}
+  ]
+}

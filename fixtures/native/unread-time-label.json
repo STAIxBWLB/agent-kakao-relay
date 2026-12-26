@@ -1,0 +1,28 @@
+{
+  "chat": "Sample Ops Group",
+  "fetched_at": "2026-10-03T07:00:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 64}, "items": [
+      {"role": "AXStaticText", "value": "Nari Cho", "frame": {"x": 80, "y": 400, "w": 80, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 32, "y": 400, "w": 36, "h": 36}},
+      {"role": "AXTextArea", "value": "Sending the budget sheet now.", "frame": {"x": 80, "y": 420, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "3:50\u202fPM", "frame": {"x": 330, "y": 450, "w": 60, "h": 14}}
+    ]},
+    {"index": 1, "frame": {"x": 80, "y": 470, "w": 420, "h": 96}, "items": [
+      {"role": "AXStaticText", "value": "2\n3:55\u202fPM", "frame": {"x": 330, "y": 530, "w": 60, "h": 28}},
+      {"role": "AXStaticText", "value": "budget-2026.xlsx", "frame": {"x": 120, "y": 474, "w": 220, "h": 18}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 120, "y": 496, "w": 160, "h": 14}},
+      {"role": "AXStaticText", "value": "Size: 2.0MB", "frame": {"x": 120, "y": 514, "w": 90, "h": 14}},
+      {"role": "AXButton", "title": "Save", "frame": {"x": 380, "y": 510, "w": 48, "h": 24}},
+      {"role": "AXButton", "title": "Save As", "frame": {"x": 432, "y": 510, "w": 64, "h": 24}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 572, "w": 760, "h": 48}, "items": [
+      {"role": "AXStaticText", "value": "1\n3:56\u202fPM", "frame": {"x": 446, "y": 590, "w": 66, "h": 28}},
+      {"role": "AXTextArea", "value": "Got it, thanks.", "frame": {"x": 520, "y": 572, "w": 240, "h": 40}}
+    ]},
+    {"index": 3, "frame": {"x": 24, "y": 620, "w": 760, "h": 48}, "items": [
+      {"role": "AXTextArea", "value": "No label of its own.", "frame": {"x": 520, "y": 620, "w": 240, "h": 40}}
+    ]}
+  ]
+}

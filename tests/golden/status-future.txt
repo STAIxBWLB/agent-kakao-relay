@@ -1,0 +1,16 @@
+ maru-kakao-relay Status
+  daemon state unknown, heartbeat in 3h, /Users/me/bus
+
+▸ Attention (1)
+  ✗  The heartbeat is dated 3h from now.
+    →  Check this Mac's clock, then run status again in a minute, when a running
+       daemon has written a new heartbeat. If nothing changes, move
+       status/relay.json out of the sync root and run status again
+
+▸ Collection
+  State:       daemon state unknown
+  Last cycle:  finished 2h3m ago
+  Next run:    in 21h45m
+  Rooms:       2 read, 1 with news, 0 failed, 0 truncated
+  Files:       1 captured in the last cycle
+  Send:        disabled

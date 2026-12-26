@@ -1,0 +1,573 @@
+{
+ "chat": "Sample Long Notes",
+ "fetched_at": "2026-11-22T08:13:00.000Z",
+ "rows_sha256": "00a304225bf3e292aeb3360db0f226c97452c042c4cb491c36e343d4408289ce",
+ "transcript": {
+  "h": 692,
+  "w": 760,
+  "x": 1032,
+  "y": 199
+ },
+ "rows": [
+  {
+   "index": 0,
+   "frame": {
+    "h": 252,
+    "w": 743,
+    "x": 1032,
+    "y": -6971
+   },
+   "items": [
+    {
+     "frame": {
+      "h": 252,
+      "w": 743,
+      "x": 1032,
+      "y": -6971
+     },
+     "role": "AXCell"
+    },
+    {
+     "description": "Profile",
+     "frame": {
+      "h": 36,
+      "w": 36,
+      "x": 1042,
+      "y": -6961
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 30,
+      "w": 50,
+      "x": 1702,
+      "y": -6748
+     },
+     "help": "11/22/26",
+     "role": "AXStaticText",
+     "value": "3\n12:50 PM"
+    },
+    {
+     "description": "Share",
+     "frame": {
+      "h": 31,
+      "w": 31,
+      "x": 1717,
+      "y": -6843.5
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 18,
+      "w": 36,
+      "x": 1087,
+      "y": -6962
+     },
+     "role": "AXStaticText",
+     "value": "Minji Han"
+    },
+    {
+     "frame": {
+      "h": 218,
+      "w": 614,
+      "x": 1084,
+      "y": -6937
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 176,
+      "w": 601,
+      "x": 1092,
+      "y": -6929
+     },
+     "role": "AXTextArea",
+     "value": "Workshop plan for the spring term. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Workshop plan for the spring term. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Workshop plan for the spring term. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Workshop plan for…"
+    },
+    {
+     "frame": {
+      "h": 35,
+      "w": 613,
+      "x": 1086,
+      "y": -6753
+     },
+     "role": "AXButton"
+    }
+   ]
+  },
+  {
+   "index": 1,
+   "frame": {
+    "h": 281,
+    "w": 743,
+    "x": 1032,
+    "y": -6719
+   },
+   "items": [
+    {
+     "frame": {
+      "h": 281,
+      "w": 743,
+      "x": 1032,
+      "y": -6719
+     },
+     "role": "AXCell"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1127.1669921875,
+      "y": -6464
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1153.1669921875,
+      "y": -6464
+     },
+     "role": "AXButton"
+    },
+    {
+     "description": "Profile",
+     "frame": {
+      "h": 36,
+      "w": 36,
+      "x": 1042,
+      "y": -6709
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 30,
+      "w": 48,
+      "x": 1704,
+      "y": -6496
+     },
+     "help": "11/22/26",
+     "role": "AXStaticText",
+     "value": "2\n12:51 PM"
+    },
+    {
+     "description": "Share",
+     "frame": {
+      "h": 31,
+      "w": 31,
+      "x": 1719,
+      "y": -6591.5
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 18,
+      "w": 36,
+      "x": 1087,
+      "y": -6710
+     },
+     "role": "AXStaticText",
+     "value": "Sora Lim"
+    },
+    {
+     "frame": {
+      "h": 218,
+      "w": 616,
+      "x": 1084,
+      "y": -6685
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 176,
+      "w": 603,
+      "x": 1092,
+      "y": -6677
+     },
+     "role": "AXTextArea",
+     "value": "Notes from the planning call. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Notes from the planning call. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Notes from the planning call. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Notes from the planning call. Th…"
+    },
+    {
+     "frame": {
+      "h": 35,
+      "w": 615,
+      "x": 1086,
+      "y": -6501
+     },
+     "role": "AXButton"
+    }
+   ]
+  },
+  {
+   "index": 2,
+   "frame": {
+    "h": 94,
+    "w": 743,
+    "x": 1032,
+    "y": -5834
+   },
+   "items": [
+    {
+     "frame": {
+      "h": 94,
+      "w": 743,
+      "x": 1032,
+      "y": -5834
+     },
+     "role": "AXCell"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1168.333984375,
+      "y": -5766
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1194.333984375,
+      "y": -5766
+     },
+     "role": "AXButton"
+    },
+    {
+     "description": "Profile",
+     "frame": {
+      "h": 36,
+      "w": 36,
+      "x": 1042,
+      "y": -5824
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 30,
+      "w": 43,
+      "x": 1695,
+      "y": -5798
+     },
+     "help": "11/22/26",
+     "role": "AXStaticText",
+     "value": "1\n1:03 PM"
+    },
+    {
+     "frame": {
+      "h": 18,
+      "w": 36,
+      "x": 1087,
+      "y": -5825
+     },
+     "role": "AXStaticText",
+     "value": "Jun Park"
+    },
+    {
+     "frame": {
+      "h": 31,
+      "w": 607,
+      "x": 1084,
+      "y": -5800
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 16,
+      "w": 594,
+      "x": 1092,
+      "y": -5792
+     },
+     "role": "AXTextArea",
+     "value": "Short reply under a message that has two reaction buttons."
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "frame": {
+    "h": 352,
+    "w": 743,
+    "x": 1032,
+    "y": -2271
+   },
+   "items": [
+    {
+     "frame": {
+      "h": 352,
+      "w": 743,
+      "x": 1032,
+      "y": -2271
+     },
+     "role": "AXCell"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1168.333984375,
+      "y": -1945
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 24,
+      "w": 24,
+      "x": 1194.333984375,
+      "y": -1945
+     },
+     "role": "AXButton"
+    },
+    {
+     "description": "Profile",
+     "frame": {
+      "h": 36,
+      "w": 36,
+      "x": 1042,
+      "y": -2261
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 16,
+      "w": 16.5,
+      "x": 1301,
+      "y": -1963
+     },
+     "help": "11/22/26",
+     "role": "AXStaticText",
+     "value": "1"
+    },
+    {
+     "description": "Share",
+     "frame": {
+      "h": 31,
+      "w": 31,
+      "x": 1316,
+      "y": -2108
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 18,
+      "w": 85.5,
+      "x": 1087,
+      "y": -2262
+     },
+     "role": "AXStaticText",
+     "value": "Sora Lim"
+    },
+    {
+     "frame": {
+      "h": 291,
+      "w": 212,
+      "x": 1086,
+      "y": -2238
+     },
+     "role": "AXButton",
+     "title": "Button"
+    },
+    {
+     "frame": {
+      "h": 259,
+      "w": 212,
+      "x": 1086,
+      "y": -2238
+     },
+     "role": "AXButton",
+     "title": "Button"
+    },
+    {
+     "frame": {
+      "h": 142,
+      "w": 212,
+      "x": 1086,
+      "y": -2238
+     },
+     "role": "AXButton",
+     "title": "Button"
+    },
+    {
+     "frame": {
+      "h": 142,
+      "w": 212,
+      "x": 1086,
+      "y": -2238
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 30,
+      "w": 190,
+      "x": 1097,
+      "y": -2087
+     },
+     "role": "AXTextArea",
+     "value": "Spring workshop venue and schedule announced for all…"
+    },
+    {
+     "frame": {
+      "h": 15,
+      "w": 190,
+      "x": 1097,
+      "y": -2051
+     },
+     "role": "AXTextArea",
+     "value": "example.org"
+    },
+    {
+     "frame": {
+      "h": 38,
+      "w": 210,
+      "x": 1087,
+      "y": -2027
+     },
+     "role": "AXButton",
+     "title": "Button"
+    },
+    {
+     "frame": {
+      "h": 34,
+      "w": 212,
+      "x": 1086,
+      "y": -1981
+     },
+     "role": "AXButton",
+     "title": "Button"
+    },
+    {
+     "frame": {
+      "h": 17,
+      "w": 17,
+      "x": 1096,
+      "y": -1973
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 17,
+      "w": 80,
+      "x": 1118,
+      "y": -1973
+     },
+     "role": "AXStaticText",
+     "value": "Example"
+    },
+    {
+     "frame": {
+      "h": 34,
+      "w": 74,
+      "x": 1214,
+      "y": -1981
+     },
+     "role": "AXButton",
+     "title": "Preferences"
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "frame": {
+    "h": 396,
+    "w": 743,
+    "x": 1032,
+    "y": -1221
+   },
+   "items": [
+    {
+     "frame": {
+      "h": 396,
+      "w": 743,
+      "x": 1032,
+      "y": -1221
+     },
+     "role": "AXCell"
+    },
+    {
+     "description": "Profile",
+     "frame": {
+      "h": 36,
+      "w": 36,
+      "x": 1042,
+      "y": -1211
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 30,
+      "w": 45,
+      "x": 1700,
+      "y": -854
+     },
+     "help": "11/22/26",
+     "role": "AXStaticText",
+     "value": "1\n4:42 PM"
+    },
+    {
+     "description": "Share",
+     "frame": {
+      "h": 31,
+      "w": 31,
+      "x": 1715,
+      "y": -1021.5
+     },
+     "role": "AXButton"
+    },
+    {
+     "frame": {
+      "h": 18,
+      "w": 85.5,
+      "x": 1087,
+      "y": -1212
+     },
+     "role": "AXStaticText",
+     "value": "Jun Park"
+    },
+    {
+     "frame": {
+      "h": 362,
+      "w": 612,
+      "x": 1084,
+      "y": -1187
+     },
+     "role": "AXImage"
+    },
+    {
+     "frame": {
+      "h": 320,
+      "w": 599,
+      "x": 1092,
+      "y": -1179
+     },
+     "role": "AXTextArea",
+     "value": "Exactly five hundred characters. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Exactly five hundred characters. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Exactly five hundred characters. The draft covers the venue, the budget, the reading list and the volunteer roster; comments go in the shared sheet by Friday. Exactly five hundred ch"
+    },
+    {
+     "frame": {
+      "h": 35,
+      "w": 611,
+      "x": 1086,
+      "y": -859
+     },
+     "role": "AXButton"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+{
+  "chat": "샘플 사진방",
+  "fetched_at": "2026-09-11T04:10:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 300}, "items": [
+      {"role": "AXStaticText", "value": "이하늬", "frame": {"x": 80, "y": 400, "w": 60, "h": 16}},
+      {"role": "AXImage", "description": "profile", "frame": {"x": 32, "y": 400, "w": 64, "h": 64}},
+      {"role": "AXImage", "description": "photo", "frame": {"x": 90, "y": 424, "w": 320, "h": 240}},
+      {"role": "AXTextArea", "value": "여기 사진이요", "frame": {"x": 80, "y": 668, "w": 240, "h": 24}},
+      {"role": "AXStaticText", "value": "오후 1:10", "frame": {"x": 330, "y": 678, "w": 66, "h": 14}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 706, "w": 760, "h": 340}, "items": [
+      {"role": "AXImage", "description": "photo", "frame": {"x": 300, "y": 710, "w": 480, "h": 320}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 1050, "w": 760, "h": 48}, "items": [
+      {"role": "AXStaticText", "value": "오후 1:12", "frame": {"x": 446, "y": 1080, "w": 66, "h": 14}},
+      {"role": "AXTextArea", "value": "잘 받았습니다", "frame": {"x": 520, "y": 1050, "w": 240, "h": 40}}
+    ]}
+  ]
+}

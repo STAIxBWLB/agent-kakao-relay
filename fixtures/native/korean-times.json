@@ -1,0 +1,26 @@
+{
+  "chat": "샘플 스터디방",
+  "fetched_at": "2026-09-11T02:00:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 28}, "items": [
+      {"role": "AXTextArea", "value": "9월 4일 금요일", "frame": {"x": 340, "y": 400, "w": 128, "h": 20}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 436, "w": 760, "h": 64}, "items": [
+      {"role": "AXStaticText", "value": "박마루", "frame": {"x": 80, "y": 436, "w": 60, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 32, "y": 436, "w": 36, "h": 36}},
+      {"role": "AXTextArea", "value": "오늘 산책 시간표를 다시 봐 주세요.", "frame": {"x": 80, "y": 456, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "오전 9:05", "frame": {"x": 330, "y": 486, "w": 66, "h": 14}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 506, "w": 760, "h": 48}, "items": [
+      {"role": "AXStaticText", "value": "오후 2:27", "frame": {"x": 446, "y": 536, "w": 66, "h": 14}},
+      {"role": "AXTextArea", "value": "네, 잘 읽었습니다.", "frame": {"x": 520, "y": 506, "w": 240, "h": 40}}
+    ]},
+    {"index": 3, "frame": {"x": 24, "y": 562, "w": 760, "h": 64}, "items": [
+      {"role": "AXStaticText", "value": "박마루", "frame": {"x": 80, "y": 562, "w": 60, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 32, "y": 562, "w": 36, "h": 36}},
+      {"role": "AXTextArea", "value": "고맙습니다.", "frame": {"x": 80, "y": 582, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "오후 2:30", "frame": {"x": 330, "y": 612, "w": 66, "h": 14}}
+    ]}
+  ]
+}

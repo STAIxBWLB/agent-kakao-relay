@@ -1,0 +1,1156 @@
+// The decisions the driver takes before any input, as pure functions over
+// plain snapshots. The AX shell in
+// Sources/maru-kakao-driver reads the snapshots and acts on the answer;
+// nothing here touches the accessibility API, so `swift test` covers it.
+
+import CryptoKit
+import Foundation
+
+/// KakaoTalk reports Korean titles in either normalization form and the relay
+/// hands us NFC; compare after normalizing both sides or every Korean room
+/// title misses.
+public func nfc(_ value: String) -> String { value.precomposedStringWithCanonicalMapping }
+
+/// A title as the relay compares it: whitespace runs collapsed to one space
+/// and trimmed (`native::normalize_ws`), then NFC.
+public func normalizedTitle(_ text: String) -> String {
+    nfc(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+}
+
+/// A bubble's or row's unread count (`kakao::is_unread_count`): trimmed,
+/// non-empty, ASCII digits only.
+public func isUnreadCount(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return !trimmed.isEmpty && trimmed.unicodeScalars.allSatisfy { ("0"..."9").contains($0) }
+}
+
+private let dayLabels: Set<String> = [
+    "today", "yesterday", "오늘", "어제", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일",
+    "일요일", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+]
+private let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// `rooms::looks_like_timestamp_or_date`, ported as is: a chat-list date or
+/// time label, never a room title.
+public func looksLikeTimestampOrDate(_ text: String) -> Bool {
+    var lowered = String.UnicodeScalarView()
+    for scalar in text.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars {
+        lowered.append(("A"..."Z").contains(scalar) ? UnicodeScalar(scalar.value + 32)! : scalar)
+    }
+    let value = String(lowered)
+    if value.isEmpty || dayLabels.contains(value) { return true }
+    // Rust's `trim_matches(|c| !c.is_ascii_digit()).parse::<u32>()`.
+    func number(_ part: Substring) -> UInt32? {
+        let scalars = Array(part.unicodeScalars)
+        let digit: (Unicode.Scalar) -> Bool = { ("0"..."9").contains($0) }
+        guard let first = scalars.firstIndex(where: digit), let last = scalars.lastIndex(where: digit)
+        else { return nil }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: scalars[first...last])
+        return UInt32(String(kept))
+    }
+    func clock(_ token: Substring) -> Bool {
+        guard let colon = token.firstIndex(of: ":") else { return false }
+        let hour = number(token[..<colon]), minute = number(token[token.index(after: colon)...])
+        return (hour.map { $0 <= 23 } ?? false) && (minute.map { $0 <= 59 } ?? false)
+    }
+    let words = value.split(whereSeparator: \.isWhitespace)
+    let marker = ["am", "pm", "오전", "오후"].contains { value.contains($0) }
+    if words.contains(where: clock) && (marker || words.count <= 2) { return true }
+    if let first = words.first, months.contains(where: { first.hasPrefix($0) }), words.count > 1,
+        number(words[1]) != nil
+    {
+        return true
+    }
+    for separator: Character in ["-", ".", "/"] {
+        let parts = value.split(separator: separator, omittingEmptySubsequences: false)
+        if parts.count == 3 && parts.allSatisfy({ !$0.isEmpty && UInt32($0) != nil }) { return true }
+    }
+    return value.contains("월") && value.contains("일")
+        && value.unicodeScalars.contains { ("0"..."9").contains($0) }
+}
+
+/// Whether a chat-list row's static text is its title (`native::row_title`):
+/// not blank, not an unread count, not a date label.
+public func isRowTitle(_ text: String) -> Bool {
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isUnreadCount(text)
+        && !looksLikeTimestampOrDate(text)
+}
+
+/// One chat-list row as `open` read it: its title, no title at all (a row of
+/// only count and date labels), or a read that failed (an AX call that
+/// errored or timed out), which may hide anything, a same-titled twin too.
+public enum RowRead: Equatable {
+    case title(String)
+    case untitled
+    case unreadable
+
+    public var title: String? {
+        if case .title(let text) = self { return text }
+        return nil
+    }
+}
+
+/// Indices of the chat-list rows titled exactly `title` (normalized as the
+/// relay does). A row that only contains the title, or carries it in a later
+/// text such as its preview, is not one; an unreadable row (nil) is not one.
+public func exactTitleRows(_ rowTitles: [String?], title: String) -> [Int] {
+    let wanted = normalizedTitle(title)
+    return rowTitles.indices.filter { rowTitles[$0].map(normalizedTitle) == wanted }
+}
+
+/// What `open` does once the chat list is scanned.
+/// A chat-list room's kind: 1:1 (`direct`) or `group`.
+public enum RowKind: String { case direct, group }
+
+/// A chat-list row's kind, as a full chat-list dump shows it: a group row's first static text after the title, in reading
+/// order, is its member count, digits only (never `300+`); a 1:1 row's is
+/// the date label, and any unread count follows the date, so it is never
+/// first. Position plays no part: a long title pushes the member count far
+/// right. `labels` are the row's static texts in reading order; nil when
+/// the row has no title.
+public func rowKind(_ labels: [String]) -> RowKind? {
+    guard let title = labels.firstIndex(where: isRowTitle) else { return nil }
+    let next = labels.dropFirst(title + 1).first
+    return next.map(isUnreadCount) == true ? .group : .direct
+}
+
+/// Whether the main window is on the Chats tab: its own static texts carry
+/// the tab label (`kakao_window::on_chats_tab`). On another tab a 1:1 title
+/// can match a friend row.
+public func onChatsTab(_ mainLabels: [String]) -> Bool {
+    mainLabels.contains { $0 == "Chats" || $0 == "채팅" }
+}
+
+/// What `open` does once the chat list is scanned.
+public enum OpenPlan: Equatable {
+    /// Not exactly one row to act on (several rows, a row whose kind cannot
+    /// be read, or an open window that may belong to a same-titled room):
+    /// refuse with this reason.
+    case ambiguous(String)
+    /// No row carries the title (and kind): refuse too (exactly one
+    /// row or nothing).
+    case searchMiss
+    /// A window with the title is already open: adopt it, no input.
+    case existing
+    /// Open the room through this row (`list_select`).
+    case listSelect(row: Int)
+}
+
+/// The strategy order: `existing` before `list_select`, and either one only
+/// after the ambiguity check over every scanned row has passed. Without a
+/// `kind`, exactly one row may carry the title. With one, only rows of that
+/// title and kind count (a row whose kind cannot be read counts as a
+/// possible match, never as the target), and a window with the title is not
+/// adopted while another row shares the title: it may be that room's. A row
+/// still unreadable (the caller reads each one twice) refuses: it may be a
+/// twin. `rowKinds` is aligned with `rows`; only title matches need one.
+public func planOpen(
+    rows: [RowRead], rowKinds: [RowKind?] = [], title: String, kind: RowKind? = nil,
+    windowPresent: Bool
+) -> OpenPlan {
+    let titled = exactTitleRows(rows.map(\.title), title: title)
+    let kindOf = { (row: Int) -> RowKind? in row < rowKinds.count ? rowKinds[row] : nil }
+    let candidates = candidateRows(rows, rowKinds: rowKinds, title: title, kind: kind)
+    let named = "'\(normalizedTitle(title))'" + (kind.map { " (\($0.rawValue))" } ?? "")
+    if candidates.count > 1 {
+        return .ambiguous("\(candidates.count) chat-list rows are titled \(named)")
+    }
+    let unreadable = rows.filter { $0 == .unreadable }.count
+    if unreadable > 0 { return .ambiguous("\(unreadable) chat-list rows could not be read") }
+    guard let row = candidates.first else { return .searchMiss }
+    if let kind, kindOf(row) != kind {
+        return .ambiguous("the kind of the chat-list row titled \(named) cannot be read")
+    }
+    if windowPresent && titled.count > 1 {
+        return .ambiguous("a window titled \(named) is open and another chat-list row shares the title")
+    }
+    return windowPresent ? .existing : .listSelect(row: row)
+}
+
+/// The rows `planOpen` counts: titled exactly `title` and, with a `kind`,
+/// of that kind or of a kind that cannot be read.
+func candidateRows(_ rows: [RowRead], rowKinds: [RowKind?], title: String, kind: RowKind?) -> [Int] {
+    exactTitleRows(rows.map(\.title), title: title).filter { row in
+        let rowKind = row < rowKinds.count ? rowKinds[row] : nil
+        return kind == nil || rowKind == nil || rowKind == kind
+    }
+}
+
+/// One whole-list pass of `open`'s scan: each row's read and, for a title
+/// match when `open` has a kind, that row's kind (aligned with `reads`).
+public struct ChatListPass: Equatable {
+    public var reads: [RowRead]
+    public var kinds: [RowKind?]
+    /// Rows whose first read in this pass failed (each was read again).
+    public var unreadable: Int
+    /// The AX error kind of each row still unreadable at the end of the
+    /// pass (short names, never a title).
+    public var failures: [String]
+
+    public init(reads: [RowRead], kinds: [RowKind?] = [], unreadable: Int = 0, failures: [String] = []) {
+        self.reads = reads
+        self.kinds = kinds
+        self.unreadable = unreadable
+        self.failures = failures
+    }
+}
+
+/// With a `kind`, the rows titled exactly `title` whose kind could not be
+/// read (after its retry): each may be the target or its same-titled twin.
+public func unreadableKinds(_ pass: ChatListPass, title: String, kind: RowKind?) -> Int {
+    guard kind != nil else { return 0 }
+    return exactTitleRows(pass.reads.map(\.title), title: title)
+        .filter { $0 >= pass.kinds.count || pass.kinds[$0] == nil }.count
+}
+
+/// `open`'s plan over the chat list. A row still unreadable after its
+/// second read refuses (it may hide a twin), and so does, with
+/// a `kind`, a title match whose kind could not be read; but first, unless
+/// two candidate rows already settle the plan, the whole list is read once
+/// more (`rescan`, on fresh row elements: a list that reordered during the
+/// pass can leave the old ones invalid, and an index into it unsound). The
+/// plan then uses that pass alone. One rescan at most: a pass takes 15-30 s
+/// on a list of over 1,000 rows, and the relay cuts `open` off at 90 s.
+/// A rescan that reads no rows after a first pass that had some refuses as
+/// ambiguous: the list could not be read, which says nothing about a miss.
+/// `windowPresent` is read after the last pass.
+public func planChatList(
+    _ first: ChatListPass, rescan: () -> ChatListPass, title: String, kind: RowKind? = nil,
+    windowPresent: () -> Bool
+) -> (plan: OpenPlan, pass: ChatListPass, rescans: Int) {
+    var pass = first
+    var rescans = 0
+    let unsettled =
+        pass.reads.contains(.unreadable) || unreadableKinds(pass, title: title, kind: kind) > 0
+    if unsettled && candidateRows(pass.reads, rowKinds: pass.kinds, title: title, kind: kind).count < 2
+    {
+        pass = rescan()
+        rescans = 1
+        if pass.reads.isEmpty && !first.reads.isEmpty {
+            let reason = "the chat list read 0 rows on the rescan after \(first.reads.count) on the first pass"
+            return (.ambiguous(reason), pass, rescans)
+        }
+    }
+    let plan = planOpen(
+        rows: pass.reads, rowKinds: pass.kinds, title: title, kind: kind, windowPresent: windowPresent())
+    return (plan, pass, rescans)
+}
+
+/// Whether more than one row carries `title` (only possible with a kind):
+/// a window with the title may then be the other row's room. Read from the
+/// pass the plan used.
+public func titleIsShared(_ rows: [RowRead], title: String) -> Bool {
+    exactTitleRows(rows.map(\.title), title: title).count > 1
+}
+
+/// The rows titled exactly `title` in a pass, counts only: how many
+/// and, with a `kind`, how many of them read as direct, group or of a kind
+/// that could not be read (`2 rows titled; direct 1, group 1`), so an
+/// `[AMBIGUOUS]` refusal says which rows matched without naming any. The
+/// scan stops at a second candidate, so the counts are a floor.
+public func titledRows(_ pass: ChatListPass, title: String, kind: RowKind?) -> String {
+    let titled = exactTitleRows(pass.reads.map(\.title), title: title)
+    guard kind != nil, !titled.isEmpty else { return "\(titled.count) rows titled" }
+    let kinds = titled.map { $0 < pass.kinds.count ? pass.kinds[$0] : nil }
+    let named: [(String, RowKind?)] = [("direct", .direct), ("group", .group), ("unreadable kind", nil)]
+    let counts = named.map { name, wanted in (name, kinds.filter { $0 == wanted }.count) }
+        .filter { $0.1 > 0 }
+        .map { "\($0.0) \($0.1)" }
+    return "\(titled.count) rows titled; " + counts.joined(separator: ", ")
+}
+
+/// AX error kinds counted per kind, in name order (`cannot complete 1,
+/// invalid element 2`), for a refusal.
+public func axErrorCounts(_ failures: [String]) -> String {
+    Dictionary(failures.map { ($0, 1) }, uniquingKeysWith: +)
+        .sorted { $0.key < $1.key }
+        .map { "\($0.key) \($0.value)" }
+        .joined(separator: ", ")
+}
+
+/// The scan's tally in a refusal: rows unreadable on the first pass,
+/// title matches whose kind was unreadable on it (`unreadableKinds`), the
+/// rescan when there was one, the AX error kinds of the rows still
+/// unreadable in the pass the plan used, and the milliseconds the passes
+/// took, summed (the relay counts a refused open's scan from it).
+public func scanTally(
+    unreadable: Int, unreadableKinds: Int = 0, rescans: Int, failures: [String], ms: Int
+) -> String {
+    var parts = ["\(unreadable) rows unreadable on the first pass"]
+    if unreadableKinds > 0 { parts.append("\(unreadableKinds) row kinds unreadable on the first pass") }
+    if rescans > 0 { parts.append("\(rescans) rescan") }
+    if !failures.isEmpty { parts.append("AX errors: \(axErrorCounts(failures))") }
+    parts.append("scan \(ms) ms")
+    return parts.joined(separator: "; ")
+}
+
+// MARK: - read readiness
+
+/// Whether a transcript row's frame overlaps the viewport, the test
+/// `native::is_stale_dump` makes: the row ends below the viewport's top and
+/// starts above its bottom.
+public func inViewport(rowY: Double, rowH: Double, viewportY: Double, viewportH: Double) -> Bool {
+    rowY + rowH > viewportY && rowY < viewportY + viewportH
+}
+
+/// Whether the dump `read` is about to print shows the rendered transcript:
+/// every row has a frame, every row but the last has children (the
+/// last may be the childless viewport-sized aggregate, where every rendered
+/// dump has it), and no dumped item is dead (has no AXRole). As observed:
+/// the three stale skeletons on hand had 2, 3 and 6 of 60
+/// rows framed, 1, 2 and 5 with children, and 5, 8 and 1 dead items; the 30 rendered dumps on hand had
+/// every row framed, all but one with children (54/54/53, 60/60/59) and no
+/// dead item. The rule ends only on that whole shape, never on a content
+/// threshold; the relay's `is_stale_dump` rejects dead items too. Each pair
+/// is a row's (`framed`: AXPosition and AXSize read, `populated`: non-empty
+/// AXChildren).
+public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadItems: Int) -> Bool {
+    !rows.isEmpty && rows.allSatisfy(\.framed) && rows.dropLast().allSatisfy(\.populated)
+        && deadItems == 0
+}
+
+/// Button titles that mark a file bubble (`native::SAVE_TITLES`).
+public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
+
+/// Whether a transcript row counts as readable in `read`'s viewport counts:
+/// a non-empty text area (a message body) or a Save-family button.
+/// A strict subset of the relay's `native::has_readable_item`: Open plus
+/// Show in Finder alone does not count (the relay also needs the filename
+/// and metadata), and neither do static texts alone (a skeleton row keeps
+/// its sender name and time label).
+/// `items` are the row's elements in the `dumpItems` walk, each with its
+/// text (value, else title, else description, the first not blank, as
+/// `DumpItem::text`).
+public func rowReadable(_ items: [(role: String, text: String)]) -> Bool {
+    items.contains { item in
+        let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (item.role == "AXTextArea" && !text.isEmpty)
+            || (item.role == "AXButton" && saveTitles.contains(text))
+    }
+}
+
+/// What the driver re-reads immediately before an input on the chat list.
+public struct InputSnapshot: Equatable {
+    public var kakaoFrontmost: Bool
+    public var keyWindowIsMain: Bool
+    /// The main window is on the Chats tab (`onChatsTab`).
+    public var onChatsTab: Bool
+    public var focusOnTable: Bool
+    /// The row picked, and its title read again now: the list reorders when
+    /// a message arrives, so the row at that index may since hold another
+    /// room.
+    public var targetRow: Int
+    public var targetRowTitle: String?
+    /// The table's selected rows, as indices into the same row list.
+    public var selectedRows: [Int]
+    public var titledWindowPresent: Bool
+    /// Return was already posted in this step.
+    public var returnPosted: Bool
+    /// The target row's kind read again now, when `open` was given one.
+    public var targetKind: RowKind?
+    /// Another chat-list row carries the same title (only possible with a
+    /// kind): a window with the title may then be that room's.
+    public var titleShared: Bool
+    /// What held focus while KakaoTalk was not frontmost, for the
+    /// refusal; nil when it was not or could not be read.
+    public var focusedApp: String?
+
+    public init(
+        kakaoFrontmost: Bool, keyWindowIsMain: Bool, onChatsTab: Bool, focusOnTable: Bool,
+        targetRow: Int,
+        targetRowTitle: String?, selectedRows: [Int], titledWindowPresent: Bool,
+        returnPosted: Bool, targetKind: RowKind? = nil, titleShared: Bool = false,
+        focusedApp: String? = nil
+    ) {
+        self.focusedApp = focusedApp
+        self.targetKind = targetKind
+        self.titleShared = titleShared
+        self.kakaoFrontmost = kakaoFrontmost
+        self.keyWindowIsMain = keyWindowIsMain
+        self.onChatsTab = onChatsTab
+        self.focusOnTable = focusOnTable
+        self.targetRow = targetRow
+        self.targetRowTitle = targetRowTitle
+        self.selectedRows = selectedRows
+        self.titledWindowPresent = titledWindowPresent
+        self.returnPosted = returnPosted
+    }
+}
+
+/// The two inputs `list_select` makes: AXSelected on the target row, then
+/// Return to KakaoTalk's process.
+public enum ChatListInput { case select, returnKey }
+
+public enum InputDecision: Equatable {
+    case post
+    /// The room's window is there: no further input; the caller adopts it as
+    /// `late`. Not a refusal.
+    case adoptLate
+    case refuse(String)
+}
+
+/// guardedInput: an input on the chat list is made only when
+/// KakaoTalk is frontmost, the main window is key, focus is on the chat-list
+/// table and the target row still carries the exact title; Return also needs
+/// that row, and only it, selected, and is never posted twice. A window with
+/// the title stops all input. With a `kind`, the row must also be of that
+/// kind, and a window with a title another row shares is refused, not adopted.
+public func guardedInput(
+    _ input: ChatListInput, _ snapshot: InputSnapshot, title: String, kind: RowKind? = nil
+) -> InputDecision {
+    if snapshot.titledWindowPresent {
+        if snapshot.titleShared {
+            return .refuse("a window titled '\(normalizedTitle(title))' is open and another row shares the title")
+        }
+        return .adoptLate
+    }
+    if input == .returnKey && snapshot.returnPosted {
+        return .refuse("Return was already posted for this room")
+    }
+    if !snapshot.kakaoFrontmost { return .refuse(notFrontmostReason(focused: snapshot.focusedApp)) }
+    if !snapshot.keyWindowIsMain { return .refuse("the key window is not the KakaoTalk main window") }
+    if !snapshot.onChatsTab { return .refuse("main window is not on the Chats tab") }
+    if !snapshot.focusOnTable { return .refuse("focus is not on the chat list") }
+    if snapshot.targetRowTitle.map(normalizedTitle) != normalizedTitle(title) {
+        return .refuse("the target row is not titled exactly '\(normalizedTitle(title))'")
+    }
+    if let kind, snapshot.targetKind != kind {
+        return .refuse("the target row is not a \(kind.rawValue) room")
+    }
+    if input == .returnKey && snapshot.selectedRows != [snapshot.targetRow] {
+        return .refuse("the selected row is not the target row")
+    }
+    return .post
+}
+
+/// The not-frontmost refusal, naming what held focus: `focused` is
+/// the focused app's "<name> <bundle id>", nil when it cannot be read.
+public func notFrontmostReason(focused: String?) -> String {
+    "KakaoTalk is not frontmost (focused: \(focused ?? "unknown"))"
+}
+
+/// `open`'s focus check, taken after each activation and before the
+/// main-window lookup, any chat-list pass and any input (the search
+/// dismissal included): nil when KakaoTalk is frontmost, else the
+/// `[NOT_FRONTMOST]` failure naming what held focus and the step. Nothing
+/// about the room has been read or acted on by then, so it is an
+/// environment block, not a refusal; the input-guard
+/// check in `guardedInput` stays a `[REFUSED]`, final.
+public func preScanFocusFailure(kakaoFrontmost: Bool, focusedApp: String?) -> String? {
+    kakaoFrontmost
+        ? nil
+        : "[NOT_FRONTMOST] " + notFrontmostReason(focused: focusedApp)
+            + ": quit or dismiss the app holding focus, then retry"
+}
+
+// MARK: - files pass scrolling
+
+/// `scroll-bottom` (housekeeping, not a guarded input) sets the scroll bar of
+/// one window only: `roomWindowRefusal`'s. With no window titled the room,
+/// the reason says whether KakaoTalk was frontmost (its window list reads
+/// empty otherwise), and if not, what held focus. Nil when that
+/// window may be scrolled.
+public func scrollRefusal(
+    _ windows: [WindowSummary], kakaoFrontmost: Bool, focusedApp: String? = nil
+) -> String? {
+    if windows.isEmpty {
+        return "no window has the room's title ("
+            + (kakaoFrontmost ? "KakaoTalk is frontmost" : notFrontmostReason(focused: focusedApp))
+            + ")"
+    }
+    return roomWindowRefusal(windows)
+}
+
+/// The one window a files-pass input (`scroll-bottom`, `press-save`) may
+/// go to: the one window titled exactly the room, a standard window, never the main window. `windows` summarizes every window titled
+/// exactly the room. Nil when that window may get the input.
+public func roomWindowRefusal(_ windows: [WindowSummary]) -> String? {
+    if windows.isEmpty { return "no window has the room's title" }
+    guard windows.count == 1, let window = windows.first else {
+        return "\(windows.count) windows have the room's title"
+    }
+    if isMainWindow(window) { return "the window with the room's title is KakaoTalk's main window" }
+    if window.subrole != "AXStandardWindow" {
+        return "the window with the room's title is not a standard window"
+    }
+    return nil
+}
+
+/// Where a transcript is scrolled: its first visible row (AXIndex) and how
+/// many rows show, each nil when unreadable. Right after a scroll bar set
+/// fewer rows read as visible for a moment, so the driver waits until two
+/// reads agree.
+public struct ScrollMark: Equatable {
+    public var firstVisibleRow: Int?
+    public var visibleRows: Int?
+
+    public init(firstVisibleRow: Int? = nil, visibleRows: Int? = nil) {
+        self.firstVisibleRow = firstVisibleRow
+        self.visibleRows = visibleRows
+    }
+}
+
+/// Whether a scroll moved the transcript: its first visible row changed. Nil
+/// when it could not be read before or after, so "no movement" is reported
+/// only when it was observed.
+public func scrollMoved(before: ScrollMark, after: ScrollMark) -> Bool? {
+    guard let old = before.firstVisibleRow, let new = after.firstVisibleRow else { return nil }
+    return old != new
+}
+
+/// What a transcript's geometry says about `scroll-bottom`.
+public struct TranscriptGeometry: Equatable {
+    public var viewportTop: Double
+    public var viewportHeight: Double
+    public var contentHeight: Double
+    public var rowCount: Int
+    public var visibleRows: Int?
+    public var firstVisibleRow: Int?
+    public var lastRowBottom: Double?
+    public var hasScrollBar: Bool
+
+    public init(
+        viewportTop: Double, viewportHeight: Double, contentHeight: Double, rowCount: Int,
+        visibleRows: Int? = nil, firstVisibleRow: Int? = nil, lastRowBottom: Double? = nil,
+        hasScrollBar: Bool
+    ) {
+        self.viewportTop = viewportTop
+        self.viewportHeight = viewportHeight
+        self.contentHeight = contentHeight
+        self.rowCount = rowCount
+        self.visibleRows = visibleRows
+        self.firstVisibleRow = firstVisibleRow
+        self.lastRowBottom = lastRowBottom
+        self.hasScrollBar = hasScrollBar
+    }
+}
+
+public enum ScrollDecision: Equatable {
+    case fits
+    case scroll
+    case fail(String)
+}
+
+/// Whether `scroll-bottom` has nothing to scroll (`fits`), should set the
+/// scroll bar (`scroll`) or must fail. A short transcript can be a
+/// pixel or two taller than its viewport (measured: content 694, viewport
+/// 692, 6 of 6 rows visible, no scroll bar), so `content <= viewport` alone
+/// calls it scrollable. Without a bar it fits only when every row is
+/// provably on screen; anything unreadable or hidden stays an error, never
+/// a no-op.
+public func scrollDecision(_ g: TranscriptGeometry) -> ScrollDecision {
+    if g.contentHeight <= g.viewportHeight { return .fits }
+    if g.hasScrollBar { return .scroll }
+    let viewportBottom = g.viewportTop + g.viewportHeight
+    if g.rowCount > 0, g.visibleRows == g.rowCount, g.firstVisibleRow == 0,
+        let last = g.lastRowBottom, last <= viewportBottom + 2
+    {
+        return .fits
+    }
+    let visible = g.visibleRows.map(String.init) ?? "unreadable"
+    let bottom = g.lastRowBottom.map { String(Int($0.rounded())) } ?? "unreadable"
+    return .fail(
+        "the transcript has no vertical scroll bar (visible \(visible) of \(g.rowCount) rows, "
+            + "first visible \(g.firstVisibleRow.map(String.init) ?? "unreadable"), "
+            + "last row bottom \(bottom) vs viewport bottom \(Int(viewportBottom.rounded())))")
+}
+
+// MARK: - files pass dialogs
+
+/// Why no input may go to a room's window: it has an AXSheet child, or
+/// any KakaoTalk window counts under `isModal`, whatever its title: a dialog
+/// nobody has answered (a Save on a file from a non-friend can open one, as
+/// a sheet or as its own window), or is an AXDialog at all, titled or not
+/// (a long message's window may have been left open). `scroll-bottom`,
+/// `press-save`, `expand` and `close`
+/// read it right before their input, whatever the relay knows; nil when
+/// neither holds. A failed read refuses too: `roomHasSheet` nil (unreadable,
+/// `sheetPresent`) counts as a sheet, and a nil `windows` (the window list
+/// could not be read) or a nil entry (that window's role could not be read)
+/// as a modal window; when nothing but a failed read refuses, the text ends
+/// in " (a read failed)". The relay matches the text without that suffix.
+public func dialogRefusal(roomHasSheet: Bool?, windows: [WindowSummary?]?) -> String? {
+    let refusal = "a dialog is open on the room's window"
+    let dialog = { (window: WindowSummary) in isModal(window) || window.subrole == "AXDialog" }
+    if roomHasSheet == true || (windows ?? []).contains(where: { $0.map(dialog) == true }) {
+        return refusal
+    }
+    let unread = roomHasSheet == nil || (windows?.contains(where: { $0 == nil }) ?? true)
+    return unread ? refusal + " (a read failed)" : nil
+}
+
+/// Whether a window has an AXSheet child, from its direct children's roles:
+/// nil when the children (nil list) or a role (nil entry) could not
+/// be read and no child is a sheet. A failed read never counts as "no
+/// sheet": `dialogRefusal` refuses on nil, and `press-save` neither accepts
+/// a warning nor counts it gone on nil (`sheetGone`).
+public func sheetPresent(childRoles: [String?]?) -> Bool? {
+    guard let roles = childRoles else { return nil }
+    if roles.contains("AXSheet") { return true }
+    return roles.contains(nil) ? nil : false
+}
+
+/// The effect `press-save --accept-nonfriend-warning` waits for: a
+/// read of the room window that succeeded and found no sheet.
+public func sheetGone(_ present: Bool?) -> Bool { present == false }
+
+/// The windows in `after` that are not in `before`, by identity (`same`: the
+/// AX shell compares elements with CFEqual), in `after`'s order. One
+/// of them is the dialog a Save press opened only when `isModal` says so: an
+/// untitled AXDialog such as KakaoTalk's sharing accessory is not one.
+public func newWindows<Window>(before: [Window], after: [Window], same: (Window, Window) -> Bool)
+    -> [Window]
+{
+    after.filter { window in !before.contains { same($0, window) } }
+}
+
+/// The wording of KakaoTalk's non-friend download warning, as observed in the
+/// English UI. The Korean wording has not been
+/// observed and never matches.
+public let nonFriendWarning =
+    "This user is not on your friends list. Do you still want to download this file?"
+
+/// The index of the `OK` button among a sheet's direct `children` ((role,
+/// text) pairs: an AXStaticText's value, else the title) when the sheet is
+/// exactly the observed non-friend download warning, the one dialog
+/// `press-save --accept-nonfriend-warning` answers: an `AXSheet` on the window
+/// the Save was pressed in (`onPressedWindow`), absent before the press, whose
+/// children are exactly the warning text (NFC, trimmed), then an AXButton
+/// `Cancel`, then an AXButton `OK`. Anything else (other wording or language,
+/// other or extra children, another order, a window, a sheet elsewhere or one
+/// already there) is nil: nothing is pressed.
+public func nonFriendWarningOK(
+    role: String, onPressedWindow: Bool, presentBefore: Bool,
+    children: [(role: String, text: String)]
+) -> Int? {
+    let shape = [
+        ("AXStaticText", nonFriendWarning), ("AXButton", "Cancel"), ("AXButton", "OK"),
+    ]
+    guard role == "AXSheet", onPressedWindow, !presentBefore, children.count == shape.count
+    else { return nil }
+    for (child, expected) in zip(children, shape) {
+        let text =
+            child.role == "AXStaticText"
+            ? nfc(child.text).trimmingCharacters(in: .whitespacesAndNewlines) : child.text
+        guard child.role == expected.0, text == expected.1 else { return nil }
+    }
+    return 2
+}
+
+// MARK: - send
+
+/// The text `send` was asked for, from its stdin: NFC, one trailing newline
+/// dropped (what `echo` adds); nil when nothing but whitespace is left.
+public func requestedText(_ stdin: String) -> String? {
+    var text = nfc(stdin)
+    if text.unicodeScalars.last == "\n" { text.unicodeScalars.removeLast() }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+}
+
+/// What `send` does about chat windows already titled like the room,
+/// before it opens the room: it never adopts a
+/// window it did not open from the room's chat-list row.
+public enum SendWindowStep: Equatable {
+    /// None is open: open the room from its row.
+    case open
+    /// One is open: close it first (housekeeping on that exact-title window).
+    case close
+    case refuse(String)
+}
+
+/// `titled` counts the windows with the exact title now; `closed` is true
+/// once this send closed one. One close at most: a window still (or again)
+/// there after it refuses, and so do several.
+public func sendWindowStep(titled: Int, closed: Bool) -> SendWindowStep {
+    if titled > 1 { return .refuse("\(titled) windows have the room's title") }
+    if titled == 1 {
+        return closed ? .refuse("a window with the room's title is still open after it was closed") : .close
+    }
+    return .open
+}
+
+/// After `open`: the window `send` writes to must be one this call
+/// opened from the room's row (`list_select`, or the window that appeared
+/// after its Return), and the only window with the title. Nil when it is.
+public func openedWindowRefusal(openedFromRow: Bool, titled: Int) -> String? {
+    if !openedFromRow { return "the room's window was not opened from its chat-list row" }
+    if titled != 1 { return "\(titled) windows have the room's title" }
+    return nil
+}
+
+/// What `send` re-reads immediately before each of its inputs.
+public struct SendSnapshot: Equatable {
+    public var kakaoFrontmost: Bool
+    /// The room's chat window (the one `open` returned) is KakaoTalk's key
+    /// window.
+    public var keyWindowIsTarget: Bool
+    /// Windows with the room's title; writing needs exactly one (ours).
+    public var titledWindows: Int
+    /// The focused element is that window's message input.
+    public var inputFocused: Bool
+    /// The message input's value read now; nil when it could not be read.
+    public var inputValue: String?
+    /// The window holds exactly one Send button and it is enabled.
+    public var sendButtonReady: Bool
+    /// The Send button was already pressed in this send.
+    public var pressed: Bool
+    /// What held focus while KakaoTalk was not frontmost, for the
+    /// refusal; nil when it was not or could not be read.
+    public var focusedApp: String?
+
+    public init(
+        kakaoFrontmost: Bool, keyWindowIsTarget: Bool, titledWindows: Int = 1, inputFocused: Bool,
+        inputValue: String?, sendButtonReady: Bool, pressed: Bool, focusedApp: String? = nil
+    ) {
+        self.focusedApp = focusedApp
+        self.kakaoFrontmost = kakaoFrontmost
+        self.keyWindowIsTarget = keyWindowIsTarget
+        self.titledWindows = titledWindows
+        self.inputFocused = inputFocused
+        self.inputValue = inputValue
+        self.sendButtonReady = sendButtonReady
+        self.pressed = pressed
+    }
+}
+
+/// `send`'s inputs: write the text into the message input, put the input
+/// back to empty after a read-back that differs, press the Send button.
+public enum SendInput { case write, clear, press }
+
+/// Whether the message input holds exactly `text` (both NFC).
+public func inputHolds(_ value: String?, _ text: String) -> Bool {
+    value.map(nfc) == nfc(text)
+}
+
+/// guardedInput for `send`: nil when `input` may go out now,
+/// else why not. Every input needs KakaoTalk frontmost, the room's window
+/// key and focus on its message input, and none goes out once the Send
+/// button was pressed. Writing needs the input empty (anything else is a
+/// draft) and the room's window the only one with its title; the press
+/// needs the input to hold exactly the text and the window's one Send
+/// button enabled.
+public func sendRefusal(_ input: SendInput, _ snapshot: SendSnapshot, text: String) -> String? {
+    if snapshot.pressed { return "the Send button was already pressed; no further input" }
+    if !snapshot.kakaoFrontmost { return notFrontmostReason(focused: snapshot.focusedApp) }
+    if !snapshot.keyWindowIsTarget { return "the key window is not the room's chat window" }
+    if !snapshot.inputFocused { return "focus is not on the room's message input" }
+    switch input {
+    case .write:
+        if snapshot.titledWindows != 1 {
+            return "\(snapshot.titledWindows) windows have the room's title"
+        }
+        guard let value = snapshot.inputValue else { return "the message input cannot be read" }
+        if !value.isEmpty { return "the message input is not empty (a draft is present)" }
+    case .clear:
+        break
+    case .press:
+        if !inputHolds(snapshot.inputValue, text) {
+            return "the message input does not hold exactly the requested text"
+        }
+        if !snapshot.sendButtonReady { return "the window has no single enabled Send button" }
+    }
+    return nil
+}
+
+/// One message text in a transcript: a row's text area value and the
+/// area's horizontal midpoint.
+public struct TranscriptText: Equatable {
+    public var text: String
+    public var midX: Double
+
+    public init(text: String, midX: Double) {
+        self.text = text
+        self.midX = midX
+    }
+}
+
+/// A message text as `send` compares it: NFC, trimmed.
+public func messageText(_ text: String) -> String {
+    nfc(text).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Whether the press sent `text` (anchored on what survives
+/// KakaoTalk re-rendering its transcript rows after a send): the message input reads back empty (KakaoTalk empties it on
+/// send; a press that sent nothing leaves the text there), the transcript's
+/// bottom rows hold one more right-side text equal to it than before the
+/// press (so a matching row already there never counts, and a repeated text
+/// still needs a new row), and the newest right-side text is that one
+/// (older rows loading at the top cannot pass). Right side: the text's
+/// midpoint lies right of the table's (the user's own messages). `before`
+/// and `after` are in transcript order; `after` reaches as far up as
+/// `before` did. An unreadable input (nil) never verifies.
+public func sendVerified(
+    before: [TranscriptText], after: [TranscriptText], inputValue: String?, text: String,
+    tableMidX: Double
+) -> Bool {
+    guard inputValue?.isEmpty == true else { return false }
+    let wanted = messageText(text)
+    let ours = { (texts: [TranscriptText]) in texts.filter { $0.midX > tableMidX } }
+    let matches = { (texts: [TranscriptText]) in
+        ours(texts).filter { messageText($0.text) == wanted }.count
+    }
+    guard let newest = ours(after).last, messageText(newest.text) == wanted else { return false }
+    return matches(after) > matches(before)
+}
+
+// MARK: - status
+
+/// One KakaoTalk window as `status` reads it. The buttons, sheet, fields and
+/// lists are read only for the main window, from its direct children.
+public struct WindowSummary: Equatable {
+    public var role: String
+    public var subrole: String?
+    public var identifier: String?
+    public var title: String?
+    /// AXIdentifiers of the window's direct AXButton children.
+    public var buttons: [String]
+    /// An AXSheet attached to the window (a direct child).
+    public var hasSheet: Bool
+    /// Direct AXTextField children that are not secure fields.
+    public var textFields: Int
+    /// Direct secure text fields (role or subrole AXSecureTextField).
+    public var secureFields: Int
+    /// A direct AXScrollArea, AXTable or AXOutline child.
+    public var hasList: Bool
+
+    public init(
+        role: String = "AXWindow", subrole: String? = nil, identifier: String? = nil,
+        title: String? = nil, buttons: [String] = [], hasSheet: Bool = false,
+        textFields: Int = 0, secureFields: Int = 0, hasList: Bool = false
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.identifier = identifier
+        self.title = title
+        self.buttons = buttons
+        self.hasSheet = hasSheet
+        self.textFields = textFields
+        self.secureFields = secureFields
+        self.hasList = hasList
+    }
+}
+
+/// The main window: a standard window, identified as `Main Window`
+/// or titled `KakaoTalk` (how the other subcommands find it).
+public func isMainWindow(_ window: WindowSummary) -> Bool {
+    window.subrole == "AXStandardWindow"
+        && (window.identifier == "Main Window" || window.title == "KakaoTalk")
+}
+
+/// A window over the main window: a sheet, or a dialog with a title. An
+/// untitled AXDialog does not count: the macOS Siri overlay has that shape, and KakaoTalk lists a sharing accessory as an AXDialog too.
+public func isModal(_ window: WindowSummary) -> Bool {
+    if window.role == "AXSheet" || window.subrole == "AXSheet" { return true }
+    guard ["AXDialog", "AXSystemDialog"].contains(window.subrole ?? "") else { return false }
+    return !(window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+}
+
+/// The tab bar the normal chat UI shows, whichever tab is selected.
+public let chatTabButtons = ["friends", "chatrooms", "more"]
+
+/// The login form (as KakaoTalk shows it when relaunched without "Keep me
+/// logged in"): the main window holds exactly one plain text field (the
+/// account) and one secure field (the password) among its direct children,
+/// no list, and not the tab bar. Shallow and independent of any label. The
+/// plain field keeps a lock screen, which would likely show a passcode field
+/// alone, from matching.
+public func isLoginForm(_ main: WindowSummary) -> Bool {
+    main.textFields == 1 && main.secureFields == 1 && !main.hasList
+        && !chatTabButtons.allSatisfy(main.buttons.contains)
+}
+
+public struct Readiness: Equatable {
+    /// Nil without a main window; true on the normal chat UI; false otherwise.
+    public var chatUI: Bool?
+    /// True on the normal chat UI, false on the login form, else nil.
+    public var loggedIn: Bool?
+    /// False on the normal chat UI, else nil. Never true: no lock screen has
+    /// been captured.
+    public var locked: Bool?
+
+    public init(chatUI: Bool?, loggedIn: Bool?, locked: Bool?) {
+        self.chatUI = chatUI
+        self.loggedIn = loggedIn
+        self.locked = locked
+    }
+}
+
+/// `status`'s decision over the window summaries: the normal chat UI
+/// is the main window with the tab bar, whichever tab is selected, no sheet
+/// attached and no modal window. No list counts: the Chats tab shows a
+/// table, the Friends tab an outline and the More tab none.
+/// It alone sets `logged_in` true and `locked` false; the login form sets
+/// `logged_in` false. No lock screen has been captured, so nothing sets
+/// `locked` true.
+public func readiness(_ windows: [WindowSummary]) -> Readiness {
+    guard let main = windows.first(where: isMainWindow) else {
+        return Readiness(chatUI: nil, loggedIn: nil, locked: nil)
+    }
+    let normal =
+        chatTabButtons.allSatisfy(main.buttons.contains) && !main.hasSheet
+        && !windows.contains(where: isModal)
+    if normal { return Readiness(chatUI: true, loggedIn: true, locked: false) }
+    return Readiness(chatUI: false, loggedIn: isLoginForm(main) ? false : nil, locked: nil)
+}
+
+/// One AX element in a saved snapshot.
+public struct SnapshotNode: Equatable {
+    public var role: String
+    public var subrole: String?
+    public var identifier: String?
+    public var title: String?
+    public var value: String?
+    public var description: String?
+    public var children: [SnapshotNode]
+
+    public init(
+        role: String, subrole: String? = nil, identifier: String? = nil, title: String? = nil,
+        value: String? = nil, description: String? = nil, children: [SnapshotNode] = []
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.identifier = identifier
+        self.title = title
+        self.value = value
+        self.description = description
+        self.children = children
+    }
+
+    public var json: [String: Any] {
+        var out: [String: Any] = ["role": role]
+        for (key, text) in [
+            ("subrole", subrole), ("identifier", identifier), ("title", title), ("value", value),
+            ("description", description),
+        ] {
+            if let text { out[key] = text }
+        }
+        if !children.isEmpty { out["children"] = children.map(\.json) }
+        return out
+    }
+}
+
+public let redactedText = "<redacted>"
+private let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSecureTextField"]
+private let listRoles: Set<String> = ["AXTable", "AXList", "AXOutline"]
+
+/// The value of every text field, text area and secure
+/// field, and the title, value and description of every element inside a
+/// table, list or outline (room titles, previews, names, profile buttons),
+/// become `<redacted>` before a snapshot is saved. `hideTitle` redacts the
+/// root's own title too: a window seen after a Save that is not a dialog may
+/// be titled with a room's name.
+public func redacted(_ node: SnapshotNode, inList: Bool = false, hideTitle: Bool = false)
+    -> SnapshotNode
+{
+    var out = node
+    if hideTitle { out.title = node.title.map { _ in redactedText } }
+    let hide = { (text: String?) in text.map { _ in redactedText } }
+    if fieldRoles.contains(node.role) || node.subrole == "AXSecureTextField" {
+        out.value = hide(node.value)
+    }
+    if inList {
+        out.value = hide(node.value)
+        out.title = hide(node.title)
+        out.description = hide(node.description)
+    }
+    let nested = inList || listRoles.contains(node.role)
+    out.children = node.children.map { redacted($0, inList: nested) }
+    return out
+}
+
+/// The saved snapshots (`<prefix>-<timestamp>.json`, so name order is time
+/// order) to delete so that the newest `keep` remain. Each prefix (`status`,
+/// `dialog`) is its own pool; other files are left.
+public func snapshotsToPrune(_ names: [String], keep: Int = 20, prefix: String = "status") -> [String] {
+    let ours = names.filter { $0.hasPrefix("\(prefix)-") && $0.hasSuffix(".json") }.sorted()
+    return Array(ours.dropLast(keep))
+}
+
+// MARK: - long messages
+
+/// How many of the transcript's last rows `read --limit N` dumps, so `expand`
+/// finds the row a read's `index` names in the same list.
+public func readRowCount(limit: Int) -> Int { max(2 * max(1, limit), 60) }
+
+/// What KakaoTalk ends a long message's 500-character preview with.
+public let previewEllipsis: Character = "…"
+
+/// One element of a transcript row as the `read` dump walks it: its role,
+/// value, title, description and frame (x, y, w, h).
+public struct RowItem: Equatable {
+    public var role: String
+    public var value: String?
+    public var title: String?
+    public var description: String?
+    public var frame: (x: Double, y: Double, w: Double, h: Double)?
+
+    public init(
+        role: String, value: String? = nil, title: String? = nil, description: String? = nil,
+        frame: (x: Double, y: Double, w: Double, h: Double)? = nil
+    ) {
+        self.role = role
+        self.value = value
+        self.title = title
+        self.description = description
+        self.frame = frame
+    }
+
+    public static func == (lhs: RowItem, rhs: RowItem) -> Bool {
+        lhs.role == rhs.role && lhs.value == rhs.value && lhs.title == rhs.title
+            && lhs.description == rhs.description
+            && lhs.frame.map { [$0.x, $0.y, $0.w, $0.h] } == rhs.frame.map { [$0.x, $0.y, $0.w, $0.h] }
+    }
+}
+
+/// Whether `button` is the long-message button of a text area framed `area`
+/// (as observed; `native::is_expand_button`): an AXButton with
+/// no title and no description, its top within 2 points of the text area's
+/// bottom, its x range containing the text area's, 30 to 40 points high.
+public func isExpandButton(_ button: RowItem, below area: (x: Double, y: Double, w: Double, h: Double))
+    -> Bool
+{
+    let blank = { (text: String?) in (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    guard button.role == "AXButton", blank(button.title), blank(button.description),
+        let box = button.frame
+    else { return false }
+    return abs(box.y - (area.y + area.h)) <= 2 && box.x <= area.x && box.x + box.w >= area.x + area.w
+        && (30...40).contains(box.h)
+}
+
+public enum ExpandTarget: Equatable {
+    /// The positions in the row's items of the text area and of the button to press.
+    case press(textArea: Int, button: Int)
+    case refuse(String)
+}
+
+/// The lowercase hex SHA-256 of `text`'s NFC UTF-8, how `expand` is told
+/// which preview to look for without the text in its arguments.
+public func sha256Hex(_ text: String) -> String {
+    SHA256.hash(data: Data(nfc(text).utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+/// The fingerprint of a transcript's dumped rows: `read` prints it as
+/// `rows_sha256` and `expand` refuses unless the rows it finds give the same
+/// one, so a row index never lands on another message. The SHA-256 over
+/// the row count, then each row's AXTextArea values in order (NFC, an
+/// unset value as empty), each value ended by U+0000 and each row by
+/// U+0001; static texts (unread counts, times) do not count.
+public func rowsFingerprint(_ rows: [[RowItem]]) -> String {
+    var text = "\(rows.count)\u{1}"
+    for row in rows {
+        for item in row where item.role == "AXTextArea" { text += nfc(item.value ?? "") + "\u{0}" }
+        text += "\u{1}"
+    }
+    return sha256Hex(text)
+}
+
+/// `expand`'s target check over the row's items: exactly one
+/// AXTextArea whose value ends with `…` and whose `sha256Hex` is
+/// `previewSHA256`, and exactly one `isExpandButton` below it. Anything else
+/// refuses, with nothing pressed. The reasons name no message text.
+public func expandTarget(_ items: [RowItem], previewSHA256: String) -> ExpandTarget {
+    let areas = items.indices.filter {
+        let value = nfc(items[$0].value ?? "")
+        return items[$0].role == "AXTextArea" && value.last == previewEllipsis
+            && sha256Hex(value) == previewSHA256
+    }
+    guard areas.count == 1, let area = areas.first else {
+        return .refuse("\(areas.count) text areas in the row hold the preview, not 1")
+    }
+    guard let box = items[area].frame else { return .refuse("the preview's text area has no frame") }
+    let buttons = items.indices.filter { isExpandButton(items[$0], below: box) }
+    guard buttons.count == 1, let button = buttons.first else {
+        return .refuse("\(buttons.count) buttons below the preview have the long-message shape, not 1")
+    }
+    return .press(textArea: area, button: button)
+}
+
+/// `expand <room> --index N --limit L --rows-sha256 HEX --preview-sha256
+/// HEX`, the arguments after the command.
+public struct ExpandRequest: Equatable {
+    public var title: String
+    public var index: Int
+    public var limit: Int
+    public var rowsSHA256: String
+    public var previewSHA256: String
+}
+
+public struct ArgumentError: Error, Equatable {
+    public let message: String
+}
+
+/// Parse `expand`'s arguments: one room title, `--index` (0 or more),
+/// `--limit` (1 or more, the read's), `--rows-sha256` (the read's
+/// `rows_sha256`) and `--preview-sha256`, both 64 lowercase hex digits,
+/// each once.
+public func parseExpandArguments(_ arguments: [String]) -> Result<ExpandRequest, ArgumentError> {
+    let usage = "expand needs <room> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX"
+    var positional: [String] = []
+    var values: [String: String] = [:]
+    var rest = arguments.makeIterator()
+    while let argument = rest.next() {
+        guard ["--index", "--limit", "--rows-sha256", "--preview-sha256"].contains(argument) else {
+            positional.append(argument)
+            continue
+        }
+        guard values[argument] == nil, let value = rest.next() else {
+            return .failure(ArgumentError(message: "\(usage) (\(argument) given twice or without a value)"))
+        }
+        values[argument] = value
+    }
+    guard positional.count == 1, let title = positional.first,
+        let index = values["--index"].flatMap(Int.init), index >= 0,
+        let limit = values["--limit"].flatMap(Int.init), limit >= 1,
+        let rows = values["--rows-sha256"], let hash = values["--preview-sha256"]
+    else { return .failure(ArgumentError(message: usage)) }
+    let hex = { (value: String) in value.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) } }
+    guard hex(rows), hex(hash) else {
+        return .failure(ArgumentError(message: "\(usage) (each hash must be 64 lowercase hex digits)"))
+    }
+    return .success(
+        ExpandRequest(title: title, index: index, limit: limit, rowsSHA256: rows, previewSHA256: hash))
+}
+
+/// Why `expand` may not press: the room window is not exactly one
+/// standard window titled the room (`roomWindowRefusal`), or a dialog is
+/// open (`dialogRefusal`, which counts any AXDialog: the dialog the press
+/// opens is told apart only as a new one). Nil when the press may go ahead.
+public func expandRefusal(titled: [WindowSummary], roomHasSheet: Bool?, windows: [WindowSummary?]?)
+    -> String?
+{
+    roomWindowRefusal(titled) ?? dialogRefusal(roomHasSheet: roomHasSheet, windows: windows)
+}
+
+/// The window the long-message press opens, as observed: an AXWindow with
+/// subrole AXDialog titled exactly `Window`.
+public func isExpandDialog(_ window: WindowSummary?) -> Bool {
+    window?.role == "AXWindow" && window?.subrole == "AXDialog" && window?.title == "Window"
+}
+
+/// The full message from the dialog's text area: returned only when
+/// it starts with the preview without its `…` (NFC both) and is longer than
+/// that; nil otherwise (`[EXPAND_MISMATCH]`).
+public func expandedText(preview: String, dialogText: String?) -> String? {
+    let prefix = String(nfc(preview).dropLast())
+    guard let dialogText else { return nil }
+    let full = nfc(dialogText)
+    return full.hasPrefix(prefix) && full.count > prefix.count ? full : nil
+}
+
+/// What a long-message press came to, from the window reads after it:
+/// `seen`, a read that succeeded found exactly one new window and a read of
+/// it found `isExpandDialog`'s shape; `gone`, after its close button was
+/// pressed, a read that succeeded found it gone and the window count back;
+/// `readFailed`, any read after the press failed. Only seen and then gone is
+/// certain (nil). Anything else may have left a window open: the tagged
+/// error, which the relay takes as a block of the cycle. A failed read is
+/// never "no window" or "gone"; it only adds to the text.
+public func expandOutcome(seen: Bool, gone: Bool, readFailed: Bool) -> String? {
+    if seen && gone { return nil }
+    let read = readFailed ? " (a window read failed)" : ""
+    if seen {
+        return "[DIALOG_LEFT_OPEN] the long message's window (titled 'Window') was not seen gone within 1 s of pressing its close button\(read)"
+    }
+    return "[EXPAND_UNCERTAIN] the long message's window was not seen within 2 s of the press\(read); nothing more was pressed, and a window may still open"
+}

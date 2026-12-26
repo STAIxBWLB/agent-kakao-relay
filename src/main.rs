@@ -1,0 +1,804 @@
+//! maru-kakao-relay: single-binary daemon with an embedded local web UI.
+//!
+//! Subcommands: (none) = run daemon, `install`, `pause`, `resume`, `status`,
+//! `doctor`, `rooms`, `repair-messages`, `repair-senders`, `repair-engines`.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use maru_kakao_relay::cli_output as output;
+use maru_kakao_relay::cli_views::{self as views, PLIST_LABEL};
+use maru_kakao_relay::command_output::{self, CommandTermination, OutputLimits};
+use maru_kakao_relay::config::{config_path, Config, ConfigError};
+use maru_kakao_relay::files::{self, AxHelperUi, FileUiBackend};
+use maru_kakao_relay::kakao;
+use maru_kakao_relay::repair as bus;
+use maru_kakao_relay::room_rename;
+use maru_kakao_relay::service::{Plist, Service};
+use maru_kakao_relay::state::{self, RuntimeInfo};
+use maru_kakao_relay::ui::AppState;
+
+/// Long enough for a human sitting at the Mac to notice and answer a macOS
+/// TCC Automation prompt for System Events. `kakao_window::OsaScript`'s own
+/// 15s bound is deliberately short for the unattended poll path and SIGKILLs
+/// an unanswered prompt there; `doctor` is always run interactively,
+/// so it gets its own generous timeout instead.
+const DOCTOR_AUTOMATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+macro_rules! out {
+    ($($arg:tt)*) => { output::line(&format!($($arg)*)) };
+}
+
+mod rooms_cli;
+fn main() -> ExitCode {
+    let args = match output::arguments(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(err) => return output::usage(None, &err),
+    };
+    let Some(command) = args.first().map(String::as_str) else {
+        return run_daemon();
+    };
+    let rest = &args[1..];
+    if matches!(command, "help" | "--help" | "-h") {
+        return help(rest);
+    }
+    if views::topic(command).is_none() {
+        return output::usage(None, &format!("unknown command: {command}"));
+    }
+    if output::wants_help(rest) {
+        return help(&args[..1]);
+    }
+    if let ("install" | "pause" | "resume" | "doctor", Some(extra)) = (command, rest.first()) {
+        return output::usage(Some(command), &format!("unexpected argument: {extra}"));
+    }
+    match command {
+        "install" => install(),
+        "pause" => set_pause(true),
+        "resume" => set_pause(false),
+        "status" => match rest {
+            [] => print_status(false),
+            [flag] if flag == "--json" => print_status(true),
+            _ => {
+                let extra = rest.iter().find(|arg| *arg != "--json");
+                let extra = extra.map_or("--json", String::as_str);
+                output::usage(Some(command), &format!("unexpected argument: {extra}"))
+            }
+        },
+        "doctor" => doctor(),
+        "rooms" => rooms_cli::run(rest),
+        _ => repair(command, rest),
+    }
+}
+
+/// `help`, `help <command>`, and `<command> --help`.
+fn help(args: &[String]) -> ExitCode {
+    let names: Vec<&String> = args
+        .iter()
+        .filter(|arg| !matches!(arg.as_str(), "-h" | "--help"))
+        .collect();
+    match names[..] {
+        [] => output::view(views::help),
+        [name] => match views::topic(name) {
+            Some(topic) => output::view(|report| views::help_topic(report, topic)),
+            None => return output::usage(None, &format!("unknown command: {name}")),
+        },
+        _ => return output::usage(None, "help takes one command"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn plist_path() -> PathBuf {
+    state::home_agents_dir().join(format!("{PLIST_LABEL}.plist"))
+}
+
+fn service() -> Service {
+    Service::probe(&plist_path(), &maru_kakao_relay::config::home_dir())
+}
+
+/// Report a config that does not load, with the step for its kind.
+fn config_error(err: &ConfigError) -> ExitCode {
+    let what = match err {
+        ConfigError::NotWritten(_) => "create config",
+        _ => "load config",
+    };
+    output::diagnostic(what, &err.to_string(), Some(&views::config_step(err)));
+    ExitCode::FAILURE
+}
+
+/// The same for a repair, which can do without the config.
+fn repair_config_error(err: &ConfigError) -> ExitCode {
+    let next = format!("{}, or specify --root", views::config_step(err));
+    output::diagnostic("load config", &err.to_string(), Some(&next));
+    ExitCode::FAILURE
+}
+
+#[tokio::main]
+async fn run_daemon() -> ExitCode {
+    let config_path = config_path();
+    if let Err(error) = room_rename::recover_rename(&state::default_state_dir(), &config_path) {
+        // A missing directory component or denied parent may prevent both
+        // reads. Preserve the actionable config diagnostic in that case.
+        if let Err(err @ ConfigError::NotAccessible(_)) = Config::load(&config_path) {
+            return config_error(&err);
+        }
+        let edit_step = room_rename::EDIT_STEP;
+        let (cause, next) = match error.strip_suffix(edit_step) {
+            Some(cause) => (cause.trim_end(), edit_step),
+            None => (
+                error.as_str(),
+                "Restore state and bus access before restarting the relay",
+            ),
+        };
+        output::diagnostic("finish room rename", cause, Some(next));
+        return ExitCode::FAILURE;
+    }
+    let config = match Config::load_or_create(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => return config_error(&err),
+    };
+    let state_dir = state::default_state_dir();
+    if let Err(err) = std::fs::create_dir_all(&state_dir) {
+        output::diagnostic(
+            &format!("create {}", state_dir.display()),
+            &err.to_string(),
+            Some(&views::writable("~/.maru-kakao-relay/state")),
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = state::ensure_bus_dirs(&config.sync_root()) {
+        output::warning(&format!(
+            "create sync directories: {err}; check that this account can write to sync_root and that the disk has free space"
+        ));
+    }
+    state::log_line(&state_dir, "maru-kakao-relay starting");
+
+    let runtime = Arc::new(RwLock::new(RuntimeInfo::default()));
+    let app_state = Arc::new(AppState {
+        room_operation: RwLock::new(None),
+        config_path: config_path.clone(),
+        config: RwLock::new(config.clone()),
+        runtime: runtime.clone(),
+        state_dir: state_dir.clone(),
+    });
+
+    // Blocking poller + send queue on its own thread; the async runtime
+    // only serves the UI.
+    let poller_handle = {
+        let config_path = config_path.clone();
+        let state_dir = state_dir.clone();
+        let runtime = runtime.clone();
+        std::thread::spawn(move || {
+            maru_kakao_relay::poller::run_loop(config_path, state_dir, runtime);
+        })
+    };
+
+    let bind = config.ui.bind.clone();
+    let app = maru_kakao_relay::ui::router(app_state);
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(l) => l,
+        Err(err) => {
+            output::diagnostic(
+                &format!("bind UI on {bind}"),
+                &err.to_string(),
+                Some(if err.kind() == ErrorKind::AddrInUse {
+                    "Another relay may hold it: stop that one or change ui.bind"
+                } else {
+                    "Check ui.bind in ~/.maru-kakao-relay/config.yaml"
+                }),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    out!(
+        "maru-kakao-relay: UI on http://{bind}  (config: {})",
+        config_path.display()
+    );
+    state::log_line(&state_dir, &format!("UI listening on {bind}"));
+
+    tokio::select! {
+        result = axum::serve(listener, app) => {
+            if let Err(err) = result {
+                output::diagnostic("serve UI", &err.to_string(), Some("Start the relay again"));
+                return ExitCode::FAILURE;
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            out!("shutting down (poller thread exits with the process)");
+        }
+    }
+    drop(poller_handle);
+    ExitCode::SUCCESS
+}
+
+fn install() -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            output::diagnostic(
+                "locate relay executable",
+                &err.to_string(),
+                Some("Run the installed relay by its full path"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let agents_dir = state::home_agents_dir();
+    if let Err(err) = std::fs::create_dir_all(&agents_dir) {
+        output::diagnostic(
+            &format!("create {}", agents_dir.display()),
+            &err.to_string(),
+            Some(&views::writable("~/Library/LaunchAgents")),
+        );
+        return ExitCode::FAILURE;
+    }
+    let state_dir = state::default_state_dir();
+    let _ = std::fs::create_dir_all(&state_dir);
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{PLIST_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{out}</string>
+    <key>StandardErrorPath</key>
+    <string>{err_log}</string>
+</dict>
+</plist>
+"#,
+        PLIST_LABEL = PLIST_LABEL,
+        exe = exe.display(),
+        out = state_dir.join("launchd.out.log").display(),
+        err_log = state_dir.join("launchd.err.log").display(),
+    );
+    let plist_path = plist_path();
+    let service = service();
+    if let Err(err) = std::fs::write(&plist_path, plist) {
+        output::diagnostic(
+            &format!("write {}", plist_path.display()),
+            &err.to_string(),
+            Some(&views::writable("~/Library/LaunchAgents")),
+        );
+        return ExitCode::FAILURE;
+    }
+    let replaced = service.plist == Plist::Present;
+    output::view(|report| views::installed(report, replaced, &service));
+    ExitCode::SUCCESS
+}
+
+fn set_pause(paused: bool) -> ExitCode {
+    let state_dir = state::default_state_dir();
+    if state::is_paused(&state_dir) == paused {
+        output::view(|report| views::paused(report, paused, false));
+        return ExitCode::SUCCESS;
+    }
+    match state::set_paused(&state_dir, paused) {
+        Ok(()) => {
+            output::view(|report| views::paused(report, paused, true));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            output::diagnostic(
+                "change pause state",
+                &err,
+                Some(&views::writable("~/.maru-kakao-relay/state")),
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const RENAME_EDITED: &str =
+    "config.yaml changed during a pending room rename. Collection and sending are stopped";
+
+// RuntimeInfo::push_error prefixes the message with its timestamp.
+fn is_rename_block(line: &str) -> bool {
+    line == room_rename::BLOCK
+        || line.split_once(' ').is_some_and(|(at, message)| {
+            message == room_rename::BLOCK && chrono::DateTime::parse_from_rfc3339(at).is_ok()
+        })
+}
+
+fn print_status(json: bool) -> ExitCode {
+    let config_path = config_path();
+    let state_dir = state::default_state_dir();
+    let rename_pending = !json && room_rename::pending(&state_dir);
+    let edited = rename_pending && room_rename::pending_config_edited(&state_dir, &config_path);
+    let config = match Config::load(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) if edited => {
+            output::diagnostic(
+                "load config",
+                &format!("{err}. {RENAME_EDITED}"),
+                Some(room_rename::EDIT_STEP),
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => return config_error(&err),
+    };
+    // Surface a committed rename even before the next heartbeat, or when
+    // the bus is unreachable. JSON still returns the heartbeat verbatim.
+    if edited {
+        output::warning(&format!("{RENAME_EDITED}. {}", room_rename::EDIT_STEP));
+    } else if rename_pending {
+        output::warning(room_rename::BLOCK);
+    }
+    const HEARTBEAT_PATH: &str = "status/relay.json";
+    let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
+    let show = |data: Option<&serde_json::Value>| {
+        let pending = files::FileRing::load(&state_dir).awaiting_confirmation();
+        let unknown = |file: &&state::AwaitingFile| file.awaiting == files::AWAITING_PRESS_UNKNOWN;
+        let unknown_presses = pending.iter().filter(unknown).count();
+        let view = views::StatusView {
+            paused: state::is_paused(&state_dir),
+            heartbeat: data,
+            sync_root: &config.sync_root().display().to_string(),
+            awaiting: pending.len() - unknown_presses,
+            unknown_presses,
+            service: &service(),
+            now: state::now_kst(),
+        };
+        output::view(|report| views::status(report, &view));
+    };
+    let raw = match std::fs::read_to_string(&heartbeat) {
+        Ok(raw) => raw,
+        Err(err) if !json && err.kind() == ErrorKind::NotFound => {
+            show(None);
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            output::diagnostic(
+                "read heartbeat",
+                &format!("{HEARTBEAT_PATH} in the sync root: {err}"),
+                // The text view of a missing heartbeat shows how to start.
+                Some(if err.kind() == ErrorKind::NotFound {
+                    "maru-kakao-relay status"
+                } else {
+                    "Check that status/relay.json in the sync root is a file this account can read"
+                }),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let cause = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(mut data) if data.is_object() => {
+            if json {
+                output::json(&raw);
+            } else {
+                // The heartbeat can predate the edit. Don't repeat its generic
+                // storage advice alongside the more specific local warning.
+                if edited && data["last_error"].as_str().is_some_and(is_rename_block) {
+                    data["last_error"] = serde_json::Value::Null;
+                }
+                show(Some(&data));
+            }
+            return ExitCode::SUCCESS;
+        }
+        Ok(_) => "expected a JSON object".to_owned(),
+        Err(err) => err.to_string(),
+    };
+    output::diagnostic("read heartbeat", &cause, Some(&views::heartbeat_step()));
+    ExitCode::FAILURE
+}
+
+/// `repair-messages`, `repair-senders` and `repair-engines`. Dry-run by
+/// default; `--apply` moves the records into a quarantine folder and never
+/// deletes one. `--root` is the messages folder for `repair-messages`
+/// and the sync root for the other two.
+fn repair(command: &str, args: &[String]) -> ExitCode {
+    let RepairArgs {
+        apply,
+        root,
+        quarantine,
+        plan: reviewed,
+    } = match parse_repair_args(command, args) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let messages = command == "repair-messages";
+    // Absolute, so the printed command works from any folder.
+    // Without a trailing slash, which would follow a link.
+    let absolute = |path: Option<PathBuf>| {
+        let whole = path.map(std::path::absolute).transpose();
+        whole.map(|path| path.map(|path| path.components().collect::<PathBuf>()))
+    };
+    let resolved = absolute(root).and_then(|root| Ok((root, absolute(quarantine)?)));
+    let (root, quarantine) = match resolved {
+        Ok(paths) => paths,
+        Err(err) => {
+            let next = "Give --root and --quarantine as full paths";
+            output::diagnostic("resolve paths", &err.to_string(), Some(next));
+            return ExitCode::FAILURE;
+        }
+    };
+    let unprintable = |path: &Path| {
+        output::usage(
+            Some(command),
+            &format!("{path:?} has characters that a printed command cannot carry"),
+        )
+    };
+    // Before anything looks at the folders or the config.
+    for path in [&root, &quarantine].into_iter().flatten() {
+        if !views::printable(path) {
+            return unprintable(path);
+        }
+    }
+    let (root, base) = match root {
+        Some(root) if messages => {
+            let base = root.parent().unwrap_or(&root).to_path_buf();
+            (root, base)
+        }
+        Some(root) => (root.clone(), root),
+        None => {
+            let base = match Config::load(&config_path()) {
+                Ok(cfg) => cfg.sync_root(),
+                Err(err) => return repair_config_error(&err),
+            };
+            let Ok(base) = std::path::absolute(&base) else {
+                let why = format!("{base:?} in the config is not a folder path");
+                output::diagnostic("open sync root", &why, Some("Set sync_root in the config"));
+                return ExitCode::FAILURE;
+            };
+            let root = if messages {
+                base.join("messages")
+            } else {
+                base.clone()
+            };
+            (root, base)
+        }
+    };
+    if !views::printable(&root) {
+        return unprintable(&root);
+    }
+    let kind = command.trim_start_matches("repair-");
+    let named = quarantine.is_some();
+    let dir = quarantine.unwrap_or_else(|| {
+        let stamp = state::now_kst_string().replace(':', "");
+        new_folder(&base.join("quarantine"), &format!("{kind}-{stamp}"))
+    });
+    // The step after a failure: it shows what is left, in a new folder.
+    let dry_run = views::repair_dry_run(command, &root);
+    let refused = |why: &str, step: Option<String>| {
+        let next = step.as_deref().unwrap_or(&dry_run);
+        output::diagnostic(command, &format!("{why}; nothing was moved"), Some(next));
+        ExitCode::FAILURE
+    };
+    let cannot_open = |dir: &Path, err: std::io::Error| {
+        let next = match err.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory if messages => {
+                "Set --root to the messages folder"
+            }
+            ErrorKind::NotFound | ErrorKind::NotADirectory => "Set --root to the sync root",
+            _ => "Check that this account can read this folder",
+        };
+        output::diagnostic(
+            &format!("open {}", dir.display()),
+            &err.to_string(),
+            Some(next),
+        );
+        ExitCode::FAILURE
+    };
+    // Before it is opened: a link that leads nowhere is not a missing folder.
+    let folder = if messages {
+        root.clone()
+    } else {
+        root.join("messages")
+    };
+    if let Err(refusal) = bus::no_link(&folder) {
+        return refused(&refusal.why, refusal.step);
+    }
+    // The scan takes a folder it cannot read for an empty one.
+    if let Err(err) = std::fs::read_dir(&root) {
+        return cannot_open(&root, err);
+    }
+    if !messages {
+        if !has_bus_layout(&root) {
+            return output::usage(
+                Some(command),
+                &format!(
+                    "{} is not a sync root: expected messages/ or media/captured.jsonl",
+                    root.display()
+                ),
+            );
+        }
+        match std::fs::read_dir(&folder) {
+            Err(err) if err.kind() != ErrorKind::NotFound => return cannot_open(&folder, err),
+            _ => {}
+        }
+    }
+    if let Err(why) = bus::new_quarantine(&dir) {
+        // The dry run would take the same default place again.
+        let step = (!named).then(|| "Give --quarantine a new folder".into());
+        return refused(&why, step);
+    }
+
+    let plan = match RepairPlan::scan(kind, &root) {
+        Ok(plan) => plan,
+        Err(refusal) => return refused(&refusal.why, refusal.step),
+    };
+    let moves = plan.moves();
+    let id = bus::plan_id(&moves);
+    if reviewed.is_some_and(|reviewed| reviewed != id) {
+        return refused("the records to move have changed since the dry run", None);
+    }
+    if let Err(refusal) = plan.places().check(&dir, named, bus::device) {
+        return refused(&refusal.why, refusal.step);
+    }
+    output::view(|report| plan.show(report, apply));
+    if apply {
+        if let Err(err) = plan.apply(&dir) {
+            let why = views::repair_failure(&err, &dir);
+            output::diagnostic(command, &why, Some(&dry_run));
+            return ExitCode::FAILURE;
+        }
+        output::view(|report| views::repair_moved(report, moves.len(), &dir));
+    } else {
+        let next = views::repair_apply(command, &root, &dir, &id);
+        output::view(|report| views::repair_next(report, moves.len(), &next));
+    }
+    ExitCode::SUCCESS
+}
+
+/// A folder in `parent` that does not exist yet: two runs can share a second.
+fn new_folder(parent: &Path, name: &str) -> PathBuf {
+    let mut dir = parent.join(name);
+    let mut copy = 1;
+    while dir.symlink_metadata().is_ok() {
+        copy += 1;
+        dir = parent.join(format!("{name}-{copy}"));
+    }
+    dir
+}
+
+/// The three repairs behind one sequence: scan, show, apply.
+enum RepairPlan {
+    Messages(bus::RepairPlan),
+    Senders(bus::SenderRepairPlan),
+    Engines(bus::EngineRepairPlan),
+}
+
+impl RepairPlan {
+    fn scan(kind: &str, root: &Path) -> Result<Self, bus::Refusal> {
+        Ok(match kind {
+            "messages" => Self::Messages(bus::plan(root)?),
+            "senders" => Self::Senders(bus::plan_senders(root)?),
+            _ => Self::Engines(bus::plan_engines(root)?),
+        })
+    }
+
+    fn moves(&self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Messages(plan) => bus::message_moves(plan),
+            Self::Senders(plan) => bus::sender_moves(plan),
+            Self::Engines(plan) => bus::engine_moves(plan),
+        }
+    }
+
+    fn places(&self) -> bus::Places<'_> {
+        match self {
+            Self::Messages(plan) => plan.places(),
+            Self::Senders(plan) => plan.places(),
+            Self::Engines(plan) => plan.places(),
+        }
+    }
+
+    fn show(&self, report: &mut staix_cli_output::Report, apply: bool) {
+        match self {
+            Self::Messages(plan) => views::repair_messages(report, plan, apply),
+            Self::Senders(plan) => views::repair_senders(report, plan, apply),
+            Self::Engines(plan) => views::repair_engines(report, plan, apply),
+        }
+    }
+
+    fn apply(&self, dir: &Path) -> Result<(), bus::Failure> {
+        match self {
+            Self::Messages(plan) => bus::apply(plan, dir),
+            Self::Senders(plan) => bus::apply_senders(plan, dir),
+            Self::Engines(plan) => bus::apply_engines(plan, dir),
+        }
+    }
+}
+
+struct RepairArgs {
+    apply: bool,
+    root: Option<PathBuf>,
+    quarantine: Option<PathBuf>,
+    /// The id the dry run printed; apply refuses any other plan.
+    plan: Option<String>,
+}
+
+/// `[--apply [--plan <id>]] [--root <dir>] [--quarantine <dir>]`, shared by
+/// the repair subcommands.
+fn parse_repair_args(command: &str, args: &[String]) -> Result<RepairArgs, ExitCode> {
+    let mut parsed = RepairArgs {
+        apply: false,
+        root: None,
+        quarantine: None,
+        plan: None,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            let missing = || output::usage(Some(command), &format!("{arg} requires a value"));
+            // An empty shell variable is not a folder.
+            let value = args.next().filter(|value| !value.is_empty());
+            value.cloned().ok_or_else(missing)
+        };
+        match arg.as_str() {
+            "--apply" => parsed.apply = true,
+            "--root" => parsed.root = Some(value()?.into()),
+            "--quarantine" => parsed.quarantine = Some(value()?.into()),
+            "--plan" => parsed.plan = Some(value()?),
+            other => {
+                return Err(output::usage(
+                    Some(command),
+                    &format!("unexpected argument: {other}"),
+                ));
+            }
+        }
+    }
+    if parsed.plan.is_some() && !parsed.apply {
+        return Err(output::usage(Some(command), "--plan requires --apply"));
+    }
+    Ok(parsed)
+}
+
+/// `maru-kakao-relay doctor`: run the same checks a fresh deploy needs a
+/// human to confirm - the driver's Accessibility grant and System Events'
+/// Automation grant - from the relay's own process, plus config/sync-root
+/// health. A rebuilt binary is ad-hoc signed, so macOS treats it as
+/// a new app and both grants must be redone; this is the tool that surfaces
+/// that instead of a silently blocked cycle or a SIGKILLed osascript prompt.
+fn doctor() -> ExitCode {
+    // Recovery precedes every native operation. Do not launch KakaoTalk
+    // or probe its permissions while a rename blocks the relay.
+    let state_dir = state::default_state_dir();
+    let config_path = config_path();
+    if room_rename::pending(&state_dir) {
+        let (cause, next) = if room_rename::pending_config_edited(&state_dir, &config_path) {
+            (RENAME_EDITED, room_rename::EDIT_STEP)
+        } else {
+            (
+                "A committed rename is pending. Collection and sending are stopped",
+                "Restore storage access and restart the relay to finish the rename",
+            )
+        };
+        output::diagnostic("complete room rename", cause, Some(next));
+        return ExitCode::FAILURE;
+    }
+    let loaded = Config::load(&config_path);
+    let config = loaded.as_ref().ok().cloned().unwrap_or_default();
+    let sync_root = config.sync_root();
+    let sync = state::ensure_bus_dirs(&sync_root);
+    let automation = probe_system_events().map(|processes| processes.len());
+    let (files, driver) = match files::resolve_ax_helper(&config.files) {
+        FileUiBackend::AxHelper(path) => (Ok(()), Some(path)),
+        FileUiBackend::Disabled(reason) => (Err(reason), files::driver_path()),
+    };
+    let trusted = driver.as_ref().map(|path| {
+        AxHelperUi {
+            binary: path.clone(),
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        }
+        .check_trusted(DOCTOR_AUTOMATION_TIMEOUT)
+    });
+    // The readiness a cycle starts from; it launches KakaoTalk when it
+    // is not running. A state that would block a cycle fails the doctor.
+    let kakao = kakao::kakao_probe(files::driver_path().map(|driver| {
+        kakao::driver_status(&driver, &state::default_state_dir().join("snapshots"))
+    }));
+    let facts = views::DoctorFacts {
+        config_path: config_path.display().to_string(),
+        config: loaded.map(|_| ()),
+        sync_root: sync_root.display().to_string(),
+        sync,
+        managed_rooms: config.managed_chats().len(),
+        automation,
+        files_enabled: config.files.enabled,
+        files,
+        driver: driver.map(|path| path.display().to_string()),
+        trusted,
+        kakao,
+    };
+    if output::view(|report| views::doctor(report, &facts)) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `osascript -e 'tell application "System Events" to get name of every
+/// process'`: the same Automation probe the Chats-tab guard depends on
+/// (`kakao_window::OsaScript`), but with a 60s timeout instead of that
+/// module's 15s so a human running `doctor` interactively has time to
+/// answer the TCC prompt macOS shows the first time a rebuilt binary asks
+/// to control System Events. Shares `kakao::AUTOMATION` so it never races a
+/// concurrent driver or osascript call.
+fn probe_system_events() -> Result<Vec<String>, String> {
+    let _guard = kakao::AUTOMATION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut command = std::process::Command::new("osascript");
+    let script = r#"tell application "System Events" to get name of every process"#;
+    command.args(["-e", script]);
+    let output = command_output::run_bounded(
+        &mut command,
+        DOCTOR_AUTOMATION_TIMEOUT,
+        OutputLimits::new(4096, 4096),
+    )
+    .map_err(|err| err.to_string())?;
+    if output.termination == CommandTermination::TimedOut {
+        return Err(format!(
+            "osascript exceeded {}s (TCC prompt not answered in time?)",
+            DOCTOR_AUTOMATION_TIMEOUT.as_secs()
+        ));
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("osascript exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(parse_process_names(&stdout))
+}
+
+/// Split System Events' comma-joined `name of every process` reply into
+/// individual process names.
+fn parse_process_names(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(", ").map(|s| s.trim().to_string()).collect()
+}
+
+/// A sync root holds `messages/` or `media/captured.jsonl`; anything else
+/// would report "0 bad" for a mistyped `--root`.
+fn has_bus_layout(root: &Path) -> bool {
+    root.join("messages").is_dir() || root.join("media/captured.jsonl").exists()
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    #[test]
+    fn bus_layout_needs_messages_or_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!super::has_bus_layout(tmp.path()));
+        std::fs::create_dir(tmp.path().join("messages")).unwrap();
+        assert!(super::has_bus_layout(tmp.path()));
+        let tmp2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp2.path().join("media")).unwrap();
+        std::fs::write(tmp2.path().join("media/captured.jsonl"), "").unwrap();
+        assert!(super::has_bus_layout(tmp2.path()));
+    }
+
+    use super::parse_process_names;
+
+    #[test]
+    fn parse_process_names_splits_comma_joined_reply() {
+        assert_eq!(
+            parse_process_names("Finder, KakaoTalk, System Events"),
+            vec!["Finder", "KakaoTalk", "System Events"]
+        );
+        assert_eq!(parse_process_names(""), Vec::<String>::new());
+        assert_eq!(parse_process_names("Finder"), vec!["Finder"]);
+    }
+}

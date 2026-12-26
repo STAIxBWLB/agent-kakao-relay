@@ -1,0 +1,250 @@
+# agent-kakao-relay
+
+[한국어](README.ko.md)
+
+A relay for macOS that reads the KakaoTalk rooms you choose and writes their messages to local JSON files. It works through the macOS Accessibility interface of the KakaoTalk app.
+
+> **Unofficial.** This project is not affiliated with, endorsed by or supported by Kakao Corp. KakaoTalk is a trademark of its owner.
+>
+> **Early development, not ready for general use.** There is no release. The local controls are not secured yet ([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)), and there is no guided setup or removal ([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7)). Read [Risks](#risks) before you run anything.
+
+The programs are still called `maru-kakao-relay` (the service and command line, Rust) and `maru-kakao-driver` (the part that operates KakaoTalk, Swift). [#3](https://github.com/STAIxBWLB/agent-kakao-relay/issues/3) will rename them to `agent-kakao-relay` and `agent-kakao-driver`.
+
+## What it does
+
+- Opens each enabled room once a day, or at an interval, and reads the most recent messages.
+- Writes one JSON file per message, and skips messages it has already written.
+- Optionally presses `Save` on file messages and records where each file was saved.
+- Optionally sends text to rooms on a separate allowlist. This is off by default.
+- Shows status and room settings on a local web page.
+
+It does not:
+
+- use a Kakao API, the network protocol or KakaoTalk's own database. It sees only what the app shows on screen.
+- fetch the full history. A cycle reads at most 100 recent messages per room (30 by default), and KakaoTalk itself loads about 60 rows when a room opens.
+- download photos that are shown in the chat. It records that a photo was there.
+- send images or files.
+- work without disturbing you. Reading opens the room window and brings KakaoTalk to the front, and **it can mark the chat as read**.
+
+## Risks
+
+- **Your account.** KakaoTalk may restrict accounts that it judges to be automated. Read the [KakaoTalk terms](https://www.kakao.com/policy/terms?lang=ko&type=ts) and the [abnormal use policy](https://talksafety.kakao.com/policy/stability/abnormalusage) and decide for yourself. This project gives no assurance that its use is permitted.
+- **Other people.** The messages, names and files belong to other people too. Follow the privacy law that applies to you, collect only the rooms you need, and never publish what you collect.
+- **Plain files.** Collected messages are not encrypted. If the data folder is inside a folder that a sync service copies, every device and person with access to that folder can read them.
+- **Local web page.** It has no token by default. Any program or user on the same Mac that can reach the port can read its data and change its settings. Keep `ui.bind` on `127.0.0.1` and set `ui.token` until [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4) is done.
+- **Sample rooms.** Rooms are not off by default. If no config file exists, the first start writes the example config, and its 12 invented rooms are all enabled. Write your own config first.
+- **Accessibility and Automation permissions.** They let the programs control other apps on the Mac. Grant them only to binaries that you built yourself or trust.
+
+[SECURITY.md](SECURITY.md) lists the known limits and explains how to report a vulnerability in private.
+
+## Requirements
+
+- macOS 13 or later. CI builds and tests on macOS 15 with Apple silicon. Nothing else is tested automatically.
+- KakaoTalk for Mac, signed in, on a logged-in and unlocked desktop. CI does not run KakaoTalk, so a new KakaoTalk version can break reading.
+- To build: a Rust toolchain, and Swift 5.9 or later (Xcode or its command line tools). Node.js is needed only for the web page tests.
+
+The reader knows the Korean and English labels of the KakaoTalk interface. The automatic answer to one file warning works only in English (see [Files](#files)).
+
+## How data flows
+
+```text
+KakaoTalk window
+  -> maru-kakao-driver      reads the window as text, frames and labels
+  -> maru-kakao-relay       finds sender, time, text and attachments
+  -> <sync_root>/messages/  one JSON file per message
+```
+
+Everything stays on the Mac unless `sync_root` is in a synced folder. The relay itself uploads nothing.
+
+| Place | Content |
+| --- | --- |
+| `<sync_root>/messages/<room-slug>/YYYY-MM-DD/` | Messages with room title, sender name, text and attachment names |
+| `<sync_root>/media/captured.jsonl` | One line per saved file: room, sender, file name, size, path |
+| `<sync_root>/rooms/rooms.json` | The room list from the last scan: titles, last-message previews, settings. It can include rooms you did not enable. |
+| `<sync_root>/status/` | `relay.json` (heartbeat, every 60 seconds) and `last-cycle.json` (result of the last cycle) |
+| `<sync_root>/outbox/` | Send requests (`pending/`) and their results (`done/`), with the message text |
+| `files.download_dir` | The files that KakaoTalk saved |
+| `~/.maru-kakao-relay/` | `config.yaml`, programs (`bin/`), and `state/` with logs, read history and diagnostics |
+
+Logs and state files can contain room titles, sender names and file names. Treat them like messages.
+
+## Build and test
+
+```bash
+git clone https://github.com/STAIxBWLB/agent-kakao-relay
+cd agent-kakao-relay
+cargo build --release
+helpers/maru-kakao-driver/build.sh --no-install
+```
+
+This makes `target/release/maru-kakao-relay` and `helpers/maru-kakao-driver/target/maru-kakao-driver`. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
+
+## Try it
+
+There is no supported installation yet. These steps are for developers.
+
+1. Write the config **before** the first start. Copy the example, delete its sample rooms, and add your own. Start with your own chat with yourself.
+
+   ```bash
+   mkdir -p ~/.maru-kakao-relay/bin
+   cp config.example.yaml ~/.maru-kakao-relay/config.yaml
+   ```
+
+2. Put both programs in the same folder.
+
+   ```bash
+   cp target/release/maru-kakao-relay ~/.maru-kakao-relay/bin/
+   cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
+   ```
+
+3. Sign them. macOS ties the Accessibility permission to the signature, so an unsigned rebuild loses it. `deploy/sign.sh` creates a self-signed identity in your login keychain the first time.
+
+   ```bash
+   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
+   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-driver com.maru.kakao-relay.driver
+   ```
+
+4. Allow both programs in System Settings > Privacy & Security > Accessibility, and `maru-kakao-relay` to control System Events under Automation. Then check. `doctor` can show the permission prompts and starts KakaoTalk when it is not running.
+
+   ```bash
+   ~/.maru-kakao-relay/bin/maru-kakao-relay doctor
+   ```
+
+5. Start the relay in a terminal and open <http://127.0.0.1:8787>. Stop it with Ctrl-C.
+
+   ```bash
+   ~/.maru-kakao-relay/bin/maru-kakao-relay
+   ```
+
+`maru-kakao-relay install` writes a LaunchAgent so that the relay runs at login. It does not load it, but prints the command that does. `deploy/setup.sh` does all steps at once **and starts the service immediately**, so use it only when your own config is already in place.
+
+To remove the relay, unload the service if you loaded it (`launchctl bootout gui/$(id -u)/com.maru.kakao-relay`), then delete `~/Library/LaunchAgents/com.maru.kakao-relay.plist`, `~/.maru-kakao-relay/` and the data folder, and remove both programs from the Accessibility list.
+
+## Configuration
+
+The file is `~/.maru-kakao-relay/config.yaml`. [config.example.yaml](config.example.yaml) explains every key.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `sync_root` | `~/kakao-relay-data` | Data folder. If a sync service copies it, everyone with access to that folder can read the messages. |
+| `chats[]` | see [Risks](#risks) | Rooms. `name` must match the KakaoTalk title exactly. |
+| `chats[].enabled` | `false` | Read this room |
+| `chats[].send_allowed` | `false` | Allow sending to this room |
+| `chats[].priority` | `medium` | `high`, `medium` or `low` |
+| `chats[].kind` | not set | `direct` or `group`, to tell apart two rooms with the same title |
+| `schedule.time` | not set (example: `"03:00"`) | Daily run, `HH:MM` in Korean time ([#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5)). If the Mac was asleep, it runs once later the same day. |
+| `poll_interval_seconds` | `300` | Used only without `schedule`. Minimum 60. |
+| `read_limit` | `30` | Messages per room and cycle. Maximum 100. |
+| `collect.expand_long` | `true` | Open long messages to read their full text |
+| `files.enabled` | `false` | Save files, see [Files](#files) |
+| `send.enabled` | `false` | Master switch for sending |
+| `kakao.self_chat` | not set | Your chat with yourself, the only target of the send test |
+| `ui.bind` | `127.0.0.1:8787` | Address of the web page |
+| `ui.token` | not set | If set, `/api/*` needs `Authorization: Bearer <token>` |
+
+The defaults above apply to a key that is missing. The example config sets some keys itself.
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| `maru-kakao-relay` | Run the service and the web page |
+| `install` | Write the LaunchAgent file |
+| `pause`, `resume` | Stop and restart collecting and sending |
+| `status [--json]` | Show whether collection works |
+| `rooms add TITLE` | Register a room by its exact title |
+| `rooms disable TITLE` | Stop reading a room, keep its history |
+| `rooms rename OLD NEW` | Follow a renamed room, keep its folder |
+| `doctor` | Check permissions, config and KakaoTalk |
+| `repair-messages`, `repair-senders`, `repair-engines` | Find duplicate or wrong records from earlier versions |
+| `help <command>` | Show details |
+
+`rooms` needs a running relay. The `repair-*` commands only list what they would do. With `--apply --plan <id>` they move exactly the listed files to a quarantine folder and delete nothing.
+
+## Message format
+
+`kakao-msg/v1`, one file per message, `messages/<room-slug>/YYYY-MM-DD/<hhmmss>-<hash>.json`:
+
+```json
+{
+  "schema": "kakao-msg/v1",
+  "provider": "kakao",
+  "kind": "message",
+  "message": {
+    "id": "sha256:830ec8932d314c967007dc363966da19c2650800d7165497a23fe866f9897514",
+    "chat": "Garden Club",
+    "room_slug": "garden-club",
+    "sender": "Mina Han",
+    "is_me": false,
+    "text": "Seeds arrive on Friday.",
+    "sent_at": "2026-03-02T19:30:00+09:00",
+    "sent_at_estimated": false,
+    "captured_at": "2026-03-03T03:00:41+09:00",
+    "engine": "maru-kakao-driver",
+    "attachments": []
+  }
+}
+```
+
+- `sender` is `(me)` for your own messages and `(unknown)` when the screen does not show who wrote it.
+- `sent_at` has minute precision. When `sent_at_estimated` is `true`, the date or time was inferred. Do not treat it as observed.
+- `attachments` holds `{"type": "photo" | "file", "name": ..., "path": null}`. The saved path of a file is in `media/captured.jsonl`.
+- `text_truncated: true` appears only when a long message could not be opened. `text` is then the 500-character preview.
+- `id` is made from room, minute, sender and text. Identical messages in one minute get different ids.
+
+[docs/native-reader.md](docs/native-reader.md) describes how these values are read from the screen.
+
+## Files
+
+With `files.enabled: true` the relay presses `Save` on file messages in enabled rooms. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
+
+Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
+
+- Files above `files.max_mb` (50) are skipped. At most `files.per_cycle_limit` (30) are saved per room and cycle.
+- KakaoTalk warns before it saves a file from someone who is not on your friends list. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself.
+- Every other dialog is left open for you.
+
+Files come from other people. Check them before you open them.
+
+## Sending
+
+Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allowed: true`. Put a request in `outbox/pending/<id>.json`:
+
+```json
+{
+  "schema": "kakao-send/v1",
+  "id": "2026-03-03-garden-001",
+  "chat": "Garden Club",
+  "text": "Thank you, see you on Friday.",
+  "attachment": null,
+  "requested_by": "example-script",
+  "requested_at": "2026-03-03T09:00:00+09:00"
+}
+```
+
+The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": true, "error": null, "sent_at": "..."}`. The title must match exactly one room. A failed or unverified send is never repeated, because the first try may have arrived. Look at the chat before you send again with a new `id`.
+
+Anyone who can write to that folder can send in your name to the allowed rooms. Keep it off if you do not need it.
+
+## Troubleshooting
+
+Start with `maru-kakao-relay status` and `maru-kakao-relay doctor`. The log is `~/.maru-kakao-relay/state/relay.log`.
+
+| Symptom | What to do |
+| --- | --- |
+| Accessibility permission missing after a rebuild | Sign the new binary with `deploy/sign.sh`. If that does not help, remove the entry from the Accessibility list and add it again. |
+| Nothing is collected | Check that KakaoTalk is signed in, the screen is unlocked and the relay is not paused. |
+| `[SEARCH_MISS]` | No room has this exact title. Compare spaces, emoji and punctuation, or use `rooms rename` if the room was renamed. |
+| `[AMBIGUOUS]` | Two rooms have the same title. Set `kind`, or rename one in KakaoTalk. |
+| `[SEARCH_ACTIVE]` | KakaoTalk is showing a search. Close the search. |
+| `[NOT_FRONTMOST]` | Another app kept the focus. Run the collection when nobody uses the Mac. |
+| `[DIALOG_OPEN]`, `[DIALOG_LEFT_OPEN]` | A KakaoTalk dialog is waiting. Answer it yourself. |
+| `[SEND_UNVERIFIED]` | The send could not be confirmed. Look at the chat. It is not repeated. |
+| Bind error at start | Another relay is running, or `ui.bind` is in use. |
+| Wrong senders or missing messages after a KakaoTalk update | The layout may have changed. Open an issue with an **invented** example, see [CONTRIBUTING.md](CONTRIBUTING.md). |
+
+Never attach real dumps, logs, screenshots or names to an issue.
+
+## License
+
+[MIT](LICENSE). Vendored code is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Planned work is in [#1](https://github.com/STAIxBWLB/agent-kakao-relay/issues/1), changes are in [CHANGELOG.md](CHANGELOG.md).

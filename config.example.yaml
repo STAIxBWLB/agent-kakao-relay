@@ -1,0 +1,126 @@
+# maru-kakao-relay configuration
+# Location: ~/.maru-kakao-relay/config.yaml
+# All paths support ~ expansion.
+
+kakao:
+  # The room the UI send test targets: your own chat with yourself, named
+  # exactly as KakaoTalk shows it. There is no default. An older config's
+  # kmsg.self_chat is migrated here on load.
+  self_chat: "Notes to Self"
+
+# Collection runs once per day at this KST wall-clock time. The value must be
+# strict HH:MM (00:00-23:59). If the Mac wakes later, one same-day catch-up
+# run is performed; paused runs remain due until resumed. Omit this whole
+# block only when intentionally retaining legacy interval mode.
+schedule:
+  time: "03:00"
+
+# Used only when `schedule` is omitted: seconds between collection cycles
+# (minimum 60). The heartbeat is written every 60 seconds whatever this is.
+poll_interval_seconds: 300
+read_limit: 30
+
+# Collected messages, file records and send requests go here as plain files.
+# A folder that a sync service copies shares them with every device and
+# person that has access to it.
+sync_root: ~/kakao-relay-data
+
+# Managed rooms (read + optionally send). `enabled` means managed/read;
+# `send_allowed` is a separate allowlist: being readable never implies
+# being writable.
+# The 12 rooms below are invented samples. Replace them with your own rooms,
+# named exactly as KakaoTalk shows them, before you start the relay.
+chats:
+  - name: "샘플 스터디"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Garden Club"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Chess Circle"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Book Swap"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Lantern Society"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "주말 등산 모임"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "알고리즘 스터디"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Team Notes"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Coffee Chat"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "독서 모임"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "Weekend Hikers"
+    enabled: true
+    priority: medium
+    send_allowed: false
+  - name: "사진 동호회"
+    enabled: true
+    priority: medium
+    send_allowed: false
+
+media:
+  # Extra directories to watch for incoming media (correlation phase).
+  cache_dirs: []
+
+# File capture: press the Save button on file bubbles in managed rooms and
+# record what landed in <sync_root>/media/captured.jsonl.
+files:
+  # Master switch: no file bubble is ever pressed while this is false.
+  enabled: false
+  # REQUIRED when enabled, and it must be the exact folder KakaoTalk uses in
+  # Settings > Chats > "Download to:". Save drops the file there with no
+  # dialog, and the relay verifies the arrival in this folder only.
+  # download_dir: ~/Downloads/kakao
+  # Move new captures into <download_dir>/<room_slug>/ after arrival.
+  # Enable only after checking consumers use saved_path.
+  room_folders: false
+  # Files whose size label exceeds this are skipped without pressing Save.
+  max_mb: 50
+  # Upper bound on Save presses per room per cycle.
+  per_cycle_limit: 30
+  # Accepted but unused: the pass lists every loaded transcript row once
+  # and no longer pages.
+  max_pages: 5
+  # Accessibility backend: auto (the native maru-kakao-driver when installed,
+  # else disabled), maru-kakao-driver (or its legacy alias axhelper).
+  # system-events disables file UI collection: it cannot detect Save dialogs.
+  helper: auto
+  # Wall-clock budget for one room's file pass, in seconds (0 disables it).
+  room_time_budget_secs: 120
+  # Answer KakaoTalk's non-friend download warning after a Save: the driver
+  # presses OK once, only on this exact sheet ("This user is not on your
+  # friends list. Do you still want to download this file?", Cancel, OK).
+  # Any other dialog waits for the operator. false leaves every dialog to
+  # the operator.
+  accept_nonfriend_warning: true
+
+send:
+  # Master switch: NOTHING is ever sent while this is false.
+  enabled: false
+
+ui:
+  bind: 127.0.0.1:8787
+  # Optional bearer token required for /api/* requests.
+  # token: "change-me"

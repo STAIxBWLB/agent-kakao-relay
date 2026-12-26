@@ -1,0 +1,1102 @@
+//! What each command says, as pure functions that fill a shared
+//! `Report` from data. Nothing here probes, reads files or prints; the
+//! terminal boundary is `cli_output`.
+use crate::config::ConfigError;
+use crate::files::DRIVER_NAME;
+use crate::kakao::{KakaoProbe, NO_CHAT_UI};
+use crate::repair::{EngineRepairPlan, Failure, RepairPlan, SenderRepairPlan};
+use crate::service::{Goal, Launchd, Service};
+use chrono::{DateTime, FixedOffset};
+use serde_json::Value;
+use staix_cli_output::{
+    cell_width, terminal_text, Counts, KvOptions, MarkerName, Report, Role, TableOptions,
+};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+pub const TOOL: &str = "maru-kakao-relay";
+pub const PLIST_LABEL: &str = "com.maru.kakao-relay";
+/// The daemon writes the heartbeat every 60 seconds; three missed ones mean
+/// it is not running.
+const STALE_AFTER_SECS: i64 = 180;
+const OPEN_CHAT_LIST: &str = "Open the KakaoTalk chat list on this Mac";
+const SYNC_ROOT_STEP: &str =
+    "Check that this account can write to the sync root and that the disk \
+                              has free space, or set sync_root in the config to another folder";
+/// Works whether the daemon runs or not: without the file, status shows how
+/// to start it.
+const NEW_HEARTBEAT: &str = "status again in a minute, when a running daemon has written a new \
+                             heartbeat. If nothing changes, move status/relay.json out of the \
+                             sync root and run status again";
+
+/// The step for a failed write whose error has no kind.
+pub fn writable(place: &str) -> String {
+    format!("Check that this account can write to {place} and that the disk has free space")
+}
+
+/// The step for each way a config can fail, for every command that loads it.
+pub fn config_step(err: &ConfigError) -> String {
+    const FILE: &str = "~/.maru-kakao-relay/config.yaml";
+    match err {
+        ConfigError::NotFound(_) => {
+            "Start the relay once without a command: it writes a starter config".into()
+        }
+        ConfigError::NotAccessible(_) => {
+            format!("Check that {FILE} is a file this account can read")
+        }
+        ConfigError::Invalid(_) => format!("Fix {FILE}"),
+        ConfigError::NotWritten(_) => writable("~/.maru-kakao-relay"),
+    }
+}
+
+/// The step for a heartbeat file that does not hold a heartbeat.
+pub fn heartbeat_step() -> String {
+    format!("Run {NEW_HEARTBEAT}")
+}
+
+// ---------------------------------------------------------------------------
+// Shared wording
+
+pub fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// A path or argument as one shell word.
+pub fn shell_quote(raw: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !raw.is_empty() && raw.chars().all(plain) {
+        raw.to_string()
+    } else {
+        format!("'{}'", raw.replace('\'', r"'\''"))
+    }
+}
+
+/// `45s`, `12m`, `3h5m`, `5d15h`.
+fn span(secs: i64) -> String {
+    let two = |big: i64, unit: &str, small: i64, sub: &str| {
+        if small == 0 {
+            format!("{big}{unit}")
+        } else {
+            format!("{big}{unit}{small}{sub}")
+        }
+    };
+    match secs {
+        ..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m", secs / 60),
+        3_600..86_400 => two(secs / 3_600, "h", secs % 3_600 / 60, "m"),
+        _ => two(secs / 86_400, "d", secs % 86_400 / 3_600, "h"),
+    }
+}
+
+fn relative(at: &DateTime<FixedOffset>, now: &DateTime<FixedOffset>) -> String {
+    let secs = (*now - *at).num_seconds();
+    match secs {
+        0 => "now".to_string(),
+        1.. => format!("{} ago", span(secs)),
+        _ => format!("in {}", span(-secs)),
+    }
+}
+
+fn time(value: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+/// A next step: a command to copy, or an instruction in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Run(String),
+    Do(String),
+}
+
+fn step(report: &mut Report, step: &Step) {
+    match step {
+        Step::Run(command) => {
+            report.next(command);
+        }
+        // Words wrap as text: a shell continuation would be wrong here.
+        Step::Do(text) => bullet(report, MarkerName::Next, text, true),
+    }
+}
+
+/// A bullet row. A path stays whole and may overflow the line; any other long
+/// token breaks, so it cannot.
+fn bullet(report: &mut Report, marker: MarkerName, text: &str, nested: bool) {
+    let long = |word: &str| !word.contains('/') && cell_width(word) > 40;
+    let whole = !text.split_whitespace().any(long);
+    let before = std::mem::replace(&mut report.options.keep_tokens_whole, whole);
+    report.bullet(marker, text, nested);
+    report.options.keep_tokens_whole = before;
+}
+
+// ---------------------------------------------------------------------------
+// Help
+
+pub struct Topic {
+    pub name: &'static str,
+    args: &'static str,
+    summary: &'static str,
+    description: &'static str,
+    flags: &'static [(&'static str, &'static str)],
+    example: &'static str,
+}
+
+const SERVICE: &[Topic] = &[
+    Topic {
+        name: "install",
+        args: "",
+        summary: "Write the LaunchAgent plist",
+        description: "Writes ~/Library/LaunchAgents/com.maru.kakao-relay.plist for this binary. \
+                      It does not load the agent; the output names the command that does.",
+        flags: &[],
+        example: "install",
+    },
+    Topic {
+        name: "pause",
+        args: "",
+        summary: "Stop polling and sending",
+        description: "Sets the pause flag. The daemon keeps running and reads the flag within a \
+                      second.",
+        flags: &[],
+        example: "pause",
+    },
+    Topic {
+        name: "resume",
+        args: "",
+        summary: "Start polling and sending again",
+        description: "Clears the pause flag. The daemon reads the change within a second.",
+        flags: &[],
+        example: "resume",
+    },
+    Topic {
+        name: "status",
+        args: "[--json]",
+        summary: "Show whether collection is working",
+        description: "Shows problems first, then the last cycle and the next run, from the \
+                      daemon's heartbeat.",
+        flags: &[("--json", "Print the heartbeat file as JSON")],
+        example: "status --json",
+    },
+    Topic {
+        name: "rooms",
+        args: "add TITLE | disable TITLE | rename OLD NEW",
+        summary: "Manage rooms through the local relay",
+        description: "Quote titles that contain spaces. Add and rename validate the exact title in KakaoTalk. Disable stops collection and retains history. Rename keeps the original slug.",
+        flags: &[],
+        example: "rooms rename \"Old title\" \"New title\"",
+    },
+    Topic {
+        name: "doctor",
+        args: "",
+        summary: "Check permissions, config and KakaoTalk",
+        description: "Runs every check a deploy needs and names the fix for each failure. It may \
+                      show a macOS permission prompt and starts KakaoTalk when it is not running. \
+                      Exits 1 when a check fails.",
+        flags: &[],
+        example: "doctor",
+    },
+];
+
+const APPLY: (&str, &str) = ("--apply", "Move the records (default: dry run)");
+const SYNC_ROOT: (&str, &str) = ("--root <dir>", "Sync root (default: from the config)");
+const QUARANTINE: (&str, &str) = ("--quarantine <dir>", "New folder for the moved records");
+const PLAN: (&str, &str) = ("--plan <id>", "Move only if the plan is still this one");
+const REPAIR_ARGS: &str = "[--apply [--plan <id>]] [--root <dir>] [--quarantine <dir>]";
+
+const MAINTENANCE: &[Topic] = &[
+    Topic {
+        name: "repair-messages",
+        args: REPAIR_ARGS,
+        summary: "Quarantine duplicate messages",
+        description: "Finds messages that were filed more than once and moves the extra copies \
+                      to a quarantine folder. Nothing is deleted.",
+        flags: &[
+            APPLY,
+            PLAN,
+            ("--root <dir>", "Messages folder (default: from the config)"),
+            QUARANTINE,
+        ],
+        example: "repair-messages --root ~/bus/messages",
+    },
+    Topic {
+        name: "repair-senders",
+        args: REPAIR_ARGS,
+        summary: "Quarantine records with a wrong sender",
+        description: "Finds records whose sender is an unread count, and moves those that have a \
+                      corrected copy to a quarantine folder. Pause the relay before --apply.",
+        flags: &[APPLY, PLAN, SYNC_ROOT, QUARANTINE],
+        example: "repair-senders --root ~/bus",
+    },
+    Topic {
+        name: "repair-engines",
+        args: REPAIR_ARGS,
+        summary: "Quarantine copies left by the old reader",
+        description: "Finds messages the removed kmsg reader filed again, and moves those copies \
+                      to a quarantine folder. The native copies stay.",
+        flags: &[APPLY, PLAN, SYNC_ROOT, QUARANTINE],
+        example: "repair-engines --root ~/bus",
+    },
+];
+
+pub fn topics() -> impl Iterator<Item = &'static Topic> {
+    SERVICE.iter().chain(MAINTENANCE)
+}
+
+pub fn topic(name: &str) -> Option<&'static Topic> {
+    topics().find(|topic| topic.name == name)
+}
+
+impl Topic {
+    pub fn usage(&self) -> String {
+        format!("{TOOL} {} {}", self.name, self.args)
+            .trim_end()
+            .to_string()
+    }
+}
+
+/// `  <label>  <text>` rows in two aligned columns.
+fn columns(report: &mut Report, rows: &[(&str, &str)]) {
+    let width = rows.iter().map(|row| cell_width(row.0)).max().unwrap_or(0);
+    for (label, text) in rows {
+        let pad = " ".repeat(width - cell_width(label));
+        report.note(&format!("{label}{pad}  {text}"), Some(Role::Value));
+    }
+}
+
+const COMMON_FLAGS: [(&str, &str); 3] = [
+    ("--color=auto|always|never", "When to use color"),
+    ("--ascii", "Use ASCII markers"),
+    ("-h, --help", "Show this help and do nothing else"),
+];
+
+pub fn help(report: &mut Report) {
+    report.header(TOOL, "Help", None).section("Usage", None);
+    report
+        .note(&format!("{TOOL} [command] [options]"), Some(Role::Value))
+        .note(&format!("{TOOL} help <command>"), Some(Role::Value));
+    let rows = |topics: &'static [Topic]| topics.iter().map(|topic| (topic.name, topic.summary));
+    let mut service = vec![("(no command)", "Run the collection daemon")];
+    service.extend(rows(SERVICE));
+    report.section("Service", None);
+    columns(report, &service);
+    report.section("Maintenance", Some("dry runs unless --apply is given"));
+    columns(report, &rows(MAINTENANCE).collect::<Vec<_>>());
+    report.section("Options", None);
+    columns(report, &COMMON_FLAGS);
+}
+
+pub fn help_topic(report: &mut Report, topic: &Topic) {
+    report
+        .header(TOOL, &format!("Help: {}", topic.name), None)
+        .section("Usage", None)
+        .note(&topic.usage(), Some(Role::Value))
+        .section("Description", None)
+        .note(topic.description, Some(Role::Value));
+    let flags: Vec<_> = topic.flags.iter().chain(&COMMON_FLAGS).copied().collect();
+    report.section("Flags", Some(&flags.len().to_string()));
+    columns(report, &flags);
+    report
+        .section("Example", None)
+        .note(&format!("{TOOL} {}", topic.example), Some(Role::Accent));
+}
+
+// ---------------------------------------------------------------------------
+// status
+
+pub struct StatusView<'a> {
+    pub paused: bool,
+    /// The heartbeat, or `None` when the file does not exist.
+    pub heartbeat: Option<&'a Value>,
+    pub sync_root: &'a str,
+    /// Files with an unanswered KakaoTalk dialog, from the relay's state.
+    pub awaiting: usize,
+    /// Files whose Save press timed out: a dialog may or may not be open.
+    pub unknown_presses: usize,
+    pub service: &'a Service,
+    pub now: DateTime<FixedOffset>,
+}
+
+const BUILD_DRIVER: &str = "Run helpers/maru-kakao-driver/build.sh in the relay checkout";
+const GRANT_DRIVER: &str = "System Settings > Privacy & Security > Accessibility: turn on \
+                            maru-kakao-driver, or remove it and add it again if it is on";
+
+/// The step for a reason KakaoTalk blocks collection, the same in `status`
+/// and `doctor`; `None` when the reason names no known state. Tags come
+/// first: a reason can also hold a room name.
+fn kakao_step(why: &str) -> Option<Step> {
+    let holds = |texts: &[&str]| texts.iter().any(|text| why.contains(text));
+    let say = |text: &str| Some(Step::Do(text.to_string()));
+    if holds(&["[NOT_FRONTMOST]"]) {
+        say("Quit or dismiss the app that holds the focus; the relay tries again by itself")
+    } else if holds(&[
+        "[DIALOG_OPEN]",
+        "[DIALOG_LEFT_OPEN]",
+        "close any KakaoTalk window",
+    ]) {
+        say("Close the open dialog in KakaoTalk; the relay tries again by itself")
+    } else if holds(&["not installed"]) {
+        say(BUILD_DRIVER)
+    } else if holds(&["not granted Accessibility"]) {
+        say(GRANT_DRIVER)
+    } else if holds(&["not running"]) {
+        say("Open KakaoTalk on this Mac; install it first if it is missing")
+    } else if holds(&["is locked"]) {
+        say("Unlock KakaoTalk on this Mac")
+    } else if holds(&["login form"]) {
+        say("Log in to KakaoTalk on this Mac")
+    } else if holds(&["main KakaoTalk window", "not on the Chats tab"]) {
+        say(OPEN_CHAT_LIST)
+    } else {
+        None
+    }
+}
+
+struct Finding {
+    marker: MarkerName,
+    text: String,
+    steps: Vec<Step>,
+}
+
+pub fn status(report: &mut Report, view: &StatusView) {
+    let doctor = || vec![Step::Run(format!("{TOOL} doctor"))];
+    let empty = Value::Null;
+    let data = view.heartbeat.unwrap_or(&empty);
+    let beat = time(&data["heartbeat_at"]);
+    let age = beat.map(|at| (view.now - at).num_seconds());
+    let live = age.is_some_and(|secs| secs.abs() <= STALE_AFTER_SECS);
+    // A future or unreadable time says nothing about the daemon.
+    let undated = view.heartbeat.is_some() && !live && age.is_none_or(|secs| secs < 0);
+    let state = match (live, view.paused, data["state"].as_str()) {
+        _ if undated && view.paused => "paused, daemon state unknown",
+        _ if undated => "daemon state unknown",
+        (false, true, _) => "paused, daemon not running",
+        (false, false, _) => "daemon not running",
+        (true, true, Some("paused")) => "paused",
+        (true, true, _) => "pausing",
+        (true, false, Some("paused")) => "resuming",
+        (true, false, _) => "running",
+    };
+    let heard = match &beat {
+        Some(at) => format!("heartbeat {}", relative(at, &view.now)),
+        None if undated => "heartbeat time unreadable".to_string(),
+        None => "no heartbeat".to_string(),
+    };
+    report.header(TOOL, "Status", None);
+    report.note(&format!("{state}, {heard}, {}", view.sync_root), None);
+
+    let mut findings = Vec::new();
+    let mut add = |marker, text: String, steps| {
+        findings.push(Finding {
+            marker,
+            text,
+            steps,
+        })
+    };
+    // What the steps to start the daemon rest on is said with them.
+    let unsure = view
+        .service
+        .unknown()
+        .map_or(String::new(), |what| format!(" ({what})"));
+    let start = || view.service.steps(Goal::Run);
+    if view.heartbeat.is_none() {
+        add(
+            MarkerName::Fail,
+            format!("No heartbeat yet: the daemon has not run with this sync root{unsure}."),
+            start(),
+        );
+    } else if !live {
+        // Restarting is for a daemon that is known to be silent.
+        let (text, next) = match &beat {
+            Some(at) if undated => (
+                format!(
+                    "The heartbeat is dated {} from now.",
+                    span((*at - view.now).num_seconds())
+                ),
+                vec![Step::Do(format!(
+                    "Check this Mac's clock, then run {NEW_HEARTBEAT}"
+                ))],
+            ),
+            Some(at) => (
+                format!(
+                    "The daemon looks stopped: its last heartbeat was {}{unsure}.",
+                    relative(at, &view.now)
+                ),
+                start(),
+            ),
+            None => (
+                "The heartbeat has no readable time.".into(),
+                vec![Step::Do(heartbeat_step())],
+            ),
+        };
+        add(MarkerName::Fail, text, next);
+    }
+    if data["sync_root_writable"] == false {
+        let text = "The relay cannot write to the sync root.".into();
+        // Doctor only checks that the folders exist.
+        add(
+            MarkerName::Fail,
+            text,
+            vec![Step::Do(SYNC_ROOT_STEP.into())],
+        );
+    }
+    if data["kakao"]["ready"] == false {
+        let why = data["kakao"]["detail"].as_str().unwrap_or("no detail");
+        // Collection goes on in this one state; every other one blocks it.
+        let (marker, steps) = if why.contains(NO_CHAT_UI) {
+            (MarkerName::Warn, vec![Step::Do(OPEN_CHAT_LIST.into())])
+        } else {
+            (
+                MarkerName::Fail,
+                kakao_step(why).map_or_else(doctor, |step| vec![step]),
+            )
+        };
+        add(marker, format!("KakaoTalk is not ready: {why}"), steps);
+    }
+    let none = Vec::new();
+    let rows = |name: &str| data[name].as_array().unwrap_or(&none).as_slice();
+    let slug = |row: &Value| row["slug"].as_str().unwrap_or("(unknown)").to_string();
+    let failing = rows("rooms_failing");
+    for row in failing {
+        let count = row["count"].as_u64().unwrap_or(1) as usize;
+        let text = format!(
+            "{}: not read for {}",
+            slug(row),
+            plural(count, "cycle", "cycles in a row")
+        );
+        add(MarkerName::Fail, text, Vec::new());
+    }
+    // The heartbeat takes these rooms from that file; it holds no reason.
+    if let Some(last) = findings.last_mut().filter(|_| !failing.is_empty()) {
+        let text = "See the detail in ~/.maru-kakao-relay/state/rooms-failing.json";
+        last.steps = vec![Step::Do(text.into())];
+    }
+    let mut add = |marker, text: String, steps| {
+        findings.push(Finding {
+            marker,
+            text,
+            steps,
+        })
+    };
+    let rooms = rows("rooms");
+    let failed = |row: &&Value| row["error"].is_string();
+    for row in rooms.iter().filter(failed) {
+        if !failing.iter().any(|other| other["slug"] == row["slug"]) {
+            let text = format!("{}: an error in the last cycle", slug(row));
+            add(MarkerName::Warn, text, Vec::new());
+        }
+    }
+    // One pointer to the reasons covers these rooms.
+    if let Some(last) = findings.last_mut().filter(|last| last.steps.is_empty()) {
+        last.steps = vec![Step::Run(format!("{TOOL} status --json"))];
+    }
+    let before = findings.len();
+    let truncated = |row: &&Value| row["truncated"] == true;
+    for row in rooms.iter().filter(truncated) {
+        findings.push(Finding {
+            marker: MarkerName::Warn,
+            text: format!("{}: the last read may miss older messages", slug(row)),
+            steps: Vec::new(),
+        });
+    }
+    // Recovering them is not something the relay does.
+    if let Some(last) = findings[before..].last_mut() {
+        last.steps = vec![Step::Do("Read them in KakaoTalk".into())];
+    }
+    if view.awaiting > 0 {
+        findings.push(Finding {
+            marker: MarkerName::Warn,
+            text: format!(
+                "{} for an answer in KakaoTalk.",
+                plural(view.awaiting, "file waits", "files wait")
+            ),
+            steps: vec![Step::Do("Answer the save dialog in KakaoTalk".into())],
+        });
+    }
+    if view.unknown_presses > 0 {
+        findings.push(Finding {
+            marker: MarkerName::Warn,
+            text: format!(
+                "{} after a Save press that timed out.",
+                plural(
+                    view.unknown_presses,
+                    "file has not arrived",
+                    "files have not arrived"
+                )
+            ),
+            steps: vec![Step::Do(
+                "Answer the save dialog if KakaoTalk shows one; otherwise download the file there \
+                 by hand"
+                    .into(),
+            )],
+        });
+    }
+    if let Some(error) = data["last_error"].as_str().filter(|text| !text.is_empty()) {
+        // `push_error` puts the time in front.
+        let stamped = error.split_once(' ').and_then(|(at, rest)| {
+            let at = DateTime::parse_from_rfc3339(at).ok()?;
+            Some(format!("Last error, {}: {rest}", relative(&at, &view.now)))
+        });
+        findings.push(Finding {
+            marker: MarkerName::Warn,
+            text: stamped.unwrap_or_else(|| format!("Last error: {error}")),
+            steps: Vec::new(),
+        });
+    }
+    if !findings.is_empty() {
+        report.section("Attention", Some(&findings.len().to_string()));
+        for finding in &findings {
+            bullet(report, finding.marker, &finding.text, false);
+            for next in &finding.steps {
+                step(report, next);
+            }
+        }
+    }
+
+    if view.heartbeat.is_none() {
+        return;
+    }
+    let when = |name: &str| time(&data[name]).map(|at| relative(&at, &view.now));
+    let started = when("last_cycle_started");
+    let cycle = if live && data["schedule"]["running"] == true {
+        format!(
+            "running, started {}",
+            started.as_deref().unwrap_or("just now")
+        )
+    } else {
+        when("last_cycle_finished").map_or("none since the daemon started".into(), |at| {
+            format!("finished {at}")
+        })
+    };
+    let next = time(&data["next_run_at"])
+        .or_else(|| time(&data["next_poll_at"]))
+        .map_or("not scheduled".into(), |at| {
+            if at <= view.now {
+                "due".into()
+            } else {
+                relative(&at, &view.now)
+            }
+        });
+    let news = |row: &&Value| row["new"].as_u64().unwrap_or(0) > 0;
+    let failures = rooms.iter().filter(failed).count();
+    let counts = if rooms.is_empty() {
+        "none in the last cycle".to_string()
+    } else {
+        format!(
+            "{} read, {} with news, {failures} failed, {} truncated",
+            rooms.len() - failures,
+            rooms.iter().filter(news).count(),
+            rooms.iter().filter(truncated).count()
+        )
+    };
+    let files = data["files_captured_last_cycle"].as_u64().unwrap_or(0);
+    let send = match data["send_enabled"].as_bool() {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "unknown",
+    };
+    report.section("Collection", None).kv(
+        &[
+            ("State", state.to_string()),
+            ("Last cycle", cycle),
+            ("Next run", next),
+            ("Rooms", counts),
+            ("Files", format!("{files} captured in the last cycle")),
+            ("Send", send.to_string()),
+        ],
+        2,
+        &KvOptions::default(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+
+/// What the probes found. `doctor` in `main.rs` collects it.
+pub struct DoctorFacts {
+    pub config_path: String,
+    pub config: Result<(), ConfigError>,
+    pub sync_root: String,
+    pub sync: Result<(), String>,
+    pub managed_rooms: usize,
+    /// How many processes System Events listed.
+    pub automation: Result<usize, String>,
+    pub files_enabled: bool,
+    /// Why file collection has no safe backend, when it has none.
+    pub files: Result<(), String>,
+    pub driver: Option<String>,
+    /// The driver's own Accessibility answer; `None` without a driver.
+    pub trusted: Option<Result<bool, String>>,
+    pub kakao: KakaoProbe,
+}
+
+struct Check {
+    name: &'static str,
+    marker: MarkerName,
+    detail: String,
+    step: Option<Step>,
+}
+
+fn doctor_checks(facts: &DoctorFacts) -> Vec<Check> {
+    use MarkerName::{Absent, Fail, Ok as Good, Unknown, Warn};
+    let check = |name, marker, detail: String, step| Check {
+        name,
+        marker,
+        detail,
+        step,
+    };
+    let say = |text: &str| Some(Step::Do(text.to_string()));
+    // Name the path unless the error already does.
+    let at = |path: &str, err: &str| {
+        if err.contains(path) {
+            err.to_string()
+        } else {
+            format!("{path}: {err}")
+        }
+    };
+    let mut checks = Vec::new();
+    let configured = facts.config.is_ok();
+    checks.push(match &facts.config {
+        Ok(()) => check("Config", Good, facts.config_path.clone(), None),
+        Err(err) => check(
+            "Config",
+            Fail,
+            at(&facts.config_path, &err.to_string()),
+            say(&config_step(err)),
+        ),
+    });
+    if configured {
+        checks.push(match &facts.sync {
+            Ok(()) => check(
+                "Sync root",
+                Good,
+                format!("{} (writable)", facts.sync_root),
+                None,
+            ),
+            Err(err) => check(
+                "Sync root",
+                Fail,
+                at(&facts.sync_root, err),
+                say(SYNC_ROOT_STEP),
+            ),
+        });
+        let rooms = plural(facts.managed_rooms, "managed room", "managed rooms");
+        checks.push(if facts.managed_rooms == 0 {
+            check(
+                "Rooms",
+                Warn,
+                rooms,
+                say("Add a room in the web UI, or under chats in the config"),
+            )
+        } else {
+            check("Rooms", Good, rooms, None)
+        });
+    } else {
+        for name in ["Sync root", "Rooms", "File collection"] {
+            let detail = "not checked, the config did not load".into();
+            checks.push(check(name, Unknown, detail, None));
+        }
+    }
+    checks.push(match &facts.automation {
+        Ok(count) => check(
+            "Automation",
+            Good,
+            format!("System Events granted ({count} processes visible)"),
+            None,
+        ),
+        Err(err) => check(
+            "Automation",
+            Fail,
+            format!("System Events did not answer: {err}"),
+            say(
+                "System Settings > Privacy & Security > Automation: allow maru-kakao-relay to \
+                 control System Events; if it is allowed already, run doctor again",
+            ),
+        ),
+    });
+    let driver_ok = match (&facts.driver, &facts.trusted) {
+        (Some(path), Some(Ok(true))) => {
+            let detail = format!("Accessibility granted, {path}");
+            checks.push(check("Driver", Good, detail, None));
+            true
+        }
+        // No answer is not a denial.
+        (Some(path), Some(Err(err))) => {
+            let detail = format!("cannot tell whether Accessibility is granted to {path}: {err}");
+            let next = "Run doctor again; if it still fails, rebuild the driver with \
+                        helpers/maru-kakao-driver/build.sh";
+            checks.push(check("Driver", Fail, detail, say(next)));
+            false
+        }
+        (Some(path), _) => {
+            let detail = format!("Accessibility is not granted to {path}");
+            checks.push(check("Driver", Fail, detail, say(GRANT_DRIVER)));
+            false
+        }
+        (None, _) => {
+            let detail = format!("{DRIVER_NAME} is not installed");
+            checks.push(check("Driver", Fail, detail, say(BUILD_DRIVER)));
+            false
+        }
+    };
+    if configured {
+        checks.push(match (facts.files_enabled, &facts.files) {
+            (false, _) => check("File collection", Absent, "off in the config".into(), None),
+            (true, Ok(())) => check("File collection", Good, "on".into(), None),
+            (true, Err(why)) => check(
+                "File collection",
+                Fail,
+                why.trim_start_matches("files: ").to_string(),
+                if why.contains("binary found") {
+                    say(BUILD_DRIVER)
+                } else {
+                    say("Set files.helper to auto in the config")
+                },
+            ),
+        });
+    }
+    let probe = &facts.kakao;
+    checks.push(match (&probe.block, probe.ready) {
+        // The driver check already names this failure and its step. Anything
+        // else the status command found is a problem of its own.
+        (Some(why), _)
+            if !driver_ok
+                && (why.contains("not installed") || why.contains("not granted Accessibility")) =>
+        {
+            check(
+                "KakaoTalk",
+                Unknown,
+                "not read, the driver check failed".into(),
+                None,
+            )
+        }
+        (Some(why), _) => {
+            // Else the driver's status command failed or gave no usable answer.
+            let next = kakao_step(why).or_else(|| {
+                say(
+                    "Open KakaoTalk on this Mac and run doctor again; if it still fails, rebuild \
+                     the driver with helpers/maru-kakao-driver/build.sh",
+                )
+            });
+            check("KakaoTalk", Fail, format!("blocks collection: {why}"), next)
+        }
+        (None, Some(true)) => check("KakaoTalk", Good, format!("ready, {}", probe.detail), None),
+        (None, Some(false)) => check(
+            "KakaoTalk",
+            Warn,
+            format!("not ready, {}", probe.detail),
+            say(OPEN_CHAT_LIST),
+        ),
+        (None, None) => check("KakaoTalk", Unknown, probe.detail.clone(), None),
+    });
+    checks
+}
+
+/// Fill the report; true when no check failed.
+pub fn doctor(report: &mut Report, facts: &DoctorFacts) -> bool {
+    let checks = doctor_checks(facts);
+    report.header(TOOL, "Doctor", None);
+    let count = |marker| checks.iter().filter(|check| check.marker == marker).count();
+    let (failed, warnings) = (count(MarkerName::Fail), count(MarkerName::Warn));
+    if failed + warnings > 0 {
+        report.section("Attention", Some(&(failed + warnings).to_string()));
+        for marker in [MarkerName::Fail, MarkerName::Warn] {
+            for check in checks.iter().filter(|check| check.marker == marker) {
+                bullet(
+                    report,
+                    marker,
+                    &format!("{}: {}", check.name, check.detail),
+                    false,
+                );
+                if let Some(next) = &check.step {
+                    step(report, next);
+                }
+            }
+        }
+    }
+    report.section("Checks", None);
+    for check in &checks {
+        let detail = match check.marker {
+            MarkerName::Fail => "failed",
+            MarkerName::Warn => "needs attention",
+            _ => &check.detail,
+        };
+        bullet(
+            report,
+            check.marker,
+            &format!("{}: {detail}", check.name),
+            false,
+        );
+    }
+    report.summary(&Counts {
+        failed: failed as i64,
+        warnings: warnings as i64,
+        unknown: count(MarkerName::Unknown) as i64,
+        ok: count(MarkerName::Ok) as i64,
+    });
+    failed == 0
+}
+
+// ---------------------------------------------------------------------------
+// install, pause, resume
+
+pub fn installed(report: &mut Report, replaced: bool, service: &Service) {
+    let note = if replaced {
+        " (replaced the existing one)"
+    } else {
+        ""
+    };
+    let wrote = format!("Wrote {}{note}", service.plist_path);
+    bullet(report, MarkerName::Ok, &wrote, false);
+    if service.launchd == Launchd::Unknown {
+        let text = "Service state unknown: macOS did not say whether the relay is loaded";
+        bullet(report, MarkerName::Unknown, text, false);
+    }
+    report.section("Next steps", None);
+    for next in service.steps(Goal::Reload) {
+        step(report, &next);
+    }
+    report.next(&format!("{TOOL} doctor")).note(
+        "doctor checks the two grants macOS asks for: Accessibility for maru-kakao-driver \
+         and Automation (System Events) for maru-kakao-relay.",
+        Some(Role::Value),
+    );
+}
+
+pub fn paused(report: &mut Report, paused: bool, changed: bool) {
+    let text = match (paused, changed) {
+        (true, true) => "Paused. The daemon picks this up within a second.",
+        (false, true) => "Resumed. The daemon picks this up within a second.",
+        (true, false) => "Already paused. Nothing changed.",
+        (false, false) => "Not paused. Nothing changed.",
+    };
+    bullet(report, MarkerName::Ok, text, false);
+}
+
+// ---------------------------------------------------------------------------
+// repair-*
+
+/// A path as text. One that the terminal cannot show as it is gets its
+/// escaped, quoted form, so two files never look the same.
+pub fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    if printable(path) && !text.starts_with('"') {
+        text
+    } else {
+        format!("{path:?}")
+    }
+}
+
+fn relative_path(path: &Path, root: &Path) -> String {
+    shown(path.strip_prefix(root).unwrap_or(path))
+}
+
+fn repair_header(report: &mut Report, name: &str, apply: bool, rows: &[(&str, String)]) {
+    report.header(TOOL, name, None);
+    let mode = if apply {
+        "moves the listed records"
+    } else {
+        "dry run, nothing is moved"
+    };
+    report
+        .note(mode, None)
+        .section("Summary", None)
+        .kv(rows, 2, &KvOptions::default());
+}
+
+/// One row per record, the action word first. Moves come before kept records.
+fn records(report: &mut Report, rows: &[(bool, String)]) {
+    if rows.is_empty() {
+        return;
+    }
+    let moves = rows.iter().filter(|row| row.0).count();
+    let count = format!("{moves} to move, {} to keep", rows.len() - moves);
+    report.section("Records", Some(&count));
+    let (first, last): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.0);
+    for (moved, text) in first.into_iter().chain(last) {
+        let (marker, action) = if *moved {
+            (MarkerName::Pending, "move")
+        } else {
+            (MarkerName::Absent, "keep")
+        };
+        bullet(report, marker, &format!("{action}  {text}"), false);
+    }
+}
+
+pub fn repair_messages(report: &mut Report, plan: &RepairPlan, apply: bool) {
+    let stats = &plan.stats;
+    let rows = [
+        ("Messages folder", plan.messages_root.display().to_string()),
+        ("Scanned", stats.files_scanned.to_string()),
+        ("Keep", stats.kept.to_string()),
+        ("Move", stats.quarantined.to_string()),
+        ("Unparseable (kept)", stats.skipped_unparseable.to_string()),
+        ("Ambiguous groups", stats.ambiguous_groups.to_string()),
+    ];
+    repair_header(report, "Repair messages", apply, &rows);
+    let mut per_room: Vec<_> = stats.per_room.iter().collect();
+    per_room.sort();
+    if !per_room.is_empty() {
+        let rows: Vec<Vec<_>> = per_room
+            .into_iter()
+            .map(|(slug, (kept, moved))| {
+                vec![
+                    slug.as_str().into(),
+                    kept.to_string().into(),
+                    moved.to_string().into(),
+                ]
+            })
+            .collect();
+        report.section("Rooms", None);
+        // A long slug wraps; every path below is whole.
+        let whole = std::mem::take(&mut report.options.keep_tokens_whole);
+        report
+            .table(
+                &["Room", "Keep", "Move"],
+                &rows,
+                Some(0),
+                &TableOptions::default(),
+            )
+            .expect("three columns");
+        report.options.keep_tokens_whole = whole;
+    }
+    let path = |path: &Path| relative_path(path, &plan.messages_root);
+    let mut rows: Vec<_> = plan
+        .quarantine
+        .iter()
+        .map(|file| (true, path(file)))
+        .collect();
+    rows.sort();
+    let mut skipped: Vec<_> = plan
+        .skipped
+        .iter()
+        .map(|(file, err)| (false, format!("{} ({err})", path(file))))
+        .collect();
+    skipped.sort();
+    rows.extend(skipped);
+    // Last, so a large store does not push the moves out of sight above.
+    let mut kept: Vec<_> = plan.keep.iter().map(|file| (false, path(file))).collect();
+    kept.sort();
+    rows.extend(kept);
+    records(report, &rows);
+}
+
+pub fn repair_senders(report: &mut Report, plan: &SenderRepairPlan, apply: bool) {
+    fn counts<T>(records: &[(T, String, bool)]) -> String {
+        let fixed = records.iter().filter(|record| record.2).count();
+        format!(
+            "{} bad, {fixed} with a corrected copy, {} without",
+            records.len(),
+            records.len() - fixed
+        )
+    }
+    let rows = [
+        ("Sync root", plan.sync_root.display().to_string()),
+        ("Envelopes", counts(&plan.envelopes)),
+        ("Manifest lines", counts(&plan.manifest_lines)),
+        ("Unreadable (kept)", plan.unreadable.to_string()),
+    ];
+    repair_header(report, "Repair senders", apply, &rows);
+    // The bad sender is an unread count and a time on two lines.
+    let sender = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut rows = Vec::new();
+    for (path, raw, corrected) in &plan.envelopes {
+        let path = relative_path(path, &plan.sync_root);
+        rows.push((*corrected, format!("{path} (sender: {})", sender(raw))));
+    }
+    for (index, raw, corrected) in &plan.manifest_lines {
+        let line = format!("{}:{}", crate::repair::MANIFEST, index + 1);
+        rows.push((*corrected, format!("{line} (sender: {})", sender(raw))));
+    }
+    records(report, &rows);
+}
+
+pub fn repair_engines(report: &mut Report, plan: &EngineRepairPlan, apply: bool) {
+    let rows = [
+        ("Sync root", plan.sync_root.display().to_string()),
+        ("Copies to move", plan.pairs.len().to_string()),
+        ("kmsg envelopes", plan.kmsg_scanned.to_string()),
+        ("Native envelopes", plan.native_scanned.to_string()),
+        ("Unreadable (kept)", plan.unreadable.to_string()),
+    ];
+    repair_header(report, "Repair engines", apply, &rows);
+    let mut rows: Vec<_> = plan
+        .pairs
+        .iter()
+        .map(|(kmsg, native, hours)| {
+            let gap = if *hours == 0 {
+                "same time"
+            } else {
+                "12 hours apart"
+            };
+            let kmsg = relative_path(kmsg, &plan.sync_root);
+            let native = relative_path(native, &plan.sync_root);
+            (true, format!("{kmsg} (copy of {native}, {gap})"))
+        })
+        .collect();
+    let natives: BTreeSet<_> = plan.pairs.iter().map(|pair| &pair.1).collect();
+    rows.extend(natives.into_iter().map(|native| {
+        let native = relative_path(native, &plan.sync_root);
+        (false, format!("{native} (native copy)"))
+    }));
+    records(report, &rows);
+}
+
+/// Whether a printed command can carry `path`: the terminal output drops
+/// control characters, so such a path would name another folder.
+pub fn printable(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|text| terminal_text(text, true) == text)
+}
+
+fn quoted(path: &Path) -> String {
+    shell_quote(&path.display().to_string())
+}
+
+/// The dry run that shows the records as they are now, for a new folder.
+pub fn repair_dry_run(command: &str, root: &Path) -> String {
+    format!("{TOOL} {command} --root {}", quoted(root))
+}
+
+/// The command that applies the plan just shown: the same folders, and the id
+/// that makes it refuse when the store has changed since.
+pub fn repair_apply(command: &str, root: &Path, dir: &Path, plan: &str) -> String {
+    format!(
+        "{TOOL} {command} --apply --plan {plan} --root {} --quarantine {}",
+        quoted(root),
+        quoted(dir)
+    )
+}
+
+/// How a dry run ends.
+pub fn repair_next(report: &mut Report, moves: usize, next: &str) {
+    if moves == 0 {
+        nothing_to_move(report);
+    } else {
+        report.section("Next step", None).next(next);
+    }
+}
+
+/// How `--apply` ends when every record was moved.
+pub fn repair_moved(report: &mut Report, moves: usize, dir: &Path) {
+    if moves == 0 {
+        return nothing_to_move(report);
+    }
+    report.section("Result", None);
+    let moved = plural(moves, "record", "records");
+    let text = format!("Moved {moved} to {}", dir.display());
+    bullet(report, MarkerName::Ok, &text, false);
+}
+
+fn nothing_to_move(report: &mut Report) {
+    report.section("Result", None);
+    bullet(report, MarkerName::Ok, "Nothing to move.", false);
+}
+
+/// Why `--apply` stopped, and what it had moved by then.
+pub fn repair_failure(failure: &Failure, dir: &Path) -> String {
+    let why = &failure.why;
+    match failure.moved {
+        0 => format!("{why}; no record was quarantined"),
+        1 => format!("{why}; 1 record was already moved to {}", dir.display()),
+        n => format!("{why}; {n} records were already moved to {}", dir.display()),
+    }
+}

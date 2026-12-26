@@ -1,0 +1,282 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const View = require('../src/static/dashboard.js');
+
+const count = (chat, fields = {}) => ({ chat, read: 30, new: 0, files: 0, files_failed: 0, files_awaiting: 0, error: null, truncated: false, ...fields });
+const names = (rows) => rows.map((row) => row.chat);
+
+test('blocked rooms come first, escalated ones on top, then news, then the rest', () => {
+  const groups = View.rooms({
+    room_counts: [count('A'), count('B', { new: 1 }), count('C', { error: 'x' }), count('D', { new: 5 }), count('E', { files_failed: 1 }), count('F')],
+    room_blockers: [{ chat: 'C', count: 9, escalated: false, detail: 'x' }, { chat: 'G', count: 3, escalated: true, detail: 'y' }, { chat: null, count: 1 }],
+  });
+  assert.deepEqual(names(groups.blocked), ['G', 'C', 'E']);
+  assert.equal(groups.blocked[0].tried, false);
+  assert.deepEqual(names(groups.news), ['D', 'B']);
+  assert.deepEqual(names(groups.unchanged), ['A', 'F']);
+});
+
+test('a room without new messages still counts as news for a file or a truncated read', () => {
+  const groups = View.rooms({ room_counts: [count('A', { files: 1 }), count('B', { truncated: true })] });
+  assert.deepEqual(names(groups.news), ['A', 'B']);
+  assert.deepEqual(View.rooms({}), { blocked: [], news: [], unchanged: [] });
+});
+
+const night = (date, fields = {}) => ({ date, outcome: 'completed', finished_at: date + 'T04:31:00+09:00', rooms_read: 5, rooms_failed: 0, new_messages: 2, files_captured: 1, duration_seconds: 65, ...fields });
+
+test('the summary falls back to the last night after a restart', () => {
+  assert.equal(View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: null, nights: [] }), null);
+  const last = View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: null, nights: [night('2026-12-22'), night('2026-12-23', { rooms_failed: 1 })] });
+  assert.equal(last.at, '2026-12-23T04:31:00+09:00');
+  assert.equal(last.duration, '1분 5초');
+  assert.equal(last.bad, true);
+  const cycle = { outcome: 'completed', rooms_read: 3, rooms_failed: 0, rooms_truncated: 1, duration_seconds: 9, finished_at: 't', kind: 'manual' };
+  const shown = View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: cycle, last_cycle_new_messages: 4, last_cycle_files: 2, nights: [night('2026-12-22')] });
+  assert.deepEqual([shown.read, shown.messages, shown.files, shown.bad], [3, 4, 2, false]);
+});
+
+test('the strip shows 14 KST dates, a missed night as a gap, and not a night that is still ahead', () => {
+  const all = Array.from({ length: 15 }, (_, i) => night('2026-12-' + String(9 + i).padStart(2, '0')));
+  // 01:00 KST on the 24th is still the 23rd in UTC.
+  const now = Date.parse('2026-12-24T01:00:00+09:00');
+  let strip = View.nights(all, now);
+  assert.equal(strip.length, 14);
+  assert.equal(strip.at(-1).date, '2026-12-23');
+  strip = View.nights([night('2026-12-20', { outcome: 'blocked' }), night('2026-12-22', { rooms_failed: 1 }), night('2026-12-24')], now);
+  assert.deepEqual(strip.map((day) => day.state), ['blocked', 'none', 'failed', 'none', 'ok']);
+  assert.deepEqual(View.nights([], now), []);
+});
+
+test('a room turned off since its failure is not listed, tried or not', () => {
+  const blocker = (chat, managed) => ({ chat, count: 2, escalated: false, detail: 'x', managed });
+  const groups = View.rooms({
+    room_counts: [count('Off', { error: 'x' }), count('On', { error: 'x' })],
+    room_blockers: [blocker('Off', false), blocker('On', true), blocker('Off untried', false), blocker('On untried', true)],
+  });
+  assert.deepEqual(names(groups.blocked), ['On', 'On untried']);
+  assert.deepEqual([groups.news, groups.unchanged], [[], []]);
+});
+
+test('the empty text claims no unread rooms after a cycle has read some', () => {
+  assert.match(View.emptyText({ last_cycle_summary: null }, 0), /아직 읽은 방/);
+  assert.match(View.emptyText({ last_cycle_summary: { rooms_read: 40 } }, 0), /현재 또는 최근/);
+  assert.match(View.emptyText({ last_cycle_summary: null }, 3), /새 소식/);
+});
+
+test('a room waiting for a Save answer stays a room to act on in later cycles', () => {
+  const waiting = (room, awaiting) => ({ room, name: 'a.zip', awaiting, pressed_at: 't' });
+  const status = {
+    room_counts: [count('Quiet'), count('Asked'), count('Off', { error: 'old' })],
+    room_blockers: [{ chat: 'Off', count: 1, escalated: false, detail: 'old', managed: false }],
+    files_awaiting_confirmation: [waiting('Asked', 'confirmation'), waiting('Asked', 'press-result-unknown'), waiting('Off', 'confirmation'), waiting('Not read', 'confirmation')],
+  };
+  const groups = View.rooms(status);
+  assert.deepEqual(names(groups.blocked), ['Asked', 'Off', 'Not read']);
+  assert.deepEqual(names(groups.unchanged), ['Quiet']);
+  assert.match(groups.blocked[0].problem, /카카오톡.*파일 2개/);
+  assert.doesNotMatch(groups.blocked[1].problem, /old/);
+  assert.equal(groups.blocked[2].tried, false);
+  // Answered, the room is quiet again.
+  assert.deepEqual(View.rooms({ ...status, files_awaiting_confirmation: [] }).blocked, []);
+});
+
+test('a newer night that did not complete is not hidden by the older green summary', () => {
+  const cycle = { outcome: 'completed', rooms_read: 3, rooms_failed: 0, rooms_truncated: 0, duration_seconds: 9, finished_at: '2026-12-23T04:31:00+09:00', kind: 'scheduled' };
+  const missed = (nights) => View.summary({ schedule: { mode: 'daily' }, last_cycle_summary: cycle, nights }).missed;
+  assert.equal(missed([night('2026-12-23')]), null);
+  assert.equal(missed([night('2026-12-22', { outcome: 'blocked' })]), null);
+  assert.deepEqual(missed([night('2026-12-23'), night('2026-12-24', { outcome: 'blocked' })]), { outcome: 'blocked', at: '2026-12-24T04:31:00+09:00' });
+});
+
+test('a history that cannot be read is not shown as an empty one', () => {
+  assert.equal(View.nightsEmptyText({ nights: [], nights_error: null }), '아직 예약 수집 기록이 없습니다.');
+  assert.match(View.nightsEmptyText({ nights: [], nights_error: 'cannot read x' }), /상태 폴더의 읽기 권한/);
+});
+
+test('a retry shows the entire scheduled night both before and after restart', () => {
+  const recorded = night('2026-12-23', { new_messages: 10, files_captured: 3, duration_seconds: 130 });
+  const cycle = { kind: 'scheduled', outcome: 'completed', finished_at: recorded.finished_at, duration_seconds: 8 };
+  const summary = last_cycle_summary => View.summary({ schedule: { mode: 'daily' }, nights: [recorded], last_cycle_summary,
+    last_cycle_new_messages: 0, last_cycle_files: 0 });
+  for (const s of [summary(cycle), summary(null)]) {
+    assert.deepEqual([s.messages, s.files, s.duration], [10, 3, '2분 10초']);
+  }
+  assert.equal(summary({ ...cycle, kind: 'manual' }).messages, 0);
+  // A cycle spanning midnight is recorded on the date it started.
+  recorded.finished_at = '2026-12-24T00:00:05+09:00';
+  assert.equal(summary({ ...cycle, finished_at: recorded.finished_at }).messages, 10);
+  assert.equal(summary({ ...cycle, finished_at: '2026-12-24T00:01:05+09:00' }).messages, 0);
+});
+
+test('KST dates are independent of the browser time zone', () => {
+  assert.equal(View.shortTime('2026-12-22T18:53:19Z'), '12-23 03:53');
+  assert.equal(View.shortTime('2026-12-23T03:53:19+09:00'), '12-23 03:53');
+  assert.equal(View.shortTime('2026-12-23', Date.parse('2026-12-23T00:00:00Z')), '12-23');
+  assert.equal(View.shortTime(null), '');
+});
+
+test('each relay blocker retains its code and explains the next step in Korean', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../src/kakao.rs'), 'utf8');
+  const variants = source.split('pub enum BlockerCause {')[1].split('}')[0];
+  const codes = [...variants.matchAll(/^ +([A-Z][a-zA-Z]+),/gm)].map(([, variant]) =>
+    variant.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase());
+  assert.ok(codes.includes('search_miss'));
+  for (const code of codes) {
+    assert.ok(View.causeText(code).startsWith(code));
+    assert.match(View.causeText(code), /[가-힣]/);
+  }
+  assert.match(View.diagnostic('[SEARCH_MISS] no matching row'), /^SEARCH_MISS .*이름/);
+  assert.equal(View.causeText('FUTURE_CODE'), 'FUTURE_CODE');
+  assert.equal(View.diagnostic('[FUTURE_CODE] technical detail'), '[FUTURE_CODE] technical detail');
+  assert.match(View.causeText('rename_pending'), /재시작/);
+});
+
+test('page labels and scripted copy all have catalog entries', () => {
+  const read = file => require('node:fs').readFileSync(require.resolve('../src/static/' + file), 'utf8');
+  for (const [, key] of read('index.html').matchAll(/data-(?:i18n|aria-label|placeholder|title)="(\w+)"/g)) {
+    assert.equal(typeof View.ko[key], 'string', key);
+  }
+  for (const [, key] of read('app.js').matchAll(/\bK\.(\w+)/g)) assert.ok(Object.hasOwn(View.ko, key), key);
+});
+
+test('diagnostics preserve the entire line and do not classify a room title', () => {
+  const prefix = '2026-12-23T04:31:00+09:00 read failed for [AI] SAMPLE_ROOM: ';
+  const line = prefix + 'maru-kakao-driver read: [SEARCH_MISS] no match';
+  assert.match(View.diagnostic(line), /^SEARCH_MISS .*이름/);
+  assert.match(View.diagnostic(prefix + 'driver refused: [SEARCH_MISS] no match'), /^SEARCH_MISS .*이름/);
+  assert.equal(View.diagnostic('read failed for [SEARCH_MISS] Sample: no match'), 'read failed for [SEARCH_MISS] Sample: no match');
+  assert.ok(View.diagnostic(line).endsWith('\n' + line));
+  for (const raw of [prefix + 'no match', prefix + '[OTHER] detail', 'unrecognised error']) {
+    assert.equal(View.diagnostic(raw), raw);
+  }
+  const wrong = 'the driver opened "A" instead of "B"';
+  assert.ok(View.diagnostic(wrong).endsWith(wrong));
+  const files = 'files Busy Bees: 3 file(s) failed to capture';
+  assert.ok(View.diagnostic(files).endsWith(files));
+  assert.doesNotMatch(View.diagnostic(files), /작업이 진행/);
+  const focused = '[NOT_FRONTMOST] focused: Sample';
+  assert.ok(View.diagnostic(focused).endsWith(focused));
+  for (const value of [null, undefined, '']) assert.equal(View.diagnostic(value), '');
+});
+
+test('send test and permission edits give different next steps', () => {
+  const raw = 'send test blocked: send.enabled is false';
+  assert.match(View.diagnostic(raw), /config[.]yaml.*send[.]enabled.*true/);
+  assert.ok(View.diagnostic(raw).endsWith(raw));
+  assert.match(View.causeText('sending_disabled'), /기존 전송 권한/);
+});
+
+test('legacy intervals report just the collecting cycle and partial nights stay completed', () => {
+  const recorded = night('2026-12-23', { rooms_failed: 1 });
+  const summary = View.summary({ schedule: { mode: 'legacy_interval' }, nights: [recorded],
+    last_cycle_summary: { ...recorded, kind: 'scheduled', duration_seconds: 6 },
+    last_cycle_new_messages: 1, last_cycle_files: 0 });
+  assert.deepEqual([summary.messages, summary.files, summary.duration], [1, 0, '0분 6초']);
+  for (const mode of ['legacy_interval', undefined]) {
+    const restart = View.summary({ schedule: { mode }, nights: [recorded] });
+    assert.equal(restart.result, 'completed');
+    assert.equal(restart.at, recorded.finished_at);
+    assert.match(View.ko.totals(restart), /읽은 방 5개 · 실패 1개/);
+    assert.doesNotMatch(View.ko.totals(restart), /undefined|새 메시지|파일|분/);
+    assert.equal(restart.messages, undefined);
+    assert.equal(restart.files, undefined);
+    assert.equal(restart.duration, undefined);
+  }
+  assert.match(View.resultLabel(summary.result, summary.failed), /완료.*실패/);
+  assert.equal(View.resultLabel('completed', 0), '완료');
+  assert.equal(View.resultLabel('blocked', 1), '차단됨');
+  assert.equal(View.label('failed'), '실패');
+});
+
+test('a blocked interval after a successful read stays visible through restart', () => {
+  const blocked = night('2026-12-23', { outcome: 'blocked', new_messages: 99 });
+  const status = { schedule: { mode: 'legacy_interval' }, nights: [blocked],
+    last_cycle_new_messages: 3, last_cycle_files: 0,
+    last_cycle_summary: { ...blocked, outcome: 'completed', kind: 'scheduled',
+      duration_seconds: 8, finished_at: '2026-12-23T04:11:00+09:00' } };
+  const current = View.summary(status);
+  assert.deepEqual(current.missed, { outcome: 'blocked', at: blocked.finished_at });
+  assert.equal(current.messages, 3);
+  assert.equal(current.duration, '0분 8초');
+  const restarted = View.summary({ ...status, last_cycle_summary: null });
+  assert.equal(restarted.bad, true);
+  assert.equal(restarted.result, 'blocked');
+  assert.equal(restarted.at, blocked.finished_at);
+  assert.equal(restarted.messages, undefined);
+});
+
+test('guard dialogs take precedence over generic chat and permission hints', () => {
+  const source = require('node:fs').readFileSync(require.resolve('../src/kakao_window.rs'), 'utf8');
+  const [, dialog] = source.match(/pub const DIALOG_OPEN: &str = "([^"]+)";/);
+  const line = 'chats-tab guard: 1:2: execution error: ' + dialog + ' (-2700)';
+  const hint = View.diagnostic(line);
+  assert.match(hint, /^DIALOG_OPEN .*대화상자.*닫/);
+  assert.ok(hint.endsWith(line));
+});
+
+test('an older history entry cannot replace a newer completed cycle with blocked totals', () => {
+  const previous = night('2026-12-23', { finished_at: '2026-12-23T03:00:00+09:00',
+    outcome: 'blocked', new_messages: 0, files_captured: 0 });
+  const cycle = { ...night(previous.date), kind: 'scheduled', duration_seconds: 18 };
+  const shown = View.summary({ schedule: { mode: 'daily' }, nights: [previous],
+    last_cycle_summary: cycle, last_cycle_new_messages: 9, last_cycle_files: 4 });
+  assert.deepEqual([shown.result, shown.messages, shown.files, shown.duration], ['completed', 9, 4, '0분 18초']);
+});
+
+test('queue and permission hints work outside the dashboard and retain the raw error', () => {
+  for (const [raw, hint] of [
+    ['send failed: driver refused: maru-kakao-driver send: [SEARCH_MISS] no match', /이름/],
+    ['maru-kakao-driver is not granted Accessibility', /현황/],
+    ['chats-tab guard: execution error: System Events (-1743)', /현황/],
+    ['cannot open the capture manifest: Permission denied', /권한/],
+  ]) {
+    const shown = View.diagnostic(raw);
+    assert.match(shown.split('\n')[0], hint);
+    assert.ok(shown.endsWith('\n' + raw));
+  }
+});
+
+test('a later blocked night leaves the previous daily retry totals intact', () => {
+  const collected = night('2026-12-23', { new_messages: 10, files_captured: 3, duration_seconds: 130 });
+  const blocked = night('2026-12-24', { outcome: 'blocked', new_messages: 0, files_captured: 0 });
+  const shown = View.summary({ schedule: { mode: 'daily' }, nights: [collected, blocked],
+    last_cycle_summary: { ...collected, kind: 'scheduled', duration_seconds: 8 },
+    last_cycle_new_messages: 0, last_cycle_files: 0 });
+  assert.deepEqual(shown.missed, { outcome: 'blocked', at: blocked.finished_at });
+  assert.deepEqual([shown.messages, shown.files, shown.duration], [10, 3, '2분 10초']);
+});
+
+test('missing driver guidance calls for installation, not an Accessibility grant', () => {
+  const raw = 'maru-kakao-driver not installed';
+  for (const shown of [View.diagnostic(raw), View.causeText('driver_unavailable')]) {
+    assert.match(shown, /설치|재배포/);
+    assert.doesNotMatch(shown, /손쉬운 사용/);
+  }
+  assert.ok(View.diagnostic(raw).endsWith('\n' + raw));
+});
+
+test('completed collection distinguishes no successful read from partial failure', () => {
+  assert.match(View.resultLabel('completed', 3, 0), /전체 실패/);
+  assert.match(View.resultLabel('completed', 3, 1), /일부 실패/);
+  assert.equal(View.resultLabel('completed', 0, 0), '완료');
+  assert.equal(View.resultLabel('blocked', 3, 0), '차단됨');
+});
+
+test('last activity keeps the year outside the current KST year', () => {
+  const midnight = Date.parse('2026-12-31T15:00:00Z');
+  assert.equal(View.shortTime('2026-12-20', midnight - 1), '12-20');
+  assert.equal(View.shortTime('2026-12-20', midnight), '2026-12-20');
+  assert.equal(View.shortTime('2027-12-20', midnight), '12-20');
+  assert.equal(View.shortTime('2027-12-20', midnight - 1), '2027-12-20');
+});
+
+test('the READMEs use no retired room labels', () => {
+  const read = file => require('node:fs').readFileSync(require.resolve('../' + file), 'utf8');
+  const readme = read('README.md');
+  for (const doc of [readme, read('README.ko.md')]) assert.doesNotMatch(doc, /as Rooms\.|Rooms scan/);
+  // Any bold Korean in the English README must be a dashboard label (it has none
+  // now). In README.ko.md bold is plain emphasis, so only the check above applies.
+  for (const [, label] of readme.matchAll(/\*\*([^*\n]*[가-힣][^*\n]*)\*\*/g)) {
+    assert.ok(Object.values(View.ko).includes(label), label);
+  }
+});

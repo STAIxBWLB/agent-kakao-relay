@@ -1,0 +1,250 @@
+# agent-kakao-relay
+
+[English](README.md)
+
+고른 카카오톡 방의 메시지를 읽어 Mac의 JSON 파일로 저장하는 macOS용 프로그램입니다. 카카오톡 앱을 macOS 손쉬운 사용(Accessibility) 기능으로 읽습니다.
+
+> **비공식 프로젝트입니다.** 주식회사 카카오와 관련이 없으며, 카카오의 승인이나 지원을 받지 않았습니다. 카카오톡은 해당 권리자의 상표입니다.
+>
+> **개발 초기라 아직 일반 사용에 맞지 않습니다.** 배포판이 없습니다. 로컬 제어 화면의 보안([#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4))과 설치와 제거 안내([#7](https://github.com/STAIxBWLB/agent-kakao-relay/issues/7))가 끝나지 않았습니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
+
+실행 파일 이름은 아직 `maru-kakao-relay`(서비스와 명령줄, Rust)와 `maru-kakao-driver`(카카오톡을 조작하는 부분, Swift)입니다. [#3](https://github.com/STAIxBWLB/agent-kakao-relay/issues/3)에서 `agent-kakao-relay`와 `agent-kakao-driver`로 바꿉니다.
+
+## 하는 일
+
+- 켜 둔 방을 하루 한 번 또는 일정한 간격으로 열어 최근 메시지를 읽습니다.
+- 메시지 하나를 JSON 파일 하나로 저장하고, 이미 저장한 메시지는 건너뜁니다.
+- 선택하면 파일 메시지의 `Save`를 누르고 저장된 위치를 기록합니다.
+- 선택하면 따로 허용한 방에 글을 보냅니다. 기본값은 꺼짐입니다.
+- 상태와 방 설정을 로컬 웹 화면에 보여 줍니다.
+
+하지 않는 일:
+
+- 카카오 API, 네트워크 프로토콜, 카카오톡 데이터베이스를 쓰지 않습니다. 앱 화면에 보이는 것만 읽습니다.
+- 지난 대화 전체를 가져오지 않습니다. 한 번에 방마다 최근 메시지를 최대 100개(기본 30개) 읽으며, 카카오톡도 방을 열 때 60행 정도만 불러옵니다.
+- 대화에 표시된 사진은 내려받지 않습니다. 사진이 있었다는 사실만 기록합니다.
+- 이미지나 파일을 보내지 않습니다.
+- 사용자를 방해하지 않고 동작하지는 못합니다. 읽을 때 방 창을 열고 카카오톡을 맨 앞으로 가져오며, **대화가 읽음으로 표시될 수 있습니다**.
+
+## 위험
+
+- **계정.** 카카오톡은 자동화로 판단한 계정의 이용을 제한할 수 있습니다. [카카오톡 약관](https://www.kakao.com/policy/terms?lang=ko&type=ts)과 [비정상 이용 정책](https://talksafety.kakao.com/policy/stability/abnormalusage)을 읽고 직접 판단하세요. 이 프로젝트는 사용이 허용된다고 보장하지 않습니다.
+- **다른 사람.** 메시지, 이름, 파일은 다른 사람의 것이기도 합니다. 적용되는 개인정보 보호법을 지키고, 필요한 방만 수집하고, 수집한 내용을 공개하지 마세요.
+- **일반 파일.** 수집한 메시지는 암호화되지 않습니다. 데이터 폴더가 동기화 폴더 안에 있으면 그 폴더에 접근할 수 있는 모든 기기와 사람이 읽을 수 있습니다.
+- **로컬 웹 화면.** 기본 상태에는 토큰이 없습니다. 같은 Mac에서 이 포트에 접근할 수 있는 프로그램과 사용자는 누구나 데이터를 읽고 설정을 바꿀 수 있습니다. [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4)가 끝날 때까지 `ui.bind`는 `127.0.0.1`로 두고 `ui.token`을 설정하세요.
+- **예시 방.** 방은 기본으로 꺼져 있지 않습니다. 설정 파일이 없으면 첫 실행 때 예시 설정이 만들어지고, 그 안의 지어낸 방 12개가 모두 켜져 있습니다. 설정 파일을 먼저 만드세요.
+- **손쉬운 사용과 자동화 권한.** 이 권한이 있으면 다른 앱을 조작할 수 있습니다. 직접 빌드했거나 믿을 수 있는 실행 파일에만 허용하세요.
+
+알려진 한계와 취약점 비공개 신고 방법은 [SECURITY.md](SECURITY.md)에 있습니다.
+
+## 필요한 것
+
+- macOS 13 이상. CI는 Apple silicon의 macOS 15에서 빌드하고 시험합니다. 그 밖의 환경은 자동으로 시험하지 않습니다.
+- 로그인된 Mac용 카카오톡. Mac도 로그인되어 있고 화면이 잠겨 있지 않아야 합니다. CI는 카카오톡을 실행하지 않으므로 카카오톡이 업데이트되면 읽기가 깨질 수 있습니다.
+- 빌드 도구: Rust 도구 모음과 Swift 5.9 이상(Xcode 또는 명령줄 도구). Node.js는 웹 화면 테스트에만 필요합니다.
+
+카카오톡 화면의 한국어와 영어 표시를 모두 인식합니다. 다만 파일 경고 하나에 자동으로 답하는 기능은 영어 화면에서만 동작합니다([파일](#파일) 참고).
+
+## 데이터 흐름
+
+```text
+카카오톡 창
+  -> maru-kakao-driver      창의 글자, 위치, 표시를 읽음
+  -> maru-kakao-relay       보낸 사람, 시각, 본문, 첨부를 찾음
+  -> <sync_root>/messages/  메시지마다 JSON 파일 하나
+```
+
+`sync_root`가 동기화 폴더에 있지 않으면 모든 데이터는 Mac에만 남습니다. 프로그램 자체는 아무것도 업로드하지 않습니다.
+
+| 위치 | 내용 |
+| --- | --- |
+| `<sync_root>/messages/<room-slug>/YYYY-MM-DD/` | 방 제목, 보낸 사람 이름, 본문, 첨부 이름이 든 메시지 |
+| `<sync_root>/media/captured.jsonl` | 저장한 파일마다 한 줄: 방, 보낸 사람, 파일 이름, 크기, 경로 |
+| `<sync_root>/rooms/rooms.json` | 마지막으로 읽은 방 목록: 제목, 마지막 메시지 미리보기, 설정. 켜지 않은 방도 들어갈 수 있습니다. |
+| `<sync_root>/status/` | `relay.json`(60초마다 갱신하는 동작 신호)과 `last-cycle.json`(마지막 수집 결과) |
+| `<sync_root>/outbox/` | 보내기 요청(`pending/`)과 결과(`done/`). 본문이 들어 있습니다. |
+| `files.download_dir` | 카카오톡이 저장한 파일 |
+| `~/.maru-kakao-relay/` | `config.yaml`, 실행 파일(`bin/`), 로그, 읽기 기록, 진단 자료가 든 `state/` |
+
+로그와 상태 파일에도 방 제목, 보낸 사람 이름, 파일 이름이 들어갈 수 있습니다. 메시지와 똑같이 다루세요.
+
+## 빌드와 테스트
+
+```bash
+git clone https://github.com/STAIxBWLB/agent-kakao-relay
+cd agent-kakao-relay
+cargo build --release
+helpers/maru-kakao-driver/build.sh --no-install
+```
+
+`target/release/maru-kakao-relay`와 `helpers/maru-kakao-driver/target/maru-kakao-driver`가 만들어집니다. 테스트 명령은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있으며 카카오톡이 없어도 됩니다.
+
+## 실행해 보기
+
+정식 설치 방법은 아직 없습니다. 아래 순서는 개발자용입니다.
+
+1. **처음 실행하기 전에** 설정 파일을 만듭니다. 예시를 복사해 예시 방을 지우고 내 방을 넣으세요. 나와의 채팅으로 시작하는 것이 좋습니다.
+
+   ```bash
+   mkdir -p ~/.maru-kakao-relay/bin
+   cp config.example.yaml ~/.maru-kakao-relay/config.yaml
+   ```
+
+2. 두 실행 파일을 같은 폴더에 둡니다.
+
+   ```bash
+   cp target/release/maru-kakao-relay ~/.maru-kakao-relay/bin/
+   cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
+   ```
+
+3. 서명합니다. macOS는 손쉬운 사용 권한을 서명에 연결하므로, 서명하지 않고 다시 빌드하면 권한이 사라집니다. `deploy/sign.sh`는 처음 실행할 때 로그인 키체인에 자체 서명 인증서를 만듭니다.
+
+   ```bash
+   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
+   deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-driver com.maru.kakao-relay.driver
+   ```
+
+4. 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 두 프로그램을 허용하고, 자동화에서 `maru-kakao-relay`가 System Events를 제어하도록 허용한 뒤 점검합니다. `doctor`는 권한 요청 창을 띄울 수 있고, 카카오톡이 꺼져 있으면 실행합니다.
+
+   ```bash
+   ~/.maru-kakao-relay/bin/maru-kakao-relay doctor
+   ```
+
+5. 터미널에서 실행하고 <http://127.0.0.1:8787>을 엽니다. Ctrl-C로 멈춥니다.
+
+   ```bash
+   ~/.maru-kakao-relay/bin/maru-kakao-relay
+   ```
+
+`maru-kakao-relay install`은 로그인할 때 자동으로 실행되도록 LaunchAgent 파일을 만듭니다. 바로 불러오지는 않고, 불러오는 명령을 알려 줍니다. `deploy/setup.sh`는 모든 단계를 한 번에 하고 **서비스를 바로 시작합니다**. 내 설정 파일이 이미 있을 때만 쓰세요.
+
+제거하려면 서비스를 불러온 경우 먼저 내리고(`launchctl bootout gui/$(id -u)/com.maru.kakao-relay`), `~/Library/LaunchAgents/com.maru.kakao-relay.plist`, `~/.maru-kakao-relay/`, 데이터 폴더를 지운 뒤 손쉬운 사용 목록에서 두 프로그램을 빼세요.
+
+## 설정
+
+설정 파일은 `~/.maru-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](config.example.yaml)에 있습니다.
+
+| 항목 | 기본값 | 뜻 |
+| --- | --- | --- |
+| `sync_root` | `~/kakao-relay-data` | 데이터 폴더. 동기화되는 폴더로 정하면 그 폴더에 접근할 수 있는 사람은 모두 메시지를 읽을 수 있습니다. |
+| `chats[]` | [위험](#위험) 참고 | 방 목록. `name`은 카카오톡의 방 제목과 정확히 같아야 합니다. |
+| `chats[].enabled` | `false` | 이 방을 읽음 |
+| `chats[].send_allowed` | `false` | 이 방에 보내기 허용 |
+| `chats[].priority` | `medium` | `high`, `medium`, `low` |
+| `chats[].kind` | 없음 | `direct`(1:1) 또는 `group`(단체). 제목이 같은 두 방을 구분할 때 씁니다. |
+| `schedule.time` | 없음(예시: `"03:00"`) | 매일 실행할 한국 시각 `HH:MM`([#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5)). 그때 Mac이 잠들어 있었으면 같은 날 나중에 한 번 실행합니다. |
+| `poll_interval_seconds` | `300` | `schedule`이 없을 때만 씁니다. 최소 60. |
+| `read_limit` | `30` | 한 번에 방마다 읽을 메시지 수. 최대 100. |
+| `collect.expand_long` | `true` | 긴 메시지를 열어 전체 본문을 읽음 |
+| `files.enabled` | `false` | 파일 저장([파일](#파일) 참고) |
+| `send.enabled` | `false` | 보내기 전체 스위치 |
+| `kakao.self_chat` | 없음 | 나와의 채팅. 보내기 시험은 이 방에만 보냅니다. |
+| `ui.bind` | `127.0.0.1:8787` | 웹 화면 주소 |
+| `ui.token` | 없음 | 설정하면 `/api/*`에 `Authorization: Bearer <token>`이 필요합니다. |
+
+기본값은 항목을 적지 않았을 때의 값입니다. 예시 설정은 일부 항목을 직접 지정합니다.
+
+## 명령
+
+| 명령 | 하는 일 |
+| --- | --- |
+| `maru-kakao-relay` | 서비스와 웹 화면 실행 |
+| `install` | LaunchAgent 파일 만들기 |
+| `pause`, `resume` | 수집과 보내기를 멈추고 다시 시작 |
+| `status [--json]` | 수집이 되고 있는지 표시 |
+| `rooms add TITLE` | 정확한 제목으로 방 등록 |
+| `rooms disable TITLE` | 방 읽기 중지, 기록은 유지 |
+| `rooms rename OLD NEW` | 이름이 바뀐 방을 이어서 수집, 폴더는 유지 |
+| `doctor` | 권한, 설정, 카카오톡 점검 |
+| `repair-messages`, `repair-senders`, `repair-engines` | 이전 버전이 남긴 중복 기록과 잘못된 기록 찾기 |
+| `help <command>` | 자세한 설명 |
+
+`rooms`는 relay가 실행 중이어야 합니다. `repair-*`는 무엇을 할지 보여 주기만 합니다. `--apply --plan <id>`를 붙이면 목록에 나온 파일만 격리 폴더로 옮기며, 아무것도 지우지 않습니다.
+
+## 메시지 형식
+
+`kakao-msg/v1`. 메시지마다 파일 하나이며 경로는 `messages/<room-slug>/YYYY-MM-DD/<hhmmss>-<hash>.json`입니다.
+
+```json
+{
+  "schema": "kakao-msg/v1",
+  "provider": "kakao",
+  "kind": "message",
+  "message": {
+    "id": "sha256:830ec8932d314c967007dc363966da19c2650800d7165497a23fe866f9897514",
+    "chat": "Garden Club",
+    "room_slug": "garden-club",
+    "sender": "Mina Han",
+    "is_me": false,
+    "text": "Seeds arrive on Friday.",
+    "sent_at": "2026-03-02T19:30:00+09:00",
+    "sent_at_estimated": false,
+    "captured_at": "2026-03-03T03:00:41+09:00",
+    "engine": "maru-kakao-driver",
+    "attachments": []
+  }
+}
+```
+
+- `sender`는 내 메시지면 `(me)`, 화면만으로 누가 썼는지 알 수 없으면 `(unknown)`입니다.
+- `sent_at`은 분 단위입니다. `sent_at_estimated`가 `true`이면 날짜나 시각을 추정한 것이므로 확인된 값으로 쓰지 마세요.
+- `attachments`에는 `{"type": "photo" | "file", "name": ..., "path": null}`이 들어갑니다. 파일이 저장된 경로는 `media/captured.jsonl`에 있습니다.
+- `text_truncated: true`는 긴 메시지를 열지 못했을 때만 나옵니다. 이때 `text`는 500자 미리보기입니다.
+- `id`는 방, 분, 보낸 사람, 본문으로 만듭니다. 같은 분에 온 똑같은 메시지는 서로 다른 id를 받습니다.
+
+화면에서 이 값을 읽는 방법은 [docs/native-reader.md](docs/native-reader.md)(영어)에 있습니다.
+
+## 파일
+
+`files.enabled: true`이면 켜 둔 방의 파일 메시지에서 `Save`를 누릅니다. `files.download_dir`를 카카오톡 설정의 Settings > Chats > "Download to:"와 **같은 폴더**로 지정하세요. 새 파일은 그 폴더에서만 찾습니다.
+
+파일을 저장할 때마다 `media/captured.jsonl`에 한 줄(`kakao-file/v1`)이 추가됩니다. 항목은 `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at`이며, 알 수 있으면 `message_id`도 들어갑니다. `adopted: true`는 파일과 메시지의 연결을 추정했다는 뜻입니다. 해석할 수 없는 줄은 건너뛰세요.
+
+- `files.max_mb`(50)보다 큰 파일은 건너뜁니다. 한 번에 방마다 `files.per_cycle_limit`(30)개까지만 저장합니다.
+- 친구가 아닌 사람의 파일을 저장할 때 카카오톡이 경고를 띄웁니다. `files.accept_nonfriend_warning`이 `true`(기본값)이면 그 경고의 영어 문구가 정확히 일치할 때만 `OK`를 한 번 누릅니다. 매번 직접 결정하려면 `false`로 바꾸세요.
+- 그 밖의 대화 상자는 사용자가 답하도록 그대로 둡니다.
+
+파일은 다른 사람이 보낸 것입니다. 열기 전에 확인하세요.
+
+## 보내기
+
+`send.enabled`가 `true`이고 **동시에** 그 방이 `send_allowed: true`일 때만 보냅니다. 요청 파일을 `outbox/pending/<id>.json`에 넣으세요.
+
+```json
+{
+  "schema": "kakao-send/v1",
+  "id": "2026-03-03-garden-001",
+  "chat": "Garden Club",
+  "text": "Thank you, see you on Friday.",
+  "attachment": null,
+  "requested_by": "example-script",
+  "requested_at": "2026-03-03T09:00:00+09:00"
+}
+```
+
+처리가 끝나면 파일을 `outbox/done/<id>.json`으로 옮기고 `"result": {"ok": true, "error": null, "sent_at": "..."}`를 덧붙입니다. 제목은 정확히 한 방과 일치해야 합니다. 첫 시도가 이미 전달됐을 수 있으므로, 실패했거나 확인하지 못한 보내기는 다시 시도하지 않습니다. 새 `id`로 다시 보내기 전에 대화를 직접 확인하세요.
+
+이 폴더에 쓸 수 있는 사람은 허용된 방에 사용자의 이름으로 글을 보낼 수 있습니다. 필요 없으면 꺼 두세요.
+
+## 문제 해결
+
+먼저 `maru-kakao-relay status`와 `maru-kakao-relay doctor`를 실행하세요. 로그는 `~/.maru-kakao-relay/state/relay.log`에 있습니다.
+
+| 증상 | 할 일 |
+| --- | --- |
+| 다시 빌드한 뒤 손쉬운 사용 권한이 없음 | 새 실행 파일을 `deploy/sign.sh`로 서명하세요. 그래도 안 되면 손쉬운 사용 목록에서 지우고 다시 추가하세요. |
+| 아무것도 수집되지 않음 | 카카오톡 로그인, 화면 잠금, 일시 정지 상태를 확인하세요. |
+| `[SEARCH_MISS]` | 제목이 정확히 같은 방이 없습니다. 띄어쓰기, 이모지, 문장 부호를 비교하고, 방 이름이 바뀌었으면 `rooms rename`을 쓰세요. |
+| `[AMBIGUOUS]` | 제목이 같은 방이 둘입니다. `kind`를 지정하거나 카카오톡에서 한쪽 이름을 바꾸세요. |
+| `[SEARCH_ACTIVE]` | 카카오톡에 검색이 열려 있습니다. 검색을 닫으세요. |
+| `[NOT_FRONTMOST]` | 다른 앱이 맨 앞에 있었습니다. Mac을 쓰지 않는 시간에 수집하세요. |
+| `[DIALOG_OPEN]`, `[DIALOG_LEFT_OPEN]` | 카카오톡 대화 상자가 답을 기다립니다. 직접 답하세요. |
+| `[SEND_UNVERIFIED]` | 보냈는지 확인하지 못했습니다. 대화를 확인하세요. 다시 보내지 않습니다. |
+| 시작할 때 주소 오류(bind) | 다른 relay가 실행 중이거나 `ui.bind` 주소를 이미 쓰고 있습니다. |
+| 카카오톡 업데이트 뒤 보낸 사람이 틀리거나 메시지가 빠짐 | 화면 구조가 바뀌었을 수 있습니다. **지어낸** 예시로 이슈를 만드세요. 방법은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있습니다. |
+
+실제 덤프, 로그, 화면 캡처, 이름은 이슈에 절대 첨부하지 마세요.
+
+## 라이선스
+
+[MIT](LICENSE). 포함된 외부 코드는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다. 앞으로의 계획은 [#1](https://github.com/STAIxBWLB/agent-kakao-relay/issues/1), 변경 내역은 [CHANGELOG.md](CHANGELOG.md)를 보세요.
