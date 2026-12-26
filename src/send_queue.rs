@@ -162,8 +162,9 @@ fn record_exists(path: &Path) -> Result<bool, String> {
 }
 
 fn read_record(path: &Path) -> Result<serde_json::Value, String> {
-    let bytes = fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    serde_json::from_slice(&bytes)
+    let file = crate::atomic_file::open_regular(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    serde_json::from_reader(std::io::BufReader::new(file))
         .ok()
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| format!("invalid queue record in {}", path.display()))
@@ -204,28 +205,31 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
     let settled = if has_final_record(&done_path)? {
         Settled::AlreadyFinal
     } else {
-        if !record_exists(marker)? {
-            return Err(format!("missing marker {}", marker.display()));
-        }
         let mut record = read_record(marker)?;
-        let recorded = record
-            .get("result")
-            .and_then(|result| Some((result.get("ok")?.as_bool()?, result)))
-            .map(|(ok, result)| Settled::Recorded {
-                ok,
+        let outcome = if let Some(result) = record.get("result") {
+            Settled::Recorded {
+                ok: result["ok"]
+                    .as_bool()
+                    .ok_or_else(|| format!("invalid result in {}", marker.display()))?,
                 error: result["error"].as_str().map(str::to_string),
-            });
-        if recorded.is_none() {
-            record["result"] = serde_json::to_value(SendResult {
+            }
+        } else {
+            // Only a screened request can be an unfinished send. Refusals
+            // can have malformed input, but always carry a recorded result.
+            validate_schema(&record)?;
+            if record["id"] != id || record["text"].as_str().is_none_or(|t| t.trim().is_empty()) {
+                return Err(format!("invalid in-flight request in {}", marker.display()));
+            }
+            record["result"] = serde_json::json!(SendResult {
                 ok: false,
                 error: Some(STOPPED_MID_SEND.to_string()),
                 sent_at: state::now_kst_string(),
-            })
-            .unwrap_or_default();
-        }
+            });
+            Settled::Stopped
+        };
         let json = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
         crate::atomic_file::write_atomic(&done_path, &json)?;
-        recorded.unwrap_or(Settled::Stopped)
+        outcome
     };
     let _ = fs::remove_file(sync_root.join("outbox/pending").join(format!("{id}.json")));
     match fs::remove_file(marker) {
@@ -1952,10 +1956,27 @@ esac
         check();
         fs::remove_file(&done).unwrap();
         let marker = marker_path(&fx.state_dir, "blocked");
-        crate::atomic_file::write_atomic_private(&marker, b"[]").unwrap();
-        check();
-        assert_eq!(fs::read(&marker).unwrap(), b"[]");
-        assert!(!done.exists());
+        for invalid in [
+            b"[]".as_slice(),
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A","text":"hi","result":null}"#,
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A","text":"hi","result":{"ok":"yes"}}"#,
+            b"{}",
+            br#"{"schema":"kakao-send/v1","id":"other","chat":"A","text":"hello"}"#,
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A"}"#,
+        ] {
+            crate::atomic_file::write_atomic_private(&marker, invalid).unwrap();
+            check();
+            assert_eq!(fs::read(&marker).unwrap(), invalid);
+            assert!(!done.exists());
+        }
+        #[cfg(unix)]
+        {
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(&path, &marker).unwrap();
+            check();
+            assert!(marker.is_symlink());
+            assert!(!done.exists());
+        }
         let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
         assert!(log.contains("Delivery is uncertain") && !log.contains("not sent"));
         assert!(sender.texts.lock().unwrap().is_empty());
