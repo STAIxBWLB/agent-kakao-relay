@@ -87,7 +87,7 @@ There is no supported installation yet. These steps are for developers.
 
    ```bash
    mkdir -p ~/.maru-kakao-relay/bin
-   cp config.example.yaml ~/.maru-kakao-relay/config.yaml
+   install -m 600 config.example.yaml ~/.maru-kakao-relay/config.yaml
    ```
 
 2. Put both programs in the same folder.
@@ -123,6 +123,7 @@ To remove the relay, unload the service if you loaded it (`launchctl bootout gui
 ## Configuration
 
 The file is `~/.maru-kakao-relay/config.yaml`. [config.example.yaml](config.example.yaml) explains every key.
+If you already have a config, run `chmod 600 ~/.maru-kakao-relay/config.yaml` to keep the UI token private. Reading a file leaves its permissions unchanged.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -150,7 +151,7 @@ The defaults above apply to a key that is missing. The example config sets some 
 | --- | --- |
 | `maru-kakao-relay` | Run the service and the web page |
 | `install` | Write the LaunchAgent file |
-| `pause`, `resume` | Stop and restart collecting and sending |
+| `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
 | `status [--json]` | Show whether collection works |
 | `rooms add TITLE` | Register a room by its exact title |
 | `rooms disable TITLE` | Stop reading a room, keep its history |

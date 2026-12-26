@@ -153,16 +153,17 @@ const SERVICE: &[Topic] = &[
     Topic {
         name: "pause",
         args: "",
-        summary: "Stop polling and sending",
-        description: "Sets the pause flag. The daemon keeps running and reads the flag within a \
-                      second.",
+        summary: "Stop scheduled collection and sending",
+        description: "Stops scheduled collection and sending. The daemon checks the flag within a \
+                      second. Manual collection from the web page still runs and can mark messages \
+                      as read.",
         flags: &[],
         example: "pause",
     },
     Topic {
         name: "resume",
         args: "",
-        summary: "Start polling and sending again",
+        summary: "Resume scheduled collection and sending",
         description: "Clears the pause flag. The daemon reads the change within a second.",
         flags: &[],
         example: "resume",

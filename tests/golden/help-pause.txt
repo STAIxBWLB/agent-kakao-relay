@@ -4,8 +4,9 @@
   maru-kakao-relay pause
 
 ▸ Description
-  Sets the pause flag. The daemon keeps running and reads the flag within a
-  second.
+  Stops scheduled collection and sending. The daemon checks the flag within a
+  second. Manual collection from the web page still runs and can mark messages
+  as read.
 
 ▸ Flags (3)
   --color=auto|always|never  When to use color

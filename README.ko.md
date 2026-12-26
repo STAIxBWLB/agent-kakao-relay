@@ -87,7 +87,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 
    ```bash
    mkdir -p ~/.maru-kakao-relay/bin
-   cp config.example.yaml ~/.maru-kakao-relay/config.yaml
+   install -m 600 config.example.yaml ~/.maru-kakao-relay/config.yaml
    ```
 
 2. 두 실행 파일을 같은 폴더에 둡니다.
@@ -123,6 +123,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 ## 설정
 
 설정 파일은 `~/.maru-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](config.example.yaml)에 있습니다.
+기존 설정 파일은 `chmod 600 ~/.maru-kakao-relay/config.yaml`로 권한을 제한해 UI 토큰을 보호하세요. 파일을 읽을 때는 권한이 바뀌지 않습니다.
 
 | 항목 | 기본값 | 뜻 |
 | --- | --- | --- |
@@ -150,7 +151,7 @@ helpers/maru-kakao-driver/build.sh --no-install
 | --- | --- |
 | `maru-kakao-relay` | 서비스와 웹 화면 실행 |
 | `install` | LaunchAgent 파일 만들기 |
-| `pause`, `resume` | 수집과 보내기를 멈추고 다시 시작 |
+| `pause`, `resume` | 예약 수집과 보내기를 멈추고 다시 시작합니다. 일시 정지 중에도 웹 화면에서 수동 수집을 실행하면 메시지가 읽음 처리될 수 있습니다. |
 | `status [--json]` | 수집이 되고 있는지 표시 |
 | `rooms add TITLE` | 정확한 제목으로 방 등록 |
 | `rooms disable TITLE` | 방 읽기 중지, 기록은 유지 |

@@ -15,8 +15,8 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     write_atomic_with_create_mode(path, content, 0o666)
 }
 
-/// Atomically replace a potentially sensitive file. Existing permissions are
-/// preserved; a newly created file is owner-readable/writable on Unix.
+/// On Unix, create sensitive files with mode 0600 and restrict existing
+/// permissions to owner read/write before publishing the replacement.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), String> {
     write_atomic_with_create_mode(path, content, 0o600)
 }
@@ -48,8 +48,15 @@ fn write_atomic_with_create_mode(
     temp.write_all(content)
         .map_err(|err| format!("cannot write temporary file: {err}"))?;
     if let Ok(metadata) = fs::metadata(path) {
+        let permissions = metadata.permissions();
+        #[cfg(unix)]
+        let permissions = if create_mode == 0o600 {
+            fs::Permissions::from_mode(permissions.mode() & create_mode)
+        } else {
+            permissions
+        };
         temp.as_file()
-            .set_permissions(metadata.permissions())
+            .set_permissions(permissions)
             .map_err(|err| format!("cannot preserve {} permissions: {err}", path.display()))?;
     }
     temp.as_file()
@@ -101,5 +108,25 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacements_preserve_ordinary_modes_and_stricter_private_modes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("file");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&path, b"ordinary").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        write_atomic_private(&path, b"private").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
     }
 }

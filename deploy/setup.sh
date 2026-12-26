@@ -89,7 +89,7 @@ fi
 # 4. config 시드 (기존 config 보존)
 if [[ ! -f "$CONFIG" ]]; then
   if [[ -f "$BUNDLE_DIR/config.example.yaml" ]]; then
-    cp "$BUNDLE_DIR/config.example.yaml" "$CONFIG"
+    install -m 600 "$BUNDLE_DIR/config.example.yaml" "$CONFIG"
   else
     "$BIN" >/dev/null 2>&1 & sleep 1; kill $! 2>/dev/null || true  # 첫 실행 시 자동 시드
     [[ -f "$CONFIG" ]] || die "config 시드 실패: $CONFIG"

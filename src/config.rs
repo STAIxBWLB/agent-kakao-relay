@@ -435,14 +435,14 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let yaml =
             serde_yaml::to_string(self).map_err(|err| format!("cannot serialize config: {err}"))?;
-        crate::atomic_file::write_atomic(path, yaml.as_bytes())
+        crate::atomic_file::write_atomic_private(path, yaml.as_bytes())
     }
 
     /// Load the config, or seed it from the embedded example when missing.
     pub fn load_or_create(path: &Path) -> Result<Self, ConfigError> {
         match Self::load(path) {
             Err(ConfigError::NotFound(_)) => {
-                crate::atomic_file::write_atomic(path, DEFAULT_CONFIG_YAML.as_bytes())
+                crate::atomic_file::write_atomic_private(path, DEFAULT_CONFIG_YAML.as_bytes())
                     .map_err(ConfigError::NotWritten)?;
                 Self::load(path)
             }
@@ -527,6 +527,44 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn config_seed_and_new_save_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("config.yaml");
+        let saved = dir.path().join("saved.yaml");
+        let mut config = Config::load_or_create(&seed).unwrap();
+        config.ui.token = Some("example-token".into());
+        config.save(&saved).unwrap();
+        for path in [seed, saved] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_removes_group_and_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, DEFAULT_CONFIG_YAML).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        config.ui.token = Some("example-token".into());
+        config.save(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(Config::load(&path).unwrap().ui.token, config.ui.token);
+    }
 
     #[test]
     fn tilde_expansion() {

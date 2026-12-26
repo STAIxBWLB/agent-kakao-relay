@@ -7,8 +7,8 @@
 <ESC>[1;35m▸ Service<ESC>[0m
   (no command)  Run the collection daemon
   install       Write the LaunchAgent plist
-  pause         Stop polling and sending
-  resume        Start polling and sending again
+  pause         Stop scheduled collection and sending
+  resume        Resume scheduled collection and sending
   status        Show whether collection is working
   rooms         Manage rooms through the local relay
   doctor        Check permissions, config and KakaoTalk
