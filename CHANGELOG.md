@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Only one repair can run per store. A second repair stops immediately, even if the messages path ends in `..`. Repairs recheck the copies they keep. If you saved an older `--plan` command, repeat the dry run and use the new command it prints.
+- When nothing needs to move, repairs create no quarantine folder or report. If a quarantine path would exceed the system limit, the repair stops before writing and names the longest target. Choose a shorter `--quarantine` folder and run the preview again.
 - Start fresh profiles with no rooms, downloads or sends. Setup leaves config creation to the daemon. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
 - **Breaking change for local API clients.** All `/api/*` calls require a bearer token and a local Host. Writes also require the matching HTTP Origin. Update existing scripts using the [local access example](README.md#local-access). The daemon generates a private credential when none was configured.
 - Both startup and `doctor --config-only` reject non-loopback UI addresses.

@@ -552,12 +552,8 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
             return unprintable(path);
         }
     }
-    let (root, base) = match root {
-        Some(root) if messages => {
-            let base = root.parent().unwrap_or(&root).to_path_buf();
-            (root, base)
-        }
-        Some(root) => (root.clone(), root),
+    let root = match root {
+        Some(root) => root,
         None => {
             let base = match Config::load(&config_path()) {
                 Ok(cfg) => cfg.sync_root(),
@@ -568,12 +564,11 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
                 output::diagnostic("open sync root", &why, Some("Set sync_root in the config"));
                 return ExitCode::FAILURE;
             };
-            let root = if messages {
+            if messages {
                 base.join("messages")
             } else {
-                base.clone()
-            };
-            (root, base)
+                base
+            }
         }
     };
     if !views::printable(&root) {
@@ -630,8 +625,21 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
             _ => {}
         }
     }
-    // For repair-messages, root is the messages directory and base is
-    // its parent. For the other two commands base is the same sync root.
+    // Resolve the messages folder after the link check. For a spelling
+    // like messages/room-a/.., the lexical parent is inside the store.
+    let base = if messages {
+        let mut resolved = match root.canonicalize() {
+            Ok(dir) => dir,
+            Err(err) => return cannot_open(&root, err),
+        };
+        resolved.pop();
+        if quarantine.is_none() && !views::printable(&resolved) {
+            return unprintable(&resolved);
+        }
+        resolved
+    } else {
+        root.clone()
+    };
     let store_lock = match bus::lock_store(&base) {
         Ok(lock) => lock,
         Err(refusal) => return refused(&refusal.why, refusal.step),
@@ -659,11 +667,6 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
         let stamp = state::now_kst_string().replace(':', "");
         new_folder(&base.join("quarantine"), &format!("{kind}-{stamp}"))
     });
-    if let Err(why) = bus::new_quarantine(&dir) {
-        // The dry run would take the same default place again.
-        let step = (!named).then(|| "Give --quarantine a new folder".into());
-        return refused(&why, step);
-    }
     if let Err(refusal) = plan.places().check(&dir, named, bus::device) {
         return refused(&refusal.why, refusal.step);
     }
@@ -923,6 +926,19 @@ mod doctor_tests {
             super::xml_text("/a&b/<c>\"d'.app"),
             "/a&amp;b/&lt;c&gt;&quot;d&apos;.app"
         );
+    }
+
+    #[test]
+    fn message_root_ending_in_parent_uses_the_store_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let room = tmp.path().join("messages/room-a");
+        std::fs::create_dir_all(&room).unwrap();
+        let args = ["--root".into(), room.join("..").display().to_string()];
+        let lock = super::bus::lock_store(tmp.path()).unwrap();
+        let scan = || super::repair("repair-messages", &args);
+        assert_eq!(scan(), std::process::ExitCode::FAILURE);
+        drop(lock);
+        assert_eq!(scan(), std::process::ExitCode::SUCCESS);
     }
 
     #[test]
