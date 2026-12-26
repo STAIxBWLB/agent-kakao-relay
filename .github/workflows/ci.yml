@@ -38,6 +38,8 @@ jobs:
         run: .github/scripts/ci-gate.sh self-test
       - name: Test the privacy check
         run: python3 -I scripts/privacy_check.py --self-test
+      - name: Test signing decisions with mock commands
+        run: bash tests/sign.sh
       # Reads the merge commit of this event, not the pull request's current state, so a
       # re-run of an older revision is classified by that revision's files.
       - name: Classify the changed files

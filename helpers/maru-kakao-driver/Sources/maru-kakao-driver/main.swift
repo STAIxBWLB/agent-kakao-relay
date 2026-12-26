@@ -209,7 +209,9 @@ struct Args {
     let pauseBeforePress: Double?
 
     static func parse(_ argv: [String]) -> Args {
-        var positional: [String] = []
+        let command = argv.count > 1 ? argv[1] : ""
+        let leading = leadingRoomTitle(command: command, arguments: Array(argv.dropFirst().dropFirst()))
+        var positional = leading.title.map { [$0] } ?? []
         var last: Int?
         var limit: Int?
         var keepWindow = false
@@ -217,9 +219,7 @@ struct Args {
         var snapshotDir: String?
         var acceptNonfriendWarning = false
         var pauseBeforePress: Double?
-        var rest = argv.dropFirst().makeIterator()
-        let command = argv.count > 1 ? argv[1] : ""
-        _ = rest.next()  // the command itself
+        var rest = leading.remaining.makeIterator()
         while let arg = rest.next() {
             switch arg {
             case "--last": last = rest.next().flatMap(Int.init)

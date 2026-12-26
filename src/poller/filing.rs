@@ -7,9 +7,8 @@ use std::collections::HashMap;
 pub(crate) struct FilingRow {
     pub envelope: kakao::Envelope,
     legacy: String,
-    // Outside the window, equal rows all use legacy occurrence 1. Only
-    // hits predating this batch can suppress a dated twin at the mark.
-    legacy_seen_at_start: bool,
+    // A dated occurrence of this same message can disambiguate a legacy hit.
+    legacy_hit: bool,
     in_window: bool,
     anchored: bool,
     key: String,
@@ -47,9 +46,7 @@ impl FilingRow {
         let msg = &self.envelope.message;
         if let Some(mark) = self.mark.as_ref().filter(|_| !msg.sent_at_estimated) {
             return msg.sent_at > *mark
-                || (msg.sent_at == *mark
-                    && !store.seen(room, &self.key)
-                    && !self.legacy_seen_at_start);
+                || (msg.sent_at == *mark && !store.seen(room, &self.key) && !self.legacy_hit);
         }
         if !self.in_window || store.seen(room, &self.legacy) {
             return false;
@@ -92,17 +89,22 @@ pub(crate) fn filing_plan(
         let mut envelope = kakao::build_envelope(room, slug, raw, reference, occurrence, engine);
         let msg = &mut envelope.message;
         let minute = kakao::identity_time_key(raw, Some(&msg.sent_at));
-        let n = counts
+        let (n, seen_twin) = counts
             .entry((
                 minute.clone(),
                 kakao::normalize_hash_input(&raw.author),
                 kakao::normalize_hash_input(&raw.body),
             ))
-            .or_insert(0u32);
+            .or_insert((0u32, false));
         *n += 1;
         // Even an estimated row participates in numbering the whole read
         // and can match the resume point, but never becomes an anchor.
         let key = kakao::identity_hash(origin, raw, minute, *n);
+        // The short window may give the next twin legacy occurrence 1
+        // again. Only a previously filed twin in this read proves that.
+        // An unrelated anchor cannot disambiguate a shifted window.
+        let known_twin_before = *seen_twin;
+        *seen_twin |= !msg.sent_at_estimated && store.seen(room, &key);
         let legacy =
             kakao::identity_hash(origin, raw, kakao::identity_time_key(raw, None), occurrence);
         let identity = if msg.sent_at_estimated { &legacy } else { &key };
@@ -110,7 +112,7 @@ pub(crate) fn filing_plan(
         rows.push(FilingRow {
             envelope,
             key,
-            legacy_seen_at_start: store.seen(room, &legacy),
+            legacy_hit: !known_twin_before && store.seen(room, &legacy),
             legacy,
             in_window: rows.len() >= first,
             anchored: false,
@@ -147,10 +149,15 @@ pub(crate) fn filing_plan(
 mod phase_two_model {
     use super::*;
 
-    fn cycle(dir: &std::path::Path, view: &[RawMessage], fail: Option<usize>) -> Vec<usize> {
+    fn cycle_with_limit(
+        dir: &std::path::Path,
+        view: &[RawMessage],
+        limit: usize,
+        fail: Option<usize>,
+    ) -> Vec<usize> {
         let mut store = DedupeStore::load(dir);
         let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
-        let plan = filing_plan(view, 3, "0", "0", &now, "native", &mut store);
+        let plan = filing_plan(view, limit, "0", "0", &now, "native", &mut store);
         let mut written = Vec::new();
         for (i, row) in plan.iter().enumerate() {
             if !row.should_write(&mut store, "0") {
@@ -169,6 +176,10 @@ mod phase_two_model {
         }
         store.save(dir).unwrap();
         written
+    }
+
+    fn cycle(dir: &std::path::Path, view: &[RawMessage], fail: Option<usize>) -> Vec<usize> {
+        cycle_with_limit(dir, view, 3, fail)
     }
 
     fn row(minute: u8) -> RawMessage {
@@ -257,6 +268,37 @@ mod phase_two_model {
         assert_eq!(cycle(dir, &view, Some(2)), [1]);
         assert_eq!(cycle(dir, &view, None), [2, 3, 4]);
         assert!(cycle(dir, &view, None).is_empty());
+    }
+
+    #[test]
+    fn dated_repeat_at_window_boundary_retries_and_stays_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let first = row(1);
+        let repeated = row(1);
+        assert_eq!(
+            cycle_with_limit(dir, std::slice::from_ref(&first), 1, None),
+            [0]
+        );
+        let view = [first, repeated];
+        assert!(cycle_with_limit(dir, &view, 1, Some(1)).is_empty());
+        assert_eq!(cycle_with_limit(dir, &view, 1, None), [1]);
+        assert!(cycle_with_limit(dir, &view, 1, None).is_empty());
+    }
+
+    #[test]
+    fn scrolling_past_an_unfiled_twin_does_not_refile_the_other_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = row(1);
+        let middle = RawMessage {
+            body: "middle".into(),
+            ..row(1)
+        };
+        let view = [first.clone(), middle.clone(), middle, first];
+        // The first twin was above the initial three-row window. After a
+        // scroll, the filed twin now has dated occurrence 1 instead of 2.
+        assert_eq!(cycle(tmp.path(), &view, None), [1, 2, 3]);
+        assert!(cycle(tmp.path(), &view[2..], None).is_empty());
     }
 
     #[test]
@@ -378,7 +420,7 @@ mod phase_two_model {
         let tmp = tempfile::tempdir().unwrap();
         for day in 1..=2 {
             let text = RawMessage {
-                date: Some(format!("2026-12-0{day}")),
+                date: Some(format!("2025-12-0{day}")),
                 ..row(1)
             };
             let photo = RawMessage {
@@ -392,7 +434,7 @@ mod phase_two_model {
             assert!(cycle(tmp.path(), &view, None).is_empty());
             let store = DedupeStore::load(tmp.path());
             for d in 1..=day {
-                let time = format!("2026-12-0{d}T00:01");
+                let time = format!("2025-12-0{d}T00:01");
                 assert!(store.seen("0", &kakao::message_hash("0", &time, "0", "0")));
                 assert!(store.seen(
                     "0",
@@ -426,8 +468,10 @@ for seed in range(4000):
     print(json.dumps((days,[f.random()<.2 for _ in range(140)])))
 "#;
         type Day = (Vec<(u8, u8, u8)>, usize);
-        let now = DateTime::parse_from_rfc3339("2026-12-11T03:00:00+09:00").unwrap();
-        for (texts, expected_skips) in [(2, 151), (40, 7)] {
+        let now = DateTime::parse_from_rfc3339("2025-12-11T03:00:00+09:00").unwrap();
+        // Same-minute twins split by the short window now recover 17 of
+        // the 151 previously skipped rows in the two-text failure stream.
+        for (texts, expected_skips) in [(2, 134), (40, 7)] {
             let data = std::process::Command::new("python3")
                 .args(["-c", INPUT, &texts.to_string()])
                 .output()
@@ -450,7 +494,7 @@ for seed in range(4000):
                     for (day, (arrivals, reads)) in days.into_iter().enumerate() {
                         for (m, a, t) in arrivals {
                             log.push(RawMessage {
-                                date: Some(format!("2026-12-{:02}", day + 1)),
+                                date: Some(format!("2025-12-{:02}", day + 1)),
                                 author: a.to_string(),
                                 body: t.to_string(),
                                 ..row(m)

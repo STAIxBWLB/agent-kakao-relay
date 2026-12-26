@@ -339,13 +339,19 @@ test('send test separates an HTTP refusal from a lost, unreadable or failed resp
   const { ko: K, causeText, diagnostic } = require('../src/static/dashboard.js');
   const out = {};
   let send;
-  const document = { getElementById: id => id === 'send-test'
-    ? { addEventListener: (_, listener) => { send = listener; } } : out };
+  const button = { addEventListener: (_, listener) => { send = listener; }, disabled: false };
+  const document = { getElementById: id => id === 'send-test' ? button : out };
   const source = (from, to) => appSource.slice(appSource.indexOf(from), appSource.indexOf(to));
-  const context = vm.createContext({ document, K, causeText, diagnostic, localStorage: { getItem: () => null } });
+  const context = vm.createContext({ document, K, causeText, diagnostic, statusData: { paused: true }, localStorage: { getItem: () => null } });
   vm.runInContext(source('function headers()', '// ---- tabs') +
     source('function errorMessage(', 'function appendResult(') +
     source('// ---- send test', '// ---- queue'), context);
+  let requests = 0;
+  context.fetch = async () => { requests++; return { ok: true, json: async () => ({ ok: true }) }; };
+  await send();
+  assert.equal(requests, 0);
+  assert.match(appSource, /getElementById\("send-test"\)\.disabled = !!s\.paused/);
+  context.statusData.paused = false;
   for (const [response, expected] of [
     [{ status: 401, ok: false }, K.sendFailed],
     [{ status: 500, ok: false, text: async () => '' }, K.checkSend],
@@ -377,7 +383,7 @@ function roomPage() {
   const page = vm.createContext({
     RoomState, DashboardView: require('../src/static/dashboard.js'),
     document: { getElementById: get, querySelectorAll: selector => selector === '.tab' ? [tab] : [] },
-    window: get('window'), localStorage: { getItem: () => null }, Option: class {},
+    window: get('window'), localStorage: { getItem: () => null }, Option: class {}, confirm: () => true,
   });
   vm.runInContext(appSource.slice(0, appSource.lastIndexOf('\nrefreshStatus();')), page);
   page.renderRooms = page.updateRoomActions = page.renderNights = page.renderRoomCounts =
@@ -399,6 +405,16 @@ test('a room-list read recovers without clearing a scan failure', async () => {
   await page.runScan();
   await page.loadRooms();
   assert.match(feedback(), /scan refused/);
+});
+
+test('discard restores the saved permission in the rendered room rows', () => {
+  const { page, get } = roomPage();
+  page.mergeRooms(payload([room('A', { send_allowed: true })]));
+  vm.runInContext("roomState.edit('A', 'send_allowed', false); roomsData = roomState.rows()", page);
+  assert.equal(vm.runInContext('roomsData[0].send_allowed', page), false);
+  get('discard-room-drafts').click();
+  assert.equal(vm.runInContext('roomsData[0].send_allowed', page), true);
+  assert.equal(vm.runInContext('roomState.drafts.size', page), 0);
 });
 
 async function renameRefusal(detail, action) {

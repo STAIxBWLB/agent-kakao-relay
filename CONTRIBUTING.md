@@ -70,6 +70,7 @@ The message rules in `src/native.rs` are tested against files in `fixtures/nativ
 ```
 
 - `strong` values must never appear. One match exits with status 1. A list without any strong value is refused.
+  The check looks for literal matches even inside longer names and numbers. It ignores a shorter fragment of a valid standalone `YYYY-MM-DD` date, including the date in an ISO timestamp. A listed whole date, an invalid date or a date joined to a name still triggers the check.
 - `weak` values are short or common words. Matches are listed for you to look at and do not fail the check.
 
 The output holds counts and positions, never the matched value.

@@ -746,6 +746,42 @@ fn a_repair_needs_a_folder_it_can_read() {
     mode(0o700);
 }
 
+#[test]
+fn all_repairs_name_unreadable_room_and_date_folders_before_moving_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    store(&bus);
+    let before = contents(&bus);
+    for place in ["messages/room-a", "messages/room-a/2026-08-17"] {
+        let blocked = bus.join(place);
+        let permissions = fs::metadata(&blocked).unwrap().permissions();
+        fs::set_permissions(&blocked, PermissionsExt::from_mode(0o000)).unwrap();
+        for (command, root) in [
+            ("repair-messages", "bus/messages"),
+            ("repair-senders", "bus"),
+            ("repair-engines", "bus"),
+        ] {
+            for apply in [None, Some("--apply")] {
+                let out = cli(home.path(), &[command, "--root", root])
+                    .args(apply)
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+                assert!(out.stdout.is_empty());
+                assert!(
+                    err.split_whitespace().collect::<String>().contains(place),
+                    "{err}"
+                );
+                assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+            }
+        }
+        fs::set_permissions(&blocked, permissions).unwrap();
+        assert_eq!(contents(&bus), before);
+    }
+}
+
 /// `text` on one line: where it wraps depends on how long the temporary path
 /// is, which differs between machines.
 fn unwrapped(text: &str) -> String {

@@ -232,6 +232,9 @@ fn run_queue(
     mut guard: impl FnMut() -> Result<bool, String>,
     fresh: impl FnOnce() -> FreshRooms,
 ) {
+    if state::is_paused(state_dir) {
+        return;
+    }
     let sync_root = config.sync_root();
     settle_interrupted_sends(&sync_root, state_dir);
     let mut ready = Vec::new();
@@ -256,9 +259,17 @@ fn run_queue(
             return;
         }
     }
+    if state::is_paused(state_dir) {
+        return;
+    }
     // One fresh scan serves the re-resolution check for the whole pass.
     let fresh = fresh();
     for (path, screened) in ready {
+        // A pause can arrive while the Chats scan is running or between
+        // requests. Leave the remaining pending files for the next pass.
+        if state::is_paused(state_dir) {
+            break;
+        }
         let outcome = send_one(screened, &path, &fresh, sender, state_dir);
         log_outcome(state_dir, &path, &outcome);
     }
@@ -428,6 +439,12 @@ fn screen_one(
     if let Err(reason) = validate_schema(&request) {
         return Err(fail(request, reason));
     }
+    if request["id"].as_str() != Some(stem.as_str()) {
+        return Err(fail(
+            request,
+            "request id does not match pending filename".to_string(),
+        ));
+    }
     let chat = request["chat"].as_str().unwrap_or_default().to_string();
     let text = request["text"].as_str().unwrap_or_default().to_string();
 
@@ -576,7 +593,10 @@ fn write_done(
     request: &serde_json::Value,
     result: &SendResult,
 ) -> Result<(), String> {
-    let mut record = request.clone();
+    let mut record = match request {
+        serde_json::Value::Object(_) => request.clone(),
+        _ => serde_json::json!({"request": request}),
+    };
     record["result"] = serde_json::to_value(result).unwrap_or_default();
     let json = serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string());
     crate::atomic_file::write_atomic(done_path, json.as_bytes())
@@ -831,6 +851,68 @@ mod tests {
         assert!(!path.exists());
         let done = fx.done("req-4").unwrap();
         assert_eq!(done["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_object_json_is_archived_and_the_next_request_still_runs() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let malformed = fx.write_pending("req-array", "[1,2,3]");
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &malformed,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(matches!(outcome, QueueOutcome::Failed(_)));
+        assert_eq!(
+            fx.done("req-array").unwrap()["request"],
+            serde_json::json!([1, 2, 3])
+        );
+        assert_eq!(fx.done("req-array").unwrap()["result"]["ok"], false);
+
+        let valid = fx.write_pending(
+            "req-after-array",
+            &valid_request("req-after-array", "Lantern Society"),
+        );
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &valid,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert_eq!(outcome, QueueOutcome::Sent);
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn request_id_must_match_pending_filename() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending(
+            "renamed-copy",
+            &valid_request("original-id", "Lantern Society"),
+        );
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("does not match pending filename"))
+        );
+        assert_eq!(fx.done("renamed-copy").unwrap()["result"]["ok"], false);
         assert!(sender.texts.lock().unwrap().is_empty());
     }
 
@@ -1479,6 +1561,26 @@ esac
             },
         );
         (guards, scans)
+    }
+
+    #[test]
+    fn a_pause_during_the_fresh_scan_leaves_queued_requests_pending() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-pause", &valid_request("req-pause", "Lantern Society"));
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            || {
+                state::set_paused(&fx.state_dir, true).unwrap();
+                fresh_chats()
+            },
+        );
+        assert!(path.exists());
+        assert!(sender.texts.lock().unwrap().is_empty());
     }
 
     fn attachment_request(id: &str) -> String {

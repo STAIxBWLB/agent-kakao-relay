@@ -97,7 +97,7 @@ There is no supported installation yet. These steps are for developers.
    cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
    ```
 
-3. Sign them. macOS ties the Accessibility permission to the signature, so an unsigned rebuild loses it. `deploy/sign.sh` creates a self-signed identity in your login keychain the first time.
+3. Sign them. macOS ties the Accessibility permission to the signature, so an unsigned rebuild loses it. `deploy/sign.sh` creates a self-signed identity in your login keychain the first time. If macOS requests access, check that the prompt names `codesign` and the new relay key. The script leaves other keys alone.
 
    ```bash
    deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
@@ -208,6 +208,8 @@ Files come from other people. Check them before you open them.
 
 ## Sending
 
+Pause also blocks the web page's send test. A queued request must use the same `id` in its JSON and its filename. A renamed copy fails validation. After editing the configuration on disk, restart the relay before saving room changes in the web page.
+
 Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allowed: true`. Put a request in `outbox/pending/<id>.json`:
 
 ```json
@@ -229,6 +231,12 @@ Anyone who can write to that folder can send in your name to the allowed rooms. 
 ## Troubleshooting
 
 Start with `maru-kakao-relay status` and `maru-kakao-relay doctor`. The log is `~/.maru-kakao-relay/state/relay.log`.
+
+Three limits are fixed across runs, including after a configuration reload.
+
+- Before appending to a log over 1 MiB, the relay rotates it to `relay.log.old`. Keeping one previous log limits diagnostic storage while preserving recent context.
+- The relay prunes daily run markers older than 30 days. This bounds the number of files while retaining a month of evidence for missed or repeated runs.
+- Three failed scheduled nights in a row trigger one alert per room until a successful read. Manual retries do not advance the night count. This avoids alerts for a single missed night.
 
 | Symptom | What to do |
 | --- | --- |

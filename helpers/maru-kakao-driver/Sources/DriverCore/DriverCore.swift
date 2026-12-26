@@ -11,6 +11,20 @@ import Foundation
 /// title misses.
 public func nfc(_ value: String) -> String { value.precomposedStringWithCanonicalMapping }
 
+/// Reserve the first argument as the room title for commands whose syntax
+/// puts a title before any flags. Room titles may begin with `--`.
+public func leadingRoomTitle(command: String, arguments: [String]) -> (
+    title: String?, remaining: [String]
+) {
+    let titleCommands: Set<String> = [
+        "rows", "press-save", "scroll-bottom", "close", "tab", "press-chats", "open", "read", "send",
+    ]
+    guard titleCommands.contains(command), let title = arguments.first else {
+        return (nil, arguments)
+    }
+    return (title, Array(arguments.dropFirst()))
+}
+
 /// A title as the relay compares it: whitespace runs collapsed to one space
 /// and trimmed (`native::normalize_ws`), then NFC.
 public func normalizedTitle(_ text: String) -> String {

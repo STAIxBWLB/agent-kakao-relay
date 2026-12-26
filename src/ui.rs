@@ -813,12 +813,27 @@ struct PersistenceError {
     committed: bool,
 }
 
+// Call with ROOM_COMMIT held, before replacing the complete configuration.
+fn check_disk_config(state: &AppState, previous: &Config) -> Result<(), String> {
+    let disk = Config::load(&state.config_path).map_err(|e| e.to_string())?;
+    if serde_yaml::to_string(&disk).map_err(|e| e.to_string())?
+        != serde_yaml::to_string(previous).map_err(|e| e.to_string())?
+    {
+        return Err("Config changed on disk. Reload the relay".into());
+    }
+    Ok(())
+}
+
 fn persist_room_state(
     state: &AppState,
     previous: &Config,
     next: &Config,
     rooms: Option<&crate::rooms::RoomsFile>,
 ) -> Result<(), PersistenceError> {
+    check_disk_config(state, previous).map_err(|detail| PersistenceError {
+        detail,
+        committed: false,
+    })?;
     persist_room_state_with(
         state,
         previous,
@@ -1123,12 +1138,7 @@ async fn api_rooms_rename(
             let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
             let original =
                 std::fs::read_to_string(&state.config_path).map_err(|e| e.to_string())?;
-            let disk = Config::load(&state.config_path).map_err(|e| e.to_string())?;
-            if serde_yaml::to_string(&disk).map_err(|e| e.to_string())?
-                != serde_yaml::to_string(&previous).map_err(|e| e.to_string())?
-            {
-                return Err("Config changed on disk. Reload the relay".into());
-            }
+            check_disk_config(&state, &previous)?;
             crate::room_rename::commit(
                 &state.state_dir,
                 &state.config_path,
@@ -1582,6 +1592,12 @@ async fn api_send_test(
     State(state): State<Arc<AppState>>,
     body: Option<Json<SendTestBody>>,
 ) -> Json<serde_json::Value> {
+    if state::is_paused(&state.state_dir) {
+        return Json(serde_json::json!({
+            "ok": false,
+            "error": "send test blocked: relay is paused"
+        }));
+    }
     if let Err((_, message)) = refuse_while_collecting(&state) {
         return Json(serde_json::json!({"ok": false, "error": message}));
     }
@@ -1593,6 +1609,9 @@ async fn api_send_test(
     let task_state = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let _workflow = reserve_workflow().map_err(|(_, message)| message)?;
+        if state::is_paused(&state_dir) {
+            return Err("send test blocked: relay is paused".into());
+        }
         if crate::room_rename::pending(&state_dir) {
             return Err(crate::room_rename::BLOCK.into());
         }
@@ -1607,6 +1626,9 @@ async fn api_send_test(
         validate_send_test_target(&config, &scan)?;
         let self_chat = self_chat(&config).unwrap_or_default().to_string();
         let kind = config.chat(&self_chat).and_then(|chat| chat.kind);
+        if state::is_paused(&state_dir) {
+            return Err("send test blocked: relay is paused".into());
+        }
         client
             .send(&self_chat, &text, kind)
             .map_err(|e| e.to_string())
@@ -2296,6 +2318,22 @@ chats:
             .contains("collection cycle in progress"));
     }
 
+    #[tokio::test]
+    async fn send_test_is_refused_while_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            room_operation: RwLock::new(None),
+            config_path: tmp.path().join("config.yaml"),
+            config: RwLock::new(Config::default()),
+            runtime: Arc::new(RwLock::new(RuntimeInfo::default())),
+            state_dir: tmp.path().join("state"),
+        });
+        state::set_paused(&state.state_dir, true).unwrap();
+        let Json(response) = api_send_test(State(state), None).await;
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"], "send test blocked: relay is paused");
+    }
+
     /// Saving flags never makes an ambiguous room sendable.
     #[tokio::test]
     async fn saving_flags_keeps_an_ambiguous_room_unsendable() {
@@ -2340,6 +2378,12 @@ chats:
             priority: None,
         });
         state.config.write().unwrap().send.enabled = true;
+        state
+            .config
+            .read()
+            .unwrap()
+            .save(&state.config_path)
+            .unwrap();
         let revision = rooms_revision(&state.config.read().unwrap());
         let _ = api_rooms_save(
             State(state.clone()),
@@ -2753,6 +2797,26 @@ chats:
     }
 
     #[test]
+    fn room_persistence_refuses_a_stale_cached_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+        state.config.write().unwrap().send.enabled = true;
+        let previous = state.config.read().unwrap().clone();
+        let mut next = previous.clone();
+        next.chats[0].priority = Priority::High;
+        let file = crate::rooms::rooms_file(Vec::new(), 0, 0);
+
+        let error = persist_room_state(&state, &previous, &next, Some(&file)).unwrap_err();
+
+        assert!(!error.committed);
+        assert!(error.detail.contains("Config changed on disk"));
+        let saved = Config::load(&state.config_path).unwrap();
+        assert!(!saved.send.enabled);
+        assert_eq!(saved.chats[0].priority, previous.chats[0].priority);
+    }
+
+    #[test]
     fn rollback_failure_reports_partial_commit_and_matches_disk_config() {
         let tmp = tempfile::tempdir().unwrap();
         let state = persistence_state(tmp.path());
@@ -3066,6 +3130,12 @@ chats:
         let tmp = tempfile::tempdir().unwrap();
         let state = persistence_state(tmp.path());
         state.config.write().unwrap().chats[0].send_allowed = true;
+        state
+            .config
+            .read()
+            .unwrap()
+            .save(&state.config_path)
+            .unwrap();
         let revision = rooms_revision(&state.config.read().unwrap());
         let error = api_rooms_save(
             State(state.clone()),
@@ -3183,6 +3253,7 @@ chats:
             config.chats[0].priority = Priority::High;
             config.chats[0].send_allowed = true;
             config.chats[0].kind = Some(RoomKind::Group);
+            config.save(&state.config_path).unwrap();
         }
         let revision = rooms_revision(&state.config.read().unwrap());
         let Json(repaired) = api_rooms_save(

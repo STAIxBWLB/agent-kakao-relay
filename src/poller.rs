@@ -4279,7 +4279,7 @@ esac
         assert_eq!(cycle_record(&config).last_with_news, None);
     }
 
-    /// One cycle on 2026-12-`date` as `run_cycle` runs it.
+    /// Run one cycle on the given day of December as `run_cycle` does.
     fn december_cycle(
         dir: &Path,
         config: &Config,
@@ -6095,26 +6095,27 @@ esac
         );
     }
 
-    /// At the mark a legacy hit still suppresses the same-minute twin.
+    /// The second twin is inside the short window, the first one above it.
+    /// Both have the same legacy key but distinct dated occurrence numbers.
     #[test]
     fn a_window_in_the_mark_minute_is_not_truncated() {
         let tmp = tempfile::tempdir().unwrap();
         let (config, client) = window_rig(tmp.path());
-        let filed = vec![
+        let first_read = vec![
             row("p", "08:59", Some("2026-09-01")),
             row("x", "09:00", Some("2026-09-01")),
         ];
-        show_rows(tmp.path(), &filed);
+        show_rows(tmp.path(), &first_read);
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 2);
 
-        let mut dump = filed;
+        let mut dump = first_read;
         dump.extend(rows(0, 5, "09:00", "2026-09-01"));
         dump.push(row("x", "09:00", Some("2026-09-01")));
         dump.extend(rows(5, 34, "09:00", "2026-09-01"));
         show_rows(tmp.path(), &dump);
         for cycle in 0..3 {
             let room = retry_cycle(tmp.path(), &config, &client);
-            let new = if cycle == 0 { 34 } else { 0 };
+            let new = if cycle == 0 { 35 } else { 0 };
             assert_eq!(
                 (room.read, room.new, room.truncated),
                 (37, new, false),
@@ -6122,10 +6123,12 @@ esac
             );
         }
         let texts = filed_texts(&config);
-        assert_eq!(texts.len(), 36);
+        assert_eq!(texts.len(), 37);
         assert!(texts.contains(&"m0".to_string()));
-        assert_eq!(texts.iter().filter(|text| *text == "x").count(), 1);
-        assert_filed_once(&config);
+        assert_eq!(texts.iter().filter(|text| *text == "x").count(), 2);
+        let mut ids = filed(&config, "id");
+        ids.dedup();
+        assert_eq!(ids.len(), texts.len());
     }
 
     #[test]

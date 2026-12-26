@@ -3413,7 +3413,7 @@ mod tests {
             {"index":44,"items":[{"role":"AXStaticText","value":"private-author"},
                 {"role":"AXTextArea","value":"private-first","frame":{"x":30,"y":50,"w":100,"h":20}}]},
             {"index":45,"items":[{"role":"AXTextArea","value":"private-second","frame":{"x":30,"y":80,"w":100,"h":20}},
-                {"role":"AXStaticText","value":"2\n3:55 PM","help":"private-help"},
+                {"role":"AXStaticText","value":"7\n3:55 PM","help":"private-help"},
                 {"role":"AXButton","title":"private-title","description":"private-description"},
                 {"role":"private-role"}]},
             {"index":48,"items":[{"role":"AXTextArea","value":"private-third","frame":{"x":30,"y":110,"w":100,"h":20}}]}

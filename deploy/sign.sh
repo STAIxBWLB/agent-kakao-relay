@@ -59,7 +59,7 @@ installed_cert_hash() {
 # a duplicate that matches nothing installed is an error, never a guess.
 identity_hash() {
   local hashes count installed
-  hashes="$(identity_hashes)"
+  hashes="$(identity_hashes)" || die "cannot list signing identities; unlock the keychain and retry"
   count="$(printf '%s\n' "$hashes" | grep -c . || true)"
   [[ "$count" -gt 0 ]] || return 0
   if [[ "$count" -eq 1 ]]; then printf '%s\n' "$hashes"; return 0; fi
@@ -69,7 +69,8 @@ identity_hash() {
   fi
   die "several '$IDENTITY_NAME' identities in the login keychain and none matches the installed binary; keep one and delete the rest: $(printf '%s ' $hashes | sed 's/ $//') (security delete-identity -Z <hash> ~/Library/Keychains/login.keychain-db)"
 }
-if [[ -n "$(identity_hash)" ]]; then
+IDENTITY_HASH="$(identity_hash)"
+if [[ -n "$IDENTITY_HASH" ]]; then
   log "identity '$IDENTITY_NAME' already in the login keychain; reusing it (this is the whole point)"
 else
   log "no '$IDENTITY_NAME' codesigning identity found; creating one, one time only"
@@ -98,31 +99,15 @@ else
     -inkey "$WORKDIR/key.pem" -in "$WORKDIR/cert.pem" \
     -out "$WORKDIR/id.p12" -passout pass:maru
 
+  # Authorize codesign on the imported item only. Leave any additional
+  # approval to the macOS prompt. Never rewrite ACLs across the keychain.
   security import "$WORKDIR/id.p12" -k "$LOGIN_KEYCHAIN" -P maru -T /usr/bin/codesign
-
-  # codesign needs an ACL entry to use the new key without a GUI prompt on
-  # every invocation. This requires unlocking the login keychain once with
-  # its password. We never write that password to disk or log it; set
-  # LOGIN_KEYCHAIN_PASSWORD in the environment to skip the interactive
-  # prompt (e.g. non-interactive provisioning), otherwise this reads it from
-  # the terminal. macOS may additionally show a one-time "codesign wants to
-  # use a key in your keychain" dialog the first time signing runs: click
-  # Always Allow.
-  if [[ -n "${LOGIN_KEYCHAIN_PASSWORD:-}" ]]; then
-    KEYCHAIN_PASSWORD="$LOGIN_KEYCHAIN_PASSWORD"
-  else
-    read -rs -p "[sign] login keychain password (to authorize codesign's use of the new key, one time only): " KEYCHAIN_PASSWORD
-    echo
-  fi
-  security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$LOGIN_KEYCHAIN"
-  unset KEYCHAIN_PASSWORD LOGIN_KEYCHAIN_PASSWORD
-
-  log "identity '$IDENTITY_NAME' created and trusted for codesign"
+  IDENTITY_HASH="$(identity_hash)"
+  [[ -n "$IDENTITY_HASH" ]] || die "identity missing after import; check the login keychain before retrying"
+  log "identity '$IDENTITY_NAME' imported"
 fi
 
 log "signing $BINARY (identifier $BUNDLE_ID)"
-IDENTITY_HASH="$(identity_hash)"
-[[ -n "$IDENTITY_HASH" ]] || die "no '$IDENTITY_NAME' identity in the login keychain after creation"
 codesign --force --options runtime --timestamp=none \
   --identifier "$BUNDLE_ID" --sign "$IDENTITY_HASH" "$BINARY"
 

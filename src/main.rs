@@ -236,6 +236,9 @@ fn install() -> ExitCode {
     }
     let state_dir = state::default_state_dir();
     let _ = std::fs::create_dir_all(&state_dir);
+    let exe = xml_text(&exe.display().to_string());
+    let out = xml_text(&state_dir.join("launchd.out.log").display().to_string());
+    let err_log = xml_text(&state_dir.join("launchd.err.log").display().to_string());
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -264,9 +267,9 @@ fn install() -> ExitCode {
 </plist>
 "#,
         PLIST_LABEL = PLIST_LABEL,
-        exe = exe.display(),
-        out = state_dir.join("launchd.out.log").display(),
-        err_log = state_dir.join("launchd.err.log").display(),
+        exe = exe,
+        out = out,
+        err_log = err_log,
     );
     let plist_path = plist_path();
     let service = service();
@@ -281,6 +284,15 @@ fn install() -> ExitCode {
     let replaced = service.plist == Plist::Present;
     output::view(|report| views::installed(report, replaced, &service));
     ExitCode::SUCCESS
+}
+
+fn xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn set_pause(paused: bool) -> ExitCode {
@@ -504,7 +516,7 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
     if let Err(refusal) = bus::no_link(&folder) {
         return refused(&refusal.why, refusal.step);
     }
-    // The scan takes a folder it cannot read for an empty one.
+    // Give a root-specific next step here. The scan checks every subtree.
     if let Err(err) = std::fs::read_dir(&root) {
         return cannot_open(&root, err);
     }
@@ -778,6 +790,14 @@ fn has_bus_layout(root: &Path) -> bool {
 
 #[cfg(test)]
 mod doctor_tests {
+    #[test]
+    fn plist_paths_escape_xml_text() {
+        assert_eq!(
+            super::xml_text("/a&b/<c>\"d'.app"),
+            "/a&amp;b/&lt;c&gt;&quot;d&apos;.app"
+        );
+    }
+
     #[test]
     fn bus_layout_needs_messages_or_manifest() {
         let tmp = tempfile::tempdir().unwrap();

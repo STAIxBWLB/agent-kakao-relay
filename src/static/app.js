@@ -299,6 +299,7 @@ async function refreshStatus() {
     const s = roomState.acceptStatus(response, generation);
     if (!s) return;
     statusData = s;
+    document.getElementById("send-test").disabled = !!s.paused;
     document.getElementById("rename-alert").hidden = !s.rename_pending;
     badge(document.getElementById("pause-state"), s.rename_pending ? K.blocked : s.paused ? K.paused : K.running,
       s.rename_pending ? "bad" : s.paused ? "paused" : "ok");
@@ -876,7 +877,7 @@ document.getElementById('repair-room-registry').addEventListener('click', async 
 });
 document.getElementById('discard-room-drafts').addEventListener('click', () => {
   if (roomState.busy(statusData) || !confirm(K.discardAll)) return;
-  roomState.discard(); renderRooms();
+  roomState.discard(); roomsData = roomState.rows(); renderRooms();
 });
 document.getElementById('review-room-drafts').addEventListener('click', async () => {
   if (roomState.busy(statusData)) return;
@@ -902,6 +903,7 @@ window.addEventListener('beforeunload', (event) => {
 
 // ---- send test ----
 document.getElementById("send-test").addEventListener("click", async () => {
+  if (statusData?.paused) return;
   const out = document.getElementById("send-result");
   out.textContent = K.sending;
   try {

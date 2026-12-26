@@ -36,13 +36,13 @@ test('the summary falls back to the last night after a restart', () => {
 });
 
 test('the strip shows 14 KST dates, a missed night as a gap, and not a night that is still ahead', () => {
-  const all = Array.from({ length: 15 }, (_, i) => night('2026-12-' + String(9 + i).padStart(2, '0')));
+  const all = Array.from({ length: 15 }, (_, i) => night('2025-12-' + String(9 + i).padStart(2, '0')));
   // 01:00 KST on the 24th is still the 23rd in UTC.
-  const now = Date.parse('2026-12-24T01:00:00+09:00');
+  const now = Date.parse('2025-12-24T01:00:00+09:00');
   let strip = View.nights(all, now);
   assert.equal(strip.length, 14);
-  assert.equal(strip.at(-1).date, '2026-12-23');
-  strip = View.nights([night('2026-12-20', { outcome: 'blocked' }), night('2026-12-22', { rooms_failed: 1 }), night('2026-12-24')], now);
+  assert.equal(strip.at(-1).date, '2025-12-23');
+  strip = View.nights([night('2025-12-20', { outcome: 'blocked' }), night('2025-12-22', { rooms_failed: 1 }), night('2025-12-24')], now);
   assert.deepEqual(strip.map((day) => day.state), ['blocked', 'none', 'failed', 'none', 'ok']);
   assert.deepEqual(View.nights([], now), []);
 });

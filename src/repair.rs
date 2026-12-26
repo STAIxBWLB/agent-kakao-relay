@@ -218,11 +218,18 @@ pub fn plan(messages_root: &Path) -> Result<RepairPlan, Refusal> {
 fn envelope_files(messages_root: &Path) -> Result<Vec<(String, String, PathBuf)>, Refusal> {
     let mut out = Vec::new();
     no_link(messages_root)?;
-    for slug in entries(messages_root)? {
+    // A media-only bus can have a manifest before the first message.
+    if !messages_root
+        .try_exists()
+        .map_err(|err| unknown_type(messages_root, &err))?
+    {
+        return Ok(out);
+    }
+    for slug in entries(messages_root, std::fs::FileType::is_dir)? {
         let slug_name = slug.file_name().to_string_lossy().into_owned();
-        for date in entries(&slug.path())? {
+        for date in entries(&slug.path(), std::fs::FileType::is_dir)? {
             let date_dir = date.file_name().to_string_lossy().into_owned();
-            for file in entries(&date.path())? {
+            for file in entries(&date.path(), std::fs::FileType::is_file)? {
                 let path = file.path();
                 if path.extension().is_some_and(|ext| ext != "json") {
                     continue;
@@ -234,12 +241,13 @@ fn envelope_files(messages_root: &Path) -> Result<Vec<(String, String, PathBuf)>
     Ok(out)
 }
 
-/// The entries of a folder, none of them a link. What cannot be opened as a
-/// folder has none.
-fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, Refusal> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Ok(Vec::new());
-    };
+/// The entries of a folder, none of them a link. Open and iteration errors
+/// are refusals so a repair never accepts an incomplete scan.
+fn entries(
+    dir: &Path,
+    keep: fn(&std::fs::FileType) -> bool,
+) -> Result<Vec<std::fs::DirEntry>, Refusal> {
+    let read = std::fs::read_dir(dir).map_err(|err| unknown_type(dir, &err))?;
     let mut out = Vec::new();
     for entry in read {
         let entry = entry.map_err(|err| unknown_type(dir, &err))?;
@@ -249,7 +257,9 @@ fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, Refusal> {
         if kind.is_symlink() {
             return Err(link(&entry.path()));
         }
-        out.push(entry);
+        if keep(&kind) {
+            out.push(entry);
+        }
     }
     Ok(out)
 }
@@ -1380,6 +1390,34 @@ mod tests {
         assert_eq!(plan.stats.skipped_unparseable, 1);
         assert_eq!(plan.stats.kept, 1);
         assert!(plan.quarantine.is_empty());
+    }
+
+    #[test]
+    fn repair_refuses_a_messages_root_that_cannot_be_opened_as_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("messages");
+        std::fs::write(&root, "placeholder").unwrap();
+
+        let refusal = plan(&root).err().unwrap();
+        assert!(refusal.why.contains("cannot check"));
+        assert!(refusal.why.contains("messages"));
+        assert!(refusal.step.is_some());
+    }
+
+    #[test]
+    fn repair_ignores_expected_non_directory_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("messages");
+        let date = root.join("room-a").join("2026-08-16");
+        std::fs::create_dir_all(&date).unwrap();
+        std::fs::write(root.join("note.txt"), "ignored").unwrap();
+        std::fs::write(root.join("room-a").join("note.txt"), "ignored").unwrap();
+        std::fs::write(date.join("note.txt"), "ignored").unwrap();
+        std::fs::create_dir(date.join("not-an-envelope.json")).unwrap();
+
+        let plan = plan(&root).unwrap();
+        assert_eq!(plan.stats.files_scanned, 0);
+        assert_eq!(plan.stats.skipped_unparseable, 0);
     }
 
     #[test]

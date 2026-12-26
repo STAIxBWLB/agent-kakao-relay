@@ -6,6 +6,20 @@ import Testing
 
 let title = "Garden Club"
 
+@Test func roomTitlesAreReservedBeforeOptionParsing() {
+    let parsed = leadingRoomTitle(command: "send", arguments: ["--limit", "--kind", "group"])
+    #expect(parsed.title == "--limit")
+    #expect(parsed.remaining == ["--kind", "group"])
+
+    let open = leadingRoomTitle(command: "open", arguments: ["--kind", "direct"])
+    #expect(open.title == "--kind")
+    #expect(open.remaining == ["direct"])
+
+    let noTitle = leadingRoomTitle(command: "chats", arguments: ["--limit", "20"])
+    #expect(noTitle.title == nil)
+    #expect(noTitle.remaining == ["--limit", "20"])
+}
+
 /// A snapshot in which every check passes for the row at index 3.
 func ready(_ edit: (inout InputSnapshot) -> Void = { _ in }) -> InputSnapshot {
     var snapshot = InputSnapshot(

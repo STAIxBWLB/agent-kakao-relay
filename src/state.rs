@@ -919,11 +919,11 @@ mod tests {
     fn only_exact_claim_markers_older_than_thirty_days_are_pruned() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
-        let old = ["daily-claimed-2026-11-22", "daily-claimed-2025-01-01"];
+        let today = NaiveDate::from_ymd_opt(2025, 12, 23).unwrap();
+        let old = ["daily-claimed-2025-11-22", "daily-claimed-2025-01-01"];
         let kept = [
-            "daily-claimed-2026-11-23", // exactly 30 days
-            "daily-claimed-2026-12-23",
+            "daily-claimed-2025-11-23", // exactly 30 days
+            "daily-claimed-2025-12-23",
             "daily-claimed-2027-01-01",
             "daily-claimed-2025-1-1",
             "daily-claimed-2025-02-30",

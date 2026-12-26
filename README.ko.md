@@ -97,7 +97,7 @@ helpers/maru-kakao-driver/build.sh --no-install
    cp helpers/maru-kakao-driver/target/maru-kakao-driver ~/.maru-kakao-relay/bin/
    ```
 
-3. 서명합니다. macOS는 손쉬운 사용 권한을 서명에 연결하므로, 서명하지 않고 다시 빌드하면 권한이 사라집니다. `deploy/sign.sh`는 처음 실행할 때 로그인 키체인에 자체 서명 인증서를 만듭니다.
+3. 서명합니다. macOS는 손쉬운 사용 권한을 서명에 연결하므로, 서명하지 않고 다시 빌드하면 권한이 사라집니다. `deploy/sign.sh`는 처음 실행할 때 로그인 키체인에 자체 서명 인증서를 만듭니다. macOS가 접근 권한을 요청하면 `codesign`과 새로 만든 릴레이 키가 표시되는지 확인하세요. 스크립트는 다른 키의 권한을 변경하지 않습니다.
 
    ```bash
    deploy/sign.sh ~/.maru-kakao-relay/bin/maru-kakao-relay
@@ -208,6 +208,8 @@ helpers/maru-kakao-driver/build.sh --no-install
 
 ## 보내기
 
+일시 정지하면 웹 화면의 보내기 테스트도 차단됩니다. 요청 파일의 이름과 JSON의 `id`는 확장자를 제외하고 같아야 합니다. 이름이 바뀐 복사본은 검증에 실패합니다. 설정 파일을 직접 편집한 뒤에는 릴레이를 재시작하고 웹 화면에서 방 설정을 저장하세요.
+
 `send.enabled`가 `true`이고 **동시에** 그 방이 `send_allowed: true`일 때만 보냅니다. 요청 파일을 `outbox/pending/<id>.json`에 넣으세요.
 
 ```json
@@ -229,6 +231,12 @@ helpers/maru-kakao-driver/build.sh --no-install
 ## 문제 해결
 
 먼저 `maru-kakao-relay status`와 `maru-kakao-relay doctor`를 실행하세요. 로그는 `~/.maru-kakao-relay/state/relay.log`에 있습니다.
+
+다음 세 기준은 설정을 다시 읽어도 동일하게 적용됩니다.
+
+- 로그가 1 MiB를 넘으면 다음 기록 전에 `relay.log.old`로 옮깁니다. 이전 로그 한 개를 보관해 최근 진단 기록을 남기고 디스크 사용량을 제한합니다.
+- 일별 실행 표시 파일은 30일이 지나면 정리합니다. 파일 수를 제한하면서 최근 한 달의 누락이나 중복 실행을 확인할 수 있습니다.
+- 예약된 수집이 세 밤 연속 실패하면 해당 방을 다시 읽는 데 성공할 때까지 한 번만 경고합니다. 수동 재시도는 횟수에 포함하지 않아 일시적인 실패로 경고가 반복되는 일을 줄입니다.
 
 | 증상 | 할 일 |
 | --- | --- |
