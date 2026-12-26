@@ -8,7 +8,7 @@ assignees: ""
 
 <!--
 This repository is public, and an edit does not remove what was posted.
-Never attach real KakaoTalk dumps, message files, logs or screenshots.
+Use only synthetic examples. Never attach real dumps, message files, logs, screenshots, configs or recovery markers.
 Never write real room, person, organisation or file names, message text, tokens or home paths.
 Invent replacements, and say that you did.
 For a security problem, stop here and use Security > Report a vulnerability.
@@ -31,6 +31,6 @@ For a security problem, stop here and use Security > Report a vulnerability.
 
 ## Output
 
-<!-- The error tag, such as [NOT_FRONTMOST], and the lines around it, retyped with invented names. -->
+<!-- Give the error tag and a minimal reproduction written from scratch with invented data. -->
 
 - [ ] I replaced every real name, text and path with an invented one.

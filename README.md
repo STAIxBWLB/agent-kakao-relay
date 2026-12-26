@@ -28,7 +28,11 @@ It does not:
 
 ## Risks
 
-- **Your account.** KakaoTalk may restrict accounts that it judges to be automated. Read the [KakaoTalk terms](https://www.kakao.com/policy/terms?lang=ko&type=ts) and the [abnormal use policy](https://talksafety.kakao.com/policy/stability/abnormalusage) and decide for yourself. This project gives no assurance that its use is permitted.
+**Before setup**
+
+This unofficial tool is intended for personal, non-commercial archiving with your own account. It operates the official Mac app through Accessibility. It can mark chats as read and save other people's names, messages and attachments in plain files. A synced folder can share them with others. Your account may be restricted. Check the rooms, permissions and storage locations before you enable collection.
+
+- **Scope.** The [MIT license](LICENSE) covers the relay code. It gives no permission to use Kakao services or retain other people's data. The relay does not modify the app, read its private database, reverse engineer its protocol or bypass safeguards.
 - **Other people.** The messages, names and files belong to other people too. Follow the privacy law that applies to you, collect only the rooms you need, and never publish what you collect.
 - **Plain files.** Collected messages are not encrypted. If the data folder is inside a folder that a sync service copies, every device and person with access to that folder can read them.
 - **Local web page.** It has no token by default. Any program or user on the same Mac that can reach the port can read its data and change its settings. Keep `ui.bind` on `127.0.0.1` and set `ui.token` until [#4](https://github.com/STAIxBWLB/agent-kakao-relay/issues/4) is done.
@@ -36,6 +40,15 @@ It does not:
 - **Accessibility and Automation permissions.** They let the programs control other apps on the Mac. Grant them only to binaries that you built yourself or trust.
 
 [SECURITY.md](SECURITY.md) lists the known limits and explains how to report a vulnerability in private.
+
+### What the policies say
+
+Reviewed on 2026-12-27. These sources leave open whether a private archive of your own conversations may retain identifiable participants.
+
+- [Kakao Integrated Terms, Article 12(1)](https://www.kakao.com/policy/terms?lang=ko&type=ts) restrict copying or distributing service information without consent (item 2) and prohibit collecting, storing or disclosing other users' personal information (item 13). Sender names combined with timestamps and text could identify people even in a local archive.
+- [KakaoTalk's abnormal use policy](https://talksafety.kakao.com/policy/stability/abnormalusage) describes restrictions up to permanent suspension for unauthorized use, including improper collection of personal information and protocol abuse.
+- The [DevTalk response](https://devtalk.kakao.com/t/topic/151892/3) rejects commercial automation that reads the screen and operates Open Chat controls. It does not decide the personal archiving case.
+- [Kakao Developers' trademark rules, Articles 17 and 18](https://developers.kakao.com/terms/ko/site-policies) restrict names, icons and implied affiliation for products built with Kakao platform services. How those rules apply to this Accessibility tool and its use of `kakao` in names remains unresolved. No vendor artwork is included.
 
 ## Requirements
 
@@ -54,7 +67,7 @@ KakaoTalk window
   -> <sync_root>/messages/  one JSON file per message
 ```
 
-Everything stays on the Mac unless `sync_root` is in a synced folder. The relay itself uploads nothing.
+The relay writes locally. A sync or backup service can copy the data folder, downloads, configuration and diagnostic files independently. Check access to each location. Anyone who can write to a synced outbox can request sends to allowed rooms when sending is enabled.
 
 | Place | Content |
 | --- | --- |
@@ -66,7 +79,15 @@ Everything stays on the Mac unless `sync_root` is in a synced folder. The relay 
 | `files.download_dir` | The files that KakaoTalk saved |
 | `~/.agent-kakao-relay/` | `config.yaml`, programs (`bin/`), and `state/` with logs, read history and diagnostics |
 
-Logs and state files can contain room titles, sender names and file names. Treat them like messages.
+Treat `state/` as private. It holds logs, duplicate tracking, read and failure history, diagnostic snapshots and structural dumps. A filename can reveal a room. During recovery, `send-inflight/` can hold outgoing text and `room-rename.json` can include the full config, including a UI token.
+
+Applying a repair moves the original files listed in the plan to `<sync_root>/quarantine/` or a folder selected with `--quarantine`. They no longer exist at their original paths.
+
+### Removing records
+
+Stop the relay on every Mac that uses the folder and disable its automatic restart. Check pending sends, receipts and recovery markers together before removing anything. Losing a receipt while keeping its request can cause a repeat send. Never retry a send with an unknown outcome.
+
+Remove only the relay records you intend to erase. Check messages, room previews, status, outbox, file manifest, downloaded files, quarantine, state and logs separately. Removing a manifest entry leaves the download in place. Keep unrelated files in shared folders. Check synced devices, version history, trash and backups. Local removal leaves KakaoTalk's own history intact. A later collection can recreate visible messages.
 
 ## Build and test
 
@@ -80,6 +101,8 @@ helpers/agent-kakao-driver/build.sh --no-install
 This makes `target/release/agent-kakao-relay` and `helpers/agent-kakao-driver/target/agent-kakao-driver`. The test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). They do not need KakaoTalk.
 
 ## Installation status
+
+**Before starting this relay**, stop the previous relay and disable its automatic restart, or set `sync_root` in `~/.agent-kakao-relay/config.yaml` to a separate folder. Both versions default to `~/kakao-relay-data`, but each keeps its own `send-queue.lock` in a separate state directory. If both send from the same outbox, they can send the same request twice.
 
 This build keeps its own configuration, binaries and state in `~/.agent-kakao-relay/`. It does not import the previous installation. The relay looks for `agent-kakao-driver` beside its executable, then in `~/.agent-kakao-relay/bin`, then on its search path. The setup script reserves `~/.local/bin/akakao` as a link to the relay and refuses to replace another command.
 
@@ -108,7 +131,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
 | `ui.token` | not set | If set, `/api/*` needs `Authorization: Bearer <token>` |
 
-The defaults above apply to a key that is missing. The example config sets some keys itself.
+These [defaults](src/config.rs) apply to omitted keys. When the file is missing, `Config::load_or_create` writes [the example](config.example.yaml), which enables 12 sample rooms and sets a daily schedule.
 
 ## Commands
 
@@ -200,7 +223,7 @@ Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allow
 
 The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": true, "error": null, "sent_at": "..."}`. The title must match exactly one room. A failed or unverified send is never repeated, because the first try may have arrived. Look at the chat before you send again with a new `id`.
 
-Use regular JSON files up to 1 MiB each. The relay rejects larger requests without copying the body to the failure record. Only one relay process sharing the same local state directory can process the queue at a time. Use a single sending Mac for each synced outbox.
+Use regular JSON files up to 1 MiB each. The relay rejects larger requests without copying the body to the failure record. The queue lock only coordinates processes that share a local state directory. Enable sending on just one relay per outbox, even on the same Mac.
 
 Leave `result` out of requests. The relay rejects it even when it is `null`. If the relay records a refusal locally but cannot write to `done/`, it restores the refusal on a later pass without sending. If both locations are unwritable, no refusal can be saved. Pause the relay and inspect the pending request before restoring access. A later pass can evaluate it again.
 

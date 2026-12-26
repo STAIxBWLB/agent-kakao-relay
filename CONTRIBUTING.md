@@ -8,6 +8,8 @@ This repository is public and Git keeps everything that is pushed. A value that 
 
 **Never put real KakaoTalk data into an issue, a pull request, a commit or a commit message.** That covers accessibility dumps, message files, logs, screenshots, room names, person names, organisation names, file names, tokens and home paths. Replace them with invented ones. If you pushed something by mistake, treat it as public: say so through a [private report](SECURITY.md) and do not point to it in public.
 
+For a bug report, include the commit, macOS version, interface language and a minimal invented reproduction. Keep credentials and recovery files out of public and private reports. For vulnerabilities, follow [SECURITY.md](SECURITY.md).
+
 ## Build and test
 
 You need macOS 13 or later, a Rust toolchain with `rustfmt` and `clippy`, Swift 5.9 or later (Xcode or its command line tools) and Node.js. CI runs these commands on an Apple silicon runner with macOS 15:

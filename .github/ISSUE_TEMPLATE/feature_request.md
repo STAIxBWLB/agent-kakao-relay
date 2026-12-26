@@ -8,8 +8,9 @@ assignees: ""
 
 <!--
 This repository is public, and an edit does not remove what was posted.
-Never attach real KakaoTalk dumps, message files, logs or screenshots.
-Never write real room, person, organisation or file names, or message text. Invent examples.
+Use only synthetic examples. Never attach real dumps, message files, logs, screenshots, configs or recovery markers.
+Never write real room, person, organisation or file names, message text, tokens or home paths.
+For security issues, use Security > Report a vulnerability in private.
 -->
 
 ## The problem
