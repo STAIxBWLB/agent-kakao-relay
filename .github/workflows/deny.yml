@@ -1,0 +1,36 @@
+name: Dependency audit
+
+# cargo-deny: advisories, bans, licenses, sources; policy in deny.toml. Not a required check:
+# a new advisory against an unchanged lock file must not block an unrelated pull request.
+# The weekly run finds advisories that appear without a commit; a failure notifies as usual.
+on:
+  schedule:
+    - cron: "37 21 * * 0" # Sundays 21:37 UTC = Mondays 06:37 KST
+  pull_request:
+    paths: &paths
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - .github/workflows/deny.yml
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked

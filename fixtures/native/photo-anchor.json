@@ -1,0 +1,80 @@
+{
+  "chat": "Weekend Hiking Club",
+  "fetched_at": "2026-10-03T03:47:00.000Z",
+  "transcript": { "x": 24, "y": 199, "w": 760, "h": 692 },
+  "rows": [
+    {
+      "index": 0,
+      "frame": { "x": 24, "y": -2851, "w": 760, "h": 65 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -2851, "w": 760, "h": 65 } },
+        { "role": "AXButton", "description": "Profile", "frame": { "x": 34, "y": -2841, "w": 36, "h": 36 } },
+        { "role": "AXStaticText", "value": "5:40 PM", "help": "9/23/26", "frame": { "x": 212, "y": -2801, "w": 48, "h": 16 } },
+        { "role": "AXStaticText", "value": "Hana Seo", "frame": { "x": 79, "y": -2842, "w": 89.5, "h": 18 } },
+        { "role": "AXImage", "frame": { "x": 76, "y": -2817, "w": 132, "h": 31 } },
+        { "role": "AXTextArea", "value": "The trail map is finally ready.", "frame": { "x": 84, "y": -2809, "w": 119, "h": 16 } }
+      ]
+    },
+    {
+      "index": 1,
+      "frame": { "x": 24, "y": -1965, "w": 760, "h": 158 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -1965, "w": 760, "h": 158 } },
+        { "role": "AXButton", "description": "Profile", "frame": { "x": 34, "y": -1955, "w": 36, "h": 36 } },
+        { "role": "AXButton", "description": "Share", "frame": { "x": 308, "y": -1882, "w": 31, "h": 31 } },
+        { "role": "AXStaticText", "value": "Dohyun Kim", "frame": { "x": 79, "y": -1956, "w": 68.5, "h": 18 } },
+        { "role": "AXImage", "frame": { "x": 78, "y": -1927, "w": 212, "h": 121 } }
+      ]
+    },
+    {
+      "index": 2,
+      "frame": { "x": 24, "y": -1807, "w": 760, "h": 36 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -1807, "w": 760, "h": 36 } },
+        { "role": "AXStaticText", "value": "5:43 PM", "help": "9/23/26", "frame": { "x": 317, "y": -1786, "w": 45, "h": 16 } },
+        { "role": "AXImage", "frame": { "x": 76, "y": -1802, "w": 237, "h": 31 } },
+        { "role": "AXTextArea", "value": "Uploading the photos from yesterday too.", "frame": { "x": 84, "y": -1794, "w": 224, "h": 16 } }
+      ]
+    },
+    {
+      "index": 3,
+      "frame": { "x": 24, "y": -152, "w": 760, "h": 36 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -152, "w": 760, "h": 36 } },
+        { "role": "AXButton", "frame": { "x": 287, "y": -143, "w": 234, "h": 28 } }
+      ]
+    },
+    {
+      "index": 4,
+      "frame": { "x": 24, "y": -116, "w": 760, "h": 36 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -116, "w": 760, "h": 36 } },
+        { "role": "AXStaticText", "value": "5:50 PM", "help": "9/23/26", "frame": { "x": 317, "y": -95, "w": 45, "h": 16 } },
+        { "role": "AXImage", "frame": { "x": 76, "y": -111, "w": 158, "h": 31 } },
+        { "role": "AXTextArea", "value": "Which trailhead are we meeting at?", "frame": { "x": 84, "y": -103, "w": 145, "h": 16 } }
+      ]
+    },
+    {
+      "index": 5,
+      "frame": { "x": 24, "y": -3048, "w": 760, "h": 197 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -3048, "w": 760, "h": 197 } },
+        { "role": "AXButton", "description": "Profile", "frame": { "x": 34, "y": -3038, "w": 36, "h": 36 } },
+        { "role": "AXStaticText", "value": "5:55 PM", "help": "9/23/26", "frame": { "x": 293, "y": -2866, "w": 46.5, "h": 16 } },
+        { "role": "AXButton", "description": "Share", "frame": { "x": 308, "y": -2945.5, "w": 31, "h": 31 } },
+        { "role": "AXStaticText", "value": "Mira Jung", "frame": { "x": 79, "y": -3039, "w": 89.5, "h": 18 } },
+        { "role": "AXImage", "frame": { "x": 78, "y": -3010, "w": 212, "h": 160 } }
+      ]
+    },
+    {
+      "index": 6,
+      "frame": { "x": 24, "y": -1780, "w": 760, "h": 36 },
+      "items": [
+        { "role": "AXCell", "frame": { "x": 24, "y": -1780, "w": 760, "h": 36 } },
+        { "role": "AXStaticText", "value": "5:58 PM", "help": "9/23/26", "frame": { "x": 317, "y": -1759, "w": 45, "h": 16 } },
+        { "role": "AXImage", "frame": { "x": 76, "y": -1775, "w": 237, "h": 31 } },
+        { "role": "AXTextArea", "value": "This one is from the summit.", "frame": { "x": 84, "y": -1767, "w": 224, "h": 16 } }
+      ]
+    }
+  ]
+}

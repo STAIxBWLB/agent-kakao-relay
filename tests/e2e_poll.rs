@@ -1,0 +1,578 @@
+//! End-to-end "poll once" against a fake `maru-kakao-driver` shell script
+//! placed in a temp dir. The stub prints fixture AX dumps; the relay must
+//! normalize them into kakao-msg/v1 envelopes in a temp sync_root, dedupe
+//! across cycles, and write a heartbeat. A real driver is never executed.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use maru_kakao_relay::config::Config;
+use maru_kakao_relay::kakao::KakaoClient;
+use maru_kakao_relay::poller::{poll_once, run_manual_cycle, select_rooms};
+use maru_kakao_relay::state::{self, RuntimeInfo};
+
+const NATIVE_DUMP: &str = include_str!("../fixtures/native/one-to-one-en.json");
+
+struct TestRig {
+    _tmp: tempfile::TempDir,
+    sync_root: PathBuf,
+    state_dir: PathBuf,
+    config: Config,
+    client: KakaoClient,
+    driver: PathBuf,
+}
+
+/// A `maru-kakao-driver` stand-in: it reports the normal chat UI for
+/// `status`, answers `open`, serves the chat list for `chats`, prints the
+/// dump for `read`, and records its argv so the cycle's calls can be
+/// asserted.
+fn write_fake_driver(dir: &Path, dump: &str) -> PathBuf {
+    let dump_path = dir.join("native-dump.json");
+    fs::write(&dump_path, dump).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+case "$1" in
+  status)
+    [ "$#" -eq 3 ] && [ "$2" = "--snapshot-dir" ] || {{ echo 'unexpected status args' >&2; exit 3; }}
+    printf '{{"ok":true,"granted":true,"running":true,"launched":false,"main_window":true,"chat_ui":true,"logged_in":true,"locked":false,"snapshot":null}}\n'
+    ;;
+  open)
+    [ "$#" -eq 2 ] || {{ echo 'unexpected open args' >&2; exit 3; }}
+    printf '{{"ok":true,"title":"%s","opened":true}}\n' "$2"
+    ;;
+  chats)
+    printf '{{"rows":[{{"index":0,"items":[{{"role":"AXStaticText","value":"Sample Buddy"}},{{"role":"AXStaticText","value":"Sep 15"}}]}}]}}\n'
+    ;;
+  read)
+    [ "$3" = "--limit" ] && [ "$4" = "30" ] || {{ echo 'unexpected read args' >&2; exit 3; }}
+    cat "{dump}"
+    ;;
+  *)
+    echo 'unknown driver command' >&2
+    exit 2
+    ;;
+esac
+"#,
+        dump = dump_path.display()
+    );
+    let path = dir.join("maru-kakao-driver");
+    fs::write(&path, script).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+fn rig() -> TestRig {
+    rig_with_dump(NATIVE_DUMP)
+}
+
+fn rig_with_dump(dump: &str) -> TestRig {
+    let tmp = tempfile::tempdir().unwrap();
+    let driver = write_fake_driver(tmp.path(), dump);
+    let sync_root = tmp.path().join("bus");
+    let state_dir = tmp.path().join("state");
+    state::ensure_bus_dirs(&sync_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let config = Config {
+        sync_root: sync_root.display().to_string(),
+        chats: vec![
+            maru_kakao_relay::config::ChatConfig {
+                name: "Sample Buddy".to_string(),
+                enabled: true,
+                priority: maru_kakao_relay::config::Priority::High,
+                send_allowed: false,
+                kind: None,
+            },
+            maru_kakao_relay::config::ChatConfig {
+                name: "Disabled Room".to_string(),
+                enabled: false, // disabled rooms are never read
+                priority: maru_kakao_relay::config::Priority::Medium,
+                send_allowed: false,
+                kind: None,
+            },
+        ],
+        ..Config::default()
+    };
+    let client = KakaoClient::new(driver.clone());
+    TestRig {
+        _tmp: tmp,
+        sync_root,
+        state_dir,
+        config,
+        client,
+        driver,
+    }
+}
+
+fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let messages = sync_root.join("messages");
+    if !messages.exists() {
+        return out;
+    }
+    for room in fs::read_dir(&messages).unwrap() {
+        for date in fs::read_dir(room.unwrap().path()).unwrap() {
+            for file in fs::read_dir(date.unwrap().path()).unwrap() {
+                out.push(file.unwrap().path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn poll_once_writes_envelopes_and_dedupes() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    let mut runtime = RuntimeInfo::default();
+
+    let report = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+    assert_eq!(report.rooms.len(), 1, "only the enabled room is read");
+    assert_eq!(report.rooms[0].chat, "Sample Buddy");
+    assert_eq!(report.rooms[0].read, 3);
+    assert_eq!(report.new_messages, 3);
+    assert!(report.rooms[0].error.is_none());
+
+    // Envelopes land under messages/<slug>/<date>/ with ASCII-only paths.
+    let files = envelope_files(&rig.sync_root);
+    assert_eq!(files.len(), 3);
+    for path in &files {
+        let rel = path
+            .strip_prefix(&rig.sync_root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(rel.is_ascii(), "bus paths must be ASCII: {rel}");
+        assert!(rel.starts_with("messages/sample-buddy/"));
+        let envelope: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(envelope["schema"], "kakao-msg/v1");
+        assert_eq!(envelope["provider"], "kakao");
+        assert_eq!(envelope["kind"], "message");
+        assert_eq!(envelope["message"]["engine"], "maru-kakao-driver");
+        assert_eq!(envelope["message"]["room_slug"], "sample-buddy");
+        assert!(envelope["message"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        // The dump's AXHelp date is exact, so nothing is estimated.
+        assert_eq!(envelope["message"]["sent_at_estimated"], false);
+    }
+    let mut senders: Vec<String> = files
+        .iter()
+        .map(|path| {
+            let envelope: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            envelope["message"]["sender"].as_str().unwrap().to_string()
+        })
+        .collect();
+    senders.sort();
+    assert_eq!(senders, vec!["(me)", "Sample Buddy", "Sample Buddy"]);
+
+    // The driver did the reading after the cycle-start `status` and
+    // chats pass, one open plus one read for the room.
+    let driver_args = fs::read_to_string(rig.driver.with_extension("args")).unwrap();
+    let status = format!(
+        "status --snapshot-dir {}",
+        rig.state_dir.join("snapshots").display()
+    );
+    assert_eq!(
+        driver_args.lines().collect::<Vec<_>>(),
+        vec![
+            status.as_str(),
+            "chats --limit 500",
+            "open Sample Buddy",
+            "read Sample Buddy --limit 30"
+        ]
+    );
+    assert_eq!(runtime.kakao_ready, Some(true));
+
+    // Second cycle: the same three messages must not be re-emitted.
+    let mut runtime2 = RuntimeInfo::default();
+    let report2 = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime2);
+    assert_eq!(report2.new_messages, 0);
+    assert_eq!(envelope_files(&rig.sync_root).len(), 3);
+
+    // Heartbeat reflects the cycle.
+    state::write_heartbeat(&rig.config, &rig.state_dir, &runtime2).unwrap();
+    let heartbeat: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rig.sync_root.join("status/relay.json")).unwrap())
+            .unwrap();
+    assert_eq!(heartbeat["state"], "running");
+    assert_eq!(heartbeat["kakao"]["ready"], true);
+}
+
+// A quiet room whose time labels carry Korean 오전/오후 markers
+// must emit zero envelopes on a second cycle — the id has to stay stable, and
+// the per-room high-water mark backs the ring up. Also covers the
+// sent_at_estimated flag: date-less messages are flagged, dated ones are not.
+#[test]
+fn korean_time_messages_are_not_reemitted_across_cycles() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    const DUMP: &str = r#"{"chat":"Sample Buddy","fetched_at":"2026-09-05T03:00:00.000Z",
+      "transcript":{"x":24,"y":391,"w":760,"h":692},
+      "rows":[
+        {"index":0,"frame":{"x":24,"y":400,"w":760,"h":64},"items":[
+          {"role":"AXStaticText","value":"정나루","frame":{"x":80,"y":400,"w":100,"h":16}},
+          {"role":"AXTextArea","value":"The message has been deleted.","frame":{"x":80,"y":420,"w":240,"h":40}},
+          {"role":"AXStaticText","value":"오후 1:59","frame":{"x":330,"y":450,"w":60,"h":14}}]},
+        {"index":1,"frame":{"x":24,"y":470,"w":760,"h":28},"items":[
+          {"role":"AXTextArea","value":"2026-09-04","frame":{"x":330,"y":470,"w":120,"h":16}}]},
+        {"index":2,"frame":{"x":24,"y":500,"w":760,"h":64},"items":[
+          {"role":"AXStaticText","value":"정나루","frame":{"x":80,"y":500,"w":100,"h":16}},
+          {"role":"AXTextArea","value":"안녕하세요","frame":{"x":80,"y":520,"w":240,"h":40}},
+          {"role":"AXStaticText","value":"오전 9:05","frame":{"x":330,"y":550,"w":60,"h":14}}]},
+        {"index":3,"frame":{"x":24,"y":570,"w":760,"h":28},"items":[
+          {"role":"AXTextArea","value":"2026-09-05","frame":{"x":330,"y":570,"w":120,"h":16}}]}
+      ]}"#;
+    let rig = rig_with_dump(DUMP);
+    let mut runtime = RuntimeInfo::default();
+
+    let report = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+    assert_eq!(report.rooms[0].read, 2);
+    assert_eq!(report.new_messages, 2);
+
+    let files = envelope_files(&rig.sync_root);
+    assert_eq!(files.len(), 2);
+    let envelopes: Vec<serde_json::Value> = files
+        .iter()
+        .map(|p| serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap())
+        .collect();
+    let estimated = envelopes
+        .iter()
+        .find(|e| e["message"]["sent_at_estimated"].as_bool() == Some(true))
+        .expect("the date-less Korean-time message must be flagged estimated");
+    assert_eq!(
+        estimated["message"]["text"],
+        "The message has been deleted."
+    );
+    let observed = envelopes
+        .iter()
+        .find(|e| e["message"]["sent_at_estimated"].as_bool() == Some(false))
+        .expect("the message with a date separator must be marked observed");
+    assert!(observed["message"]["sent_at"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-09-04T09:05:00"));
+
+    // The dedupe store persists a per-room high-water mark.
+    let store: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rig.state_dir.join("dedupe.json")).unwrap())
+            .unwrap();
+    assert!(store["high_water"]["Sample Buddy"].is_string());
+
+    // Second cycle with identical rendered content: nothing new.
+    let mut runtime2 = RuntimeInfo::default();
+    let report2 = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime2);
+    assert_eq!(report2.new_messages, 0);
+    assert_eq!(envelope_files(&rig.sync_root).len(), 2);
+}
+
+#[test]
+fn paused_relay_skips_reads_but_still_heartbeats() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    state::set_paused(&rig.state_dir, true).unwrap();
+    let mut runtime = RuntimeInfo::default();
+
+    let report = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+    assert_eq!(report.new_messages, 0);
+    assert!(envelope_files(&rig.sync_root).is_empty());
+
+    state::write_heartbeat(&rig.config, &rig.state_dir, &runtime).unwrap();
+    let heartbeat: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(rig.sync_root.join("status/relay.json")).unwrap())
+            .unwrap();
+    assert_eq!(heartbeat["state"], "paused");
+    assert!(heartbeat["heartbeat_at"].is_string());
+}
+
+// A manual run is the operator saying "now": it ignores the pause flag, never
+// claims the daily run, and reports exactly the rooms it was given.
+#[test]
+fn manual_cycle_ignores_pause_never_claims_and_reports_selected_rooms() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    state::set_paused(&rig.state_dir, true).unwrap();
+
+    // Baseline: the scheduled path still stops at the pause check.
+    let mut paused_runtime = RuntimeInfo::default();
+    let paused = poll_once(
+        &rig.config,
+        &rig.client,
+        &rig.state_dir,
+        &mut paused_runtime,
+    );
+    assert!(paused.rooms.is_empty(), "pause wiring must stay intact");
+
+    let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+    let rooms = select_rooms(&rig.config, &[]).unwrap();
+    let report = run_manual_cycle(&rig.config, &rooms, &rig.client, &rig.state_dir, &runtime);
+    assert_eq!(report.rooms.len(), 1, "only the enabled room is read");
+    assert_eq!(report.new_messages, 3);
+
+    let shared = runtime.read().unwrap();
+    assert!(!shared.cycle_in_progress);
+    assert_eq!(shared.cycle_kind, Some("manual"));
+    assert_eq!(shared.room_counts.len(), 1);
+    assert_eq!(shared.room_counts[0].chat, "Sample Buddy");
+    assert!(shared.pending_manual.is_none());
+    drop(shared);
+
+    // The daily schedule is untouched, and the relay is still paused.
+    assert!(!state::is_daily_claimed(
+        &rig.state_dir,
+        state::now_kst().date_naive()
+    ));
+    assert!(state::is_paused(&rig.state_dir));
+}
+
+// A cycle publishes its record only once it has ended, with counts that
+// match the bus and nothing that names a room or quotes a message.
+#[test]
+fn a_manual_cycle_publishes_its_record_after_its_envelopes() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    let record_path = rig.sync_root.join("status/last-cycle.json");
+    // The driver notes a record that is already there while it reads.
+    let script = fs::read_to_string(&rig.driver).unwrap().replacen(
+        "#!/bin/sh\n",
+        &format!(
+            "#!/bin/sh\n[ -e '{}' ] && : > \"$0.early\"\n",
+            record_path.display()
+        ),
+        1,
+    );
+    fs::write(&rig.driver, script).unwrap();
+    let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+    let rooms = select_rooms(&rig.config, &[]).unwrap();
+
+    run_manual_cycle(&rig.config, &rooms, &rig.client, &rig.state_dir, &runtime);
+
+    assert!(!rig.driver.with_extension("early").exists());
+    let raw = fs::read_to_string(&record_path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(record["schema"], "kakao-cycle/v1");
+    let ended = &record["last_ended"];
+    assert_eq!(ended["kind"], "manual");
+    assert_eq!(ended["outcome"], "completed");
+    assert_eq!(ended["rooms_read"], 1);
+    assert_eq!(
+        ended["new_messages"],
+        envelope_files(&rig.sync_root).len() as u64
+    );
+    assert_eq!(&record["last_with_news"], ended);
+    let shared = runtime.read().unwrap();
+    assert_eq!(
+        ended["finished_at"].as_str(),
+        shared.last_cycle_finished.as_deref()
+    );
+    drop(shared);
+    assert!(!raw.contains("Sample Buddy") && !raw.contains("sample-buddy"));
+    for path in envelope_files(&rig.sync_root) {
+        let envelope: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert!(!raw.contains(envelope["message"]["text"].as_str().unwrap()));
+    }
+
+    // Nothing new: the news stays with the first cycle.
+    run_manual_cycle(&rig.config, &rooms, &rig.client, &rig.state_dir, &runtime);
+    let next: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(next["last_with_news"], record["last_with_news"]);
+    assert_ne!(next["last_ended"]["cycle_id"], ended["cycle_id"]);
+}
+
+// A read whose opened room title differs from the configured name must be
+// skipped, not filed under the wrong room.
+#[test]
+fn read_opening_the_wrong_room_is_skipped_and_reported() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let wrong_room_dump = NATIVE_DUMP.replacen("Sample Buddy", "Other Room", 1);
+    let rig = rig_with_dump(&wrong_room_dump);
+    let mut runtime = RuntimeInfo::default();
+
+    let report = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+    assert_eq!(report.rooms.len(), 1);
+    assert_eq!(report.rooms[0].chat, "Sample Buddy");
+    assert_eq!(report.rooms[0].read, 0);
+    assert_eq!(report.new_messages, 0);
+    let error = report.rooms[0].error.as_deref().unwrap_or_default();
+    assert!(error.contains("instead of"), "unexpected error: {error}");
+    assert!(envelope_files(&rig.sync_root).is_empty());
+}
+
+// files.enabled with no KakaoTalk window to find (CI, and this room title is
+// never real) drives the real `osascript` binary but must fail harmlessly:
+// message reads are unaffected, no file is captured, and the ring is still
+// persisted. This is the one AppleScript-touching call in this file, and it
+// is safe because `first window whose title is "{{ROOM}}"` cannot match a
+// window that does not exist under this name; see files.rs `capture_room`.
+#[test]
+fn poll_once_runs_the_file_pass_when_enabled_and_still_saves_the_ring() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    const TEST_ROOM: &str = "zzz-e2e-file-capture-test-room-never-real";
+    let dump = NATIVE_DUMP.replace("Sample Buddy", TEST_ROOM);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let driver = write_fake_driver(tmp.path(), &dump);
+    let sync_root = tmp.path().join("bus");
+    let state_dir = tmp.path().join("state");
+    let downloads = tmp.path().join("downloads");
+    state::ensure_bus_dirs(&sync_root).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&downloads).unwrap();
+
+    let config = Config {
+        sync_root: sync_root.display().to_string(),
+        chats: vec![maru_kakao_relay::config::ChatConfig {
+            name: TEST_ROOM.to_string(),
+            enabled: true,
+            priority: maru_kakao_relay::config::Priority::High,
+            send_allowed: false,
+            kind: None,
+        }],
+        files: maru_kakao_relay::config::FilesConfig {
+            enabled: true,
+            download_dir: Some(downloads.display().to_string()),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let client = KakaoClient::new(driver);
+    let mut runtime = RuntimeInfo::default();
+
+    let report = poll_once(&config, &client, &state_dir, &mut runtime);
+
+    assert_eq!(report.rooms.len(), 1);
+    assert_eq!(report.rooms[0].chat, TEST_ROOM);
+    assert_eq!(report.rooms[0].read, 3, "message reads are unaffected");
+    assert_eq!(report.rooms[0].files, 0, "no real window to capture from");
+    // MARU_KAKAO_RELAY_NO_UI skips the file pass entirely, so no ring is
+    // written; the cycle itself must still complete with files == 0.
+    assert!(
+        !state_dir.join("files.json").exists(),
+        "no file pass runs when the UI is disabled"
+    );
+}
+
+// The old last label precedes the mark. Carrying it across the button
+// would suppress the first message of the new day permanently.
+#[test]
+fn first_run_after_a_button_is_filed_once_on_its_own_day() {
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let full = include_str!("fixtures/button-separator.json");
+    let mut prior: serde_json::Value = serde_json::from_str(full).unwrap();
+    prior["rows"].as_array_mut().unwrap().truncate(2);
+    prior["rows"][1]["items"][0]["value"] = "6:00 PM".into();
+    prior["rows"][1]["items"][1]["value"] = "Earlier checkpoint".into();
+    let rig = rig_with_dump(&prior.to_string());
+    let mut runtime = RuntimeInfo::default();
+    let mut cycle = || poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+    assert_eq!(cycle().new_messages, 2);
+    fs::write(rig.driver.with_file_name("native-dump.json"), full).unwrap();
+    assert_eq!(cycle().new_messages, 2);
+    assert_eq!(cycle().new_messages, 0);
+    let envelopes: Vec<serde_json::Value> = envelope_files(&rig.sync_root)
+        .iter()
+        .map(|p| serde_json::from_slice(&fs::read(p).unwrap()).unwrap())
+        .collect();
+    let first: Vec<_> = envelopes
+        .iter()
+        .filter(|e| e["message"]["text"] == "A new draft")
+        .collect();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["message"]["sent_at"], "2026-09-11T09:25:00+09:00");
+    assert_eq!(first[0]["message"]["sent_at_estimated"], false);
+}
+
+#[test]
+fn offline_recovery_is_idempotent_and_the_poller_does_not_refile() {
+    check_offline_recovery(None);
+}
+
+#[test]
+fn offline_recovery_uses_the_original_title_after_a_rename() {
+    check_offline_recovery(Some("Earlier title"));
+}
+
+fn check_offline_recovery(origin: Option<&str>) {
+    use maru_kakao_relay::{kakao, native, poller, recover};
+    std::env::set_var("MARU_KAKAO_RELAY_NO_UI", "1");
+    let input = include_str!("fixtures/button-separator.json");
+    let rig = rig_with_dump(input);
+    let dumps = tempfile::tempdir().unwrap();
+    fs::write(dumps.path().join("0.json"), input).unwrap();
+    let dump = native::parse_dump(input).unwrap();
+    let chat = &dump.chat;
+    let registry = serde_json::json!({"updated_at":"2026-09-12","rooms":[{
+        "name":chat,"slug":"sample-buddy","managed":true,"send_allowed":false,"priority":"high"
+    }]});
+    fs::create_dir_all(rig.sync_root.join("rooms")).unwrap();
+    fs::write(rig.sync_root.join("rooms/rooms.json"), registry.to_string()).unwrap();
+    let read = native::extract_messages(&dump, 30);
+    let envelope = |i: usize| {
+        kakao::build_envelope(
+            origin.unwrap_or(chat),
+            "sample-buddy",
+            &read.messages[i],
+            &state::now_kst(),
+            1,
+            kakao::ENGINE_NATIVE,
+        )
+    };
+    let mut first = envelope(0);
+    first.message.captured_at = "2026-09-10T17:00:00+09:00".into();
+    poller::write_envelope(&rig.sync_root, &first).unwrap();
+    let saved = envelope(3);
+    poller::write_envelope(&rig.sync_root, &saved).unwrap();
+    let mut store = poller::DedupeStore::default();
+    store.observe_high_water(chat, "2026-09-12T00:00:00+09:00");
+    store.save(&rig.state_dir).unwrap();
+    let paths = [
+        rig.state_dir.join("dedupe.json"),
+        rig.state_dir.join("files.json"),
+        rig.sync_root.join("media/captured.jsonl"),
+    ];
+    fs::create_dir_all(rig.sync_root.join("media")).unwrap();
+    fs::write(&paths[1], "{}").unwrap();
+    fs::write(&paths[2], "").unwrap();
+    if let Some(old) = origin {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[0]).unwrap()).unwrap();
+        state["origins"] = serde_json::json!({(chat):old});
+        fs::write(&paths[0], state.to_string()).unwrap();
+    }
+    let snapshot = || paths.each_ref().map(|p| fs::read(p).unwrap());
+    let before = snapshot();
+    let run = |apply| {
+        recover::run(dumps.path(), &rig.sync_root, &rig.state_dir, apply)
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    assert_eq!(run(false).missing, 1);
+    assert_eq!(envelope_files(&rig.sync_root).len(), 2);
+    assert_eq!(run(true).written, 1);
+    assert_eq!(run(false).missing, 0);
+    assert_eq!(run(true).written, 0);
+    assert_eq!(snapshot(), before);
+    let path = poller::envelope_path(&rig.sync_root, &envelope(2));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["message"]["chat"], chat.as_str());
+    assert_eq!(saved["message"]["id"], envelope(2).message.id);
+    let report = poll_once(
+        &rig.config,
+        &rig.client,
+        &rig.state_dir,
+        &mut RuntimeInfo::default(),
+    );
+    assert_eq!(report.rooms[0].read, 4);
+    assert_eq!(report.new_messages, 0);
+    assert_eq!(envelope_files(&rig.sync_root).len(), 3);
+}

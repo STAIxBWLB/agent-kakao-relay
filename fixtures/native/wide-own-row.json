@@ -1,0 +1,33 @@
+{
+  "chat": "Sample Team Room",
+  "fetched_at": "2026-10-03T07:50:00.000Z",
+  "transcript": {"x": 24, "y": 388, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 81}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 400, "w": 760, "h": 81}},
+      {"role": "AXButton", "title": "Profile", "frame": {"x": 34, "y": 410, "w": 36, "h": 36}},
+      {"role": "AXStaticText", "value": "2:01 PM", "frame": {"x": 711, "y": 466, "w": 50, "h": 16}},
+      {"role": "AXStaticText", "value": "Doyun Lim", "frame": {"x": 79, "y": 409, "w": 68, "h": 18}},
+      {"role": "AXImage", "description": "", "frame": {"x": 76, "y": 434, "w": 631, "h": 47}},
+      {"role": "AXTextArea", "value": "The watering plan for next month is settled; I will share the map and the list once both gardens confirm the days.", "frame": {"x": 84, "y": 442, "w": 618, "h": 32}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 487, "w": 760, "h": 57}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 487, "w": 760, "h": 57}},
+      {"role": "AXStaticText", "value": "2:06 PM", "frame": {"x": 64.5, "y": 529, "w": 44.5, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 113, "y": 497, "w": 661, "h": 47}},
+      {"role": "AXTextArea", "value": "Lovely. Please keep the large shed for both gardens and leave the spare keys with the front greenhouse by Friday.", "frame": {"x": 118, "y": 505, "w": 648, "h": 32}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 550, "w": 760, "h": 41}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 550, "w": 760, "h": 41}},
+      {"role": "AXStaticText", "value": "2:07 PM", "frame": {"x": 107.5, "y": 576, "w": 44.5, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 156, "y": 560, "w": 618, "h": 31}},
+      {"role": "AXTextArea", "value": "I will bring the watering cans and the folding table myself on the morning of the first garden walk.", "frame": {"x": 161, "y": 568, "w": 605, "h": 16}}
+    ]},
+    {"index": 3, "frame": {"x": 24, "y": 597, "w": 760, "h": 36}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 597, "w": 760, "h": 36}},
+      {"role": "AXStaticText", "value": "2:09 PM", "frame": {"x": 589, "y": 618, "w": 42.5, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 76, "y": 602, "w": 509, "h": 31}},
+      {"role": "AXTextArea", "value": "Noted, I will ask the keeper to open the large shed on both mornings.", "frame": {"x": 84, "y": 610, "w": 496, "h": 16}}
+    ]}
+  ]
+}

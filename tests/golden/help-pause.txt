@@ -1,0 +1,17 @@
+ maru-kakao-relay Help: pause
+
+▸ Usage
+  maru-kakao-relay pause
+
+▸ Description
+  Stops scheduled collection and sending. The daemon checks the flag within a
+  second. Manual collection from the web page still runs and can mark messages
+  as read.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay pause

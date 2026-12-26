@@ -1,0 +1,158 @@
+name: CI
+run-name: "${{ github.event_name == 'pull_request' && format('CI PR #{0}', github.event.pull_request.number) || format('CI {0}', github.sha) }}"
+
+# No path filter on pull_request: ci-ok is a required check, and a workflow that a filter
+# skips never reports it. The decision job skips the macOS job for documents instead.
+# Push has no required check. The filter below and is_doc in ci-gate.sh must agree.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  decision:
+    name: CI decision
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    outputs:
+      run_full: ${{ steps.dedupe.outputs.run_full }}
+      docs_only: ${{ steps.files.outputs.docs_only }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # the pull request's merge commit and its base
+      - name: Test the gate rules
+        run: .github/scripts/ci-gate.sh self-test
+      - name: Test the privacy check
+        run: python3 -I scripts/privacy_check.py --self-test
+      - name: Test signing decisions with mock commands
+        run: bash tests/sign.sh
+      # Reads the merge commit of this event, not the pull request's current state, so a
+      # re-run of an older revision is classified by that revision's files.
+      - name: Classify the changed files
+        id: files
+        if: github.event_name == 'pull_request'
+        run: |
+          docs_only=false
+          if files=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD); then
+            docs_only=$(.github/scripts/ci-gate.sh docs-only <<<"$files")
+          else
+            echo "::warning::Could not diff the merge commit against its base; running full CI."
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "Documents only: $docs_only"
+      - name: Deduplicate an already verified main tree
+        id: dedupe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          run_full=true
+          reason="this event requires full validation"
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            reason="no exact successful pull request validation was found"
+
+            if ! pulls=$(gh api \
+              -H "Accept: application/vnd.github+json" \
+              "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls?per_page=100"); then
+              echo "::warning::Could not resolve associated pull requests; running full CI."
+            else
+              pr=$(jq -c --arg sha "$GITHUB_SHA" \
+                '[.[] | select(.merged_at != null and .merge_commit_sha == $sha)] | sort_by(.number) | last // empty' \
+                <<<"$pulls")
+
+              if [ -n "$pr" ]; then
+                pr_number=$(jq -r .number <<<"$pr")
+                head_sha=$(jq -r .head.sha <<<"$pr")
+
+                if push_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha) \
+                  && head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head_sha" --jq .tree.sha) \
+                  && runs=$(gh api \
+                    "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head_sha&per_page=20"); then
+                  expected_title="CI PR #$pr_number"
+                  latest_conclusion=$(jq -r --arg title "$expected_title" \
+                    '[.workflow_runs[] | select(.display_title == $title)] | sort_by(.created_at) | last | .conclusion // ""' \
+                    <<<"$runs")
+
+                  if [ "$push_tree" = "$head_tree" ] && [ "$latest_conclusion" = "success" ]; then
+                    run_full=false
+                    reason="PR #$pr_number successfully validated the exact tree $push_tree"
+                  elif [ "$push_tree" != "$head_tree" ]; then
+                    reason="the merged tree differs from PR #$pr_number head"
+                  else
+                    reason="the latest CI run for PR #$pr_number is not successful"
+                  fi
+                else
+                  echo "::warning::Could not verify the associated PR tree and run; running full CI."
+                fi
+              fi
+            fi
+          fi
+
+          echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
+          echo "CI decision: $reason"
+          if [ "$run_full" = "false" ]; then
+            echo "### CI deduplicated" >> "$GITHUB_STEP_SUMMARY"
+            echo "$reason. Expensive validation is skipped for this main push." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  macos-arm64:
+    needs: decision
+    if: needs.decision.outputs.docs_only != 'true'
+    env:
+      CARGO_BUILD_JOBS: 2
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain components
+        run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: UI state tests
+        if: needs.decision.outputs.run_full == 'true'
+        run: node --test tests/room-state.test.cjs tests/dashboard.test.cjs
+      - name: Formatting
+        if: needs.decision.outputs.run_full == 'true'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: needs.decision.outputs.run_full == 'true'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Tests
+        if: needs.decision.outputs.run_full == 'true'
+        run: cargo test --all-targets -- --test-threads=1
+      # maru-kakao-driver's pure decisions (DriverCore); KakaoTalk is not involved.
+      - name: Driver tests
+        if: needs.decision.outputs.run_full == 'true'
+        run: swift test --package-path helpers/maru-kakao-driver --jobs 2
+
+  # The only check that branch protection requires. It fails on every result that the
+  # decision job did not plan, a skip included.
+  ci-ok:
+    name: ci-ok
+    needs: [decision, macos-arm64]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare results with the plan
+        env:
+          DOCS_ONLY: ${{ needs.decision.outputs.docs_only }}
+          DECISION: ${{ needs.decision.result }}
+          MACOS: ${{ needs.macos-arm64.result }}
+        run: .github/scripts/ci-gate.sh aggregate "$GITHUB_EVENT_NAME" "$DOCS_ONLY" "$DECISION" "$MACOS"

@@ -1,0 +1,19 @@
+ maru-kakao-relay Repair engines
+  dry run, nothing is moved
+
+▸ Summary
+  Sync root:          /Users/me/bus/
+  Copies to move:     1
+  kmsg envelopes:     1
+  Native envelopes:   3
+  Unreadable (kept):  1
+
+▸ Records (1 to move, 1 to keep)
+  ~  move  messages/room-a/2026-08-17/b.json (copy of
+     messages/room-a/2026-08-16/a.json, same time)
+  -  keep  messages/room-a/2026-08-16/a.json (native copy)
+
+▸ Next step
+    →  maru-kakao-relay repair-engines --apply --plan 0123456789ab --root \
+       /Users/me/bus --quarantine \
+       /Users/me/bus/quarantine/repair-engines-2026-08-18T090000+0900

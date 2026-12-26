@@ -1,0 +1,17 @@
+ maru-kakao-relay Repair senders
+  dry run, nothing is moved
+
+▸ Summary
+  Sync root:          /Users/me/bus/
+  Envelopes:          2 bad, 1 with a corrected copy, 1 without
+  Manifest lines:     0 bad, 0 with a corrected copy, 0 without
+  Unreadable (kept):  1
+
+▸ Records (1 to move, 1 to keep)
+  ~  move  messages/room-a/2026-08-17/c.json (sender: 1 10:15 AM)
+  -  keep  messages/room-a/2026-08-17/d.json (sender: 1 11:20 AM)
+
+▸ Next step
+    →  maru-kakao-relay repair-senders --apply --plan 0123456789ab --root \
+       /Users/me/bus --quarantine \
+       /Users/me/bus/quarantine/repair-senders-2026-08-18T090000+0900

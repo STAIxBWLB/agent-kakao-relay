@@ -1,0 +1,17 @@
+ maru-kakao-relay Help: status
+
+▸ Usage
+  maru-kakao-relay status [--json]
+
+▸ Description
+  Shows problems first, then the last cycle and the next run, from the daemon's
+  heartbeat.
+
+▸ Flags (4)
+  --json                     Print the heartbeat file as JSON
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay status --json

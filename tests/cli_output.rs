@@ -1,0 +1,1151 @@
+//! Exercise the actual terminal boundary with isolated configuration and state.
+use staix_cli_output::cell_width;
+use std::{fs, path::Path, process::Command};
+
+fn cli(home: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("LANG", "ko_KR.UTF-8")
+        .env("COLUMNS", "80")
+        .current_dir(home)
+        .args(args);
+    cmd
+}
+
+const HEARTBEAT: &str = r#"{"state":"running","heartbeat_at":"2026-12-01T08:15:00+09:00","last_cycle_finished":null,"next_run_at":"2026-12-02T03:00:00+09:00","rooms":[],"extra":{"count":7}}"#;
+
+fn setup() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    fs::create_dir(root.join(".maru-kakao-relay")).unwrap();
+    fs::write(
+        root.join(".maru-kakao-relay/config.yaml"),
+        "sync_root: ~/bus\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("bus/status")).unwrap();
+    fs::write(root.join("bus/status/relay.json"), HEARTBEAT).unwrap();
+    home
+}
+
+fn run(cmd: &mut Command) -> String {
+    let result = cmd.output().unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn flags_environment_locale_and_json() {
+    let home = setup();
+    let auto = || cli(home.path(), &["status", "--color=auto"]);
+    let esc = char::from(27);
+    assert!(run(auto().env("FORCE_COLOR", "1")).contains(esc));
+    assert!(!run(auto().env("NO_COLOR", "1").env("FORCE_COLOR", "1")).contains(esc));
+    let ascii = run(auto().env("LANG", "C"));
+    assert!(ascii.is_ascii() && ascii.contains("> Collection") && ascii.contains("->"));
+    assert_eq!(ascii, run(&mut cli(home.path(), &["status", "--ascii"])));
+    let json =
+        run(cli(home.path(), &["status", "--json", "--color=always"]).env("FORCE_COLOR", "1"));
+    assert_eq!(json.trim_end(), HEARTBEAT);
+    // Help is not JSON, so it keeps the color that was asked for.
+    let help = ["status", "--json", "--help", "--color=always"];
+    assert!(run(&mut cli(home.path(), &help)).contains(esc));
+    assert_eq!(
+        fs::read_to_string(home.path().join("bus/status/relay.json")).unwrap(),
+        HEARTBEAT
+    );
+}
+
+#[test]
+fn reports_fit_eighty_cells_and_sanitize_untrusted_content() {
+    let home = setup();
+    let mut data: serde_json::Value = serde_json::from_str(HEARTBEAT).unwrap();
+    data["last_error"] = format!("{}[31m{}", char::from(27), "오류 ".repeat(55)).into();
+    fs::write(home.path().join("bus/status/relay.json"), data.to_string()).unwrap();
+    for command in ["status", "help"] {
+        let text = run(&mut cli(home.path(), &[command]));
+        assert!(!text.contains(char::from(27)));
+        // A path stays whole to be copied, alone on its line.
+        let fits = |s: &str| cell_width(s) <= 80 || s.trim_start().starts_with('/');
+        assert!(text.lines().all(fits), "{text}");
+        if command == "status" {
+            assert!(text.contains("State:       daemon not running"), "{text}");
+            assert!(text.contains("오류"));
+        }
+    }
+}
+
+#[test]
+fn repair_paths_can_look_like_presentation_flags() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("--ascii")).unwrap();
+    let text = run(&mut cli(
+        home.path(),
+        &[
+            "--color=never",
+            "repair-messages",
+            "--root",
+            "--ascii",
+            "--quarantine",
+            "--color=invalid",
+        ],
+    ));
+    assert!(text.contains("dry run") && text.contains("Nothing to move"));
+}
+
+#[test]
+fn failures_and_usage_use_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (&["status"][..], 1),
+        (&["unknown"], 2),
+        (&["repair-messages", "--root"], 2),
+        (&["pause", "--color=invalid"], 2),
+        (&["--color=invalid", "pause"], 2),
+        (&["pause", "--color"], 2),
+        (&["--root", "x", "pause"], 2),
+        // Here `--help` is the folder, not a request for help.
+        (
+            &["repair-messages", "--color=invalid", "--root", "--help"],
+            2,
+        ),
+        (&["pause", "--root", "--color=invalid"], 2),
+        (&["resume", "--quarantine", "--ascii"], 2),
+        (&["--root", "--help"], 2),
+        (&["--ascii", "--quarantine", "--help"], 2),
+    ] {
+        let out = cli(home.path(), args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.starts_with("maru-kakao-relay: "), "{err}");
+        assert!(
+            err.contains(if code == 2 { "Usage:" } else { "→" }),
+            "{err}"
+        );
+    }
+    assert!(!home.path().join(".maru-kakao-relay/state/paused").exists());
+}
+
+#[test]
+fn missing_heartbeat_keeps_the_relative_path_copyable_under_a_long_sync_root() {
+    let home = setup();
+    fs::write(
+        home.path().join(".maru-kakao-relay/config.yaml"),
+        format!("sync_root: ~/{}\n", "long-directory/".repeat(10)),
+    )
+    .unwrap();
+    let out = cli(home.path(), &["status", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("status/relay.json"), "{error}");
+    assert!(error.contains("sync root"), "{error}");
+    assert!(error.lines().all(|line| cell_width(line) <= 80));
+}
+
+#[test]
+fn missing_or_malformed_heartbeat_never_leaks_into_json() {
+    let home = setup();
+    let file = home.path().join("bus/status/relay.json");
+    fs::remove_file(&file).unwrap();
+    assert!(run(&mut cli(home.path(), &["status"])).contains("No heartbeat yet"));
+    for (content, cause) in [
+        (None, "read heartbeat"),
+        (Some("broken"), "expected value at line 1 column 1"),
+        (
+            Some("{\n  \"state\":"),
+            "EOF while parsing a value at line 2 column 10",
+        ),
+        (Some("[]"), "expected a JSON object"),
+    ] {
+        if let Some(data) = content {
+            fs::write(&file, data).unwrap();
+        }
+        let out = cli(home.path(), &["status", "--json", "--color=always"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.contains(&27));
+        let error = String::from_utf8(out.stderr).unwrap();
+        let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(error.contains(cause), "{error}");
+    }
+}
+
+#[test]
+fn help_after_any_command_has_no_side_effect() {
+    let home = tempfile::tempdir().unwrap();
+    for command in [
+        "install",
+        "pause",
+        "resume",
+        "status",
+        "doctor",
+        "repair-messages",
+        "repair-senders",
+        "repair-engines",
+    ] {
+        let topic = run(&mut cli(home.path(), &["help", command]));
+        for flag in ["-h", "--help"] {
+            assert_eq!(run(&mut cli(home.path(), &[command, flag])), topic);
+            assert_eq!(run(&mut cli(home.path(), &[command, "x", flag])), topic);
+        }
+        for option in ["--root", "--quarantine", "--plan"] {
+            let args = [command, option, "x", "--help"];
+            assert_eq!(run(&mut cli(home.path(), &args)), topic);
+        }
+        for color in ["--color=invalid", "--color"] {
+            for args in [[command, color, "--help"], [color, command, "--help"]] {
+                assert_eq!(run(&mut cli(home.path(), &args)), topic);
+            }
+        }
+        let args = ["--root", "x", command, "--help"];
+        assert_eq!(run(&mut cli(home.path(), &args)), topic);
+        assert!(topic.contains(&format!("maru-kakao-relay {command}")));
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn extra_arguments_are_refused_before_anything_runs() {
+    let home = tempfile::tempdir().unwrap();
+    for command in [
+        "install",
+        "pause",
+        "resume",
+        "status",
+        "doctor",
+        "repair-senders",
+    ] {
+        let out = cli(home.path(), &[command, "extra"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let first = format!("maru-kakao-relay: {command}: unexpected argument: extra\n");
+        assert!(err.starts_with(&first), "{err}");
+        assert!(err.contains(&format!("Usage: maru-kakao-relay {command}")));
+        assert!(err.ends_with(&format!(
+            "Run 'maru-kakao-relay help {command}' for details.\n"
+        )));
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn install_and_pause_say_whether_anything_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let go = |command: &str| run(&mut cli(home.path(), &[command]));
+    let first = go("install");
+    assert!(first.contains("Wrote") && !first.contains("replaced"));
+    // Which commands depends on this machine's launchd (tests in service.rs).
+    assert!(first.contains("launchctl "), "{first}");
+    assert!(go("install").contains("replaced the existing one"));
+    assert!(go("resume").contains("Nothing changed"));
+    assert!(go("pause").starts_with("  ✓  Paused."));
+    let flag = home.path().join(".maru-kakao-relay/state/paused");
+    let stamp = fs::read_to_string(&flag).unwrap();
+    assert!(go("pause").contains("Nothing changed"));
+    assert_eq!(fs::read_to_string(&flag).unwrap(), stamp);
+    assert!(go("resume").starts_with("  ✓  Resumed."));
+    assert!(!flag.exists());
+}
+
+fn envelope(root: &Path, name: &str, sender: &str, at: &str, captured: &str, engine: &str) {
+    let path = root.join("messages/room-a").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let data = serde_json::json!({"message": {
+        "room_slug": "room-a", "sender": sender, "text": "hello", "attachments": [],
+        "sent_at": at, "sent_at_estimated": engine == "kmsg", "captured_at": captured,
+        "engine": engine,
+    }});
+    fs::write(path, data.to_string()).unwrap();
+}
+
+/// Every file under `root`, relative, sorted.
+fn tree(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                out.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The printed command, run by a shell from another folder, moves the
+/// listed files into the folder it names. The sync root needs quoting.
+#[test]
+fn the_printed_repair_command_moves_exactly_the_listed_files() {
+    let (one, two) = ("2026-08-16T03:00:00+09:00", "2026-08-17T03:00:00+09:00");
+    let ten = "2026-08-16T10:15:00+09:00";
+    for (kind, moved, report) in [
+        ("messages", "room-a/2026-08-17/b.json", true),
+        ("senders", "messages/room-a/2026-08-17/b.json", false),
+        ("engines", "messages/room-a/2026-08-17/b.json", false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("my bus's");
+        envelope(&bus, "2026-08-16/a.json", "Alice", ten, one, "native");
+        let (sender, engine) = match kind {
+            "messages" => ("Alice", "native"),
+            "senders" => ("1\n10:15 AM", "native"),
+            _ => ("Alice", "kmsg"),
+        };
+        envelope(&bus, "2026-08-17/b.json", sender, ten, two, engine);
+        fs::write(bus.join("messages/room-a/2026-08-17/c.json"), "broken").unwrap();
+        let root = if kind == "messages" {
+            "my bus's/messages"
+        } else {
+            "my bus's"
+        };
+        let command = format!("repair-{kind}");
+        let before = tree(&bus);
+        let text = run(&mut cli(home.path(), &[&command, "--root", root]));
+        assert_eq!(tree(&bus), before, "a dry run moves nothing");
+        assert!(text.contains(&format!("move  {moved}")), "{text}");
+        assert!(!text.contains("(s)"), "{text}");
+        assert_eq!(text.matches("c.json").count(), usize::from(report));
+
+        let (_, next) = text.split_once("→").unwrap();
+        let bin = Path::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+        let done = run(Command::new("/bin/sh")
+            .args(["-c", next.trim()])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("LANG", "ko_KR.UTF-8")
+            .env("PATH", bin.parent().unwrap())
+            .current_dir("/"));
+        assert!(done.contains("Moved 1 record to "), "{done}");
+        let (_, dir) = done.split_once("Moved 1 record to ").unwrap();
+        assert!(next.contains(&dir.trim().replace('\'', r"'\''")), "{next}");
+        let mut expected = vec![moved.to_string()];
+        if report {
+            expected.push("repair-report.json".into());
+            expected.sort();
+        }
+        let mut found = tree(Path::new(dir.trim()));
+        found.sort();
+        assert_eq!(found, expected);
+        let again = run(&mut cli(home.path(), &[&command, "--root", root]));
+        assert!(again.contains("Nothing to move") && !again.contains("→"));
+    }
+}
+
+/// A failure after the first of two moves: the manifest line is moved, then
+/// the envelope turns out to be locked. The printed steps finish the repair.
+#[test]
+fn a_repair_that_stops_halfway_is_finished_by_its_printed_steps() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    let at = "2026-08-16T10:15:00+09:00";
+    envelope(&bus, "2026-08-16/a.json", "Alice", at, at, "native");
+    envelope(&bus, "2026-08-16/b.json", "1\n10:15 AM", at, at, "native");
+    let manifest = bus.join("media/captured.jsonl");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let bad = r#"{"room_slug":"room-a","sender":"3","name":"a.txt","size_bytes":1}"#;
+    let good = bad.replace("\"3\"", "\"Alice\"");
+    fs::write(&manifest, format!("{bad}\n{good}\n")).unwrap();
+    // A locked file, as in Finder's Get Info: its folder is writable.
+    let locked = bus.join("messages/room-a/2026-08-16/b.json");
+    let flag = |flag: &str| {
+        let status = Command::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(&locked)
+            .status();
+        assert!(status.unwrap().success());
+    };
+    flag("uchg");
+
+    let args = ["repair-senders", "--apply", "--root", "bus"];
+    let out = cli(home.path(), &args)
+        .args(["--quarantine", "q"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    let flat = unwrapped(&err);
+    assert!(flat.contains("; 1 record was already moved to /"), "{err}");
+    let (_, next) = flat.split_once("→").unwrap();
+    assert!(next.contains("maru-kakao-relay repair-senders --root"));
+    for flag in ["--apply", "--plan", "--quarantine", "→"] {
+        assert!(!next.contains(flag), "{next}");
+    }
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), format!("{good}\n"));
+
+    flag("nouchg");
+    let left = String::from_utf8(run_next(home.path(), &err).stdout).unwrap();
+    assert!(left.contains("(1 to move, 0 to keep)"), "{left}");
+    assert!(
+        left.contains("move  messages/room-a/2026-08-16/b.json"),
+        "{left}"
+    );
+    let done = String::from_utf8(run_next(home.path(), &left).stdout).unwrap();
+    assert!(done.contains("Moved 1 record to"), "{done}");
+    assert!(!bus.join("messages/room-a/2026-08-16/b.json").exists());
+}
+
+/// The printed command would name another folder, so nothing is scanned. A
+/// root need not exist: its path is refused before anything looks at it.
+#[test]
+fn a_repair_refuses_a_path_its_command_cannot_carry() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("bus/messages")).unwrap();
+    for command in ["repair-messages", "repair-senders", "repair-engines"] {
+        let refused = |args: &[&str]| {
+            let out = cli(home.path(), &[command]).args(args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{command} {args:?}");
+            assert!(out.stdout.is_empty());
+        };
+        for dir in ["a\rb", "a\nb", "a\tb", "a\u{1b}[31mb", ""] {
+            refused(&["--root", dir]);
+            refused(&["--root", dir, "--quarantine", "q"]);
+            refused(&["--root", "bus", "--quarantine", dir]);
+            // There is no config either: the path is refused before it is read.
+            refused(&["--quarantine", dir]);
+        }
+    }
+}
+
+/// `/dev` is a volume of its own. The refusal comes before the manifest is
+/// written, although its line would move first.
+#[test]
+fn a_repair_refuses_a_quarantine_folder_on_another_volume() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    let manifest = bus.join("media/captured.jsonl");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let bad = r#"{"room_slug":"room-a","sender":"3","name":"a.txt","size_bytes":1}"#;
+    let lines = format!("{bad}\n{}\n", bad.replace("\"3\"", "\"Alice\""));
+    fs::write(&manifest, &lines).unwrap();
+    let at = "2026-08-16T10:15:00+09:00";
+    let late = "2026-08-17T03:00:00+09:00";
+    envelope(&bus, "2026-08-16/a.json", "Alice", at, at, "native");
+    envelope(&bus, "2026-08-16/b.json", "1\n10:15 AM", at, at, "native");
+    envelope(&bus, "2026-08-17/c.json", "Alice", at, late, "kmsg");
+    let before = tree(home.path());
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        for apply in [None, Some("--apply")] {
+            let args = [command, "--root", root, "--quarantine", "/dev/q/r"];
+            let out = cli(home.path(), &args).args(apply).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+            // The next step is the plain dry run of the same store.
+            assert!(!err.contains("--quarantine"), "{err}");
+            assert!(run_next(home.path(), &err).status.success());
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), lines);
+            assert_eq!(tree(home.path()), before);
+        }
+    }
+}
+
+/// Two names that a terminal shows alike are listed apart, and the printed
+/// command moves the one that is listed to move.
+#[test]
+fn names_that_differ_in_a_tab_are_listed_apart() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    let at = "2026-08-16T10:15:00+09:00";
+    let late = "2026-08-17T03:00:00+09:00";
+    envelope(&bus, "2026-08-16/a b.json", "Alice", at, at, "native");
+    envelope(&bus, "2026-08-16/a\tb.json", "Alice", at, late, "native");
+    let args = ["repair-messages", "--root", "bus/messages"];
+    let text = run(&mut cli(home.path(), &args));
+    assert!(text.contains("(1 to move, 1 to keep)"), "{text}");
+    assert!(
+        text.contains(r#"move  "room-a/2026-08-16/a\tb.json""#),
+        "{text}"
+    );
+    assert!(text.contains("keep  room-a/2026-08-16/a b.json"), "{text}");
+    let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+    assert!(done.contains("Moved 1 record to"), "{done}");
+    let day = bus.join("messages/room-a/2026-08-16");
+    assert!(day.join("a b.json").exists() && !day.join("a\tb.json").exists());
+}
+
+/// A store with work for all three commands: a plain copy, a bad sender with
+/// a corrected copy, a manifest line, and an old copy of the kmsg reader.
+fn store(bus: &Path) {
+    let at = "2026-08-16T10:15:00+09:00";
+    let late = "2026-08-17T03:00:00+09:00";
+    envelope(bus, "2026-08-16/a.json", "Alice", at, at, "native");
+    envelope(bus, "2026-08-16/b.json", "1\n10:15 AM", at, at, "native");
+    envelope(bus, "2026-08-17/c.json", "Alice", at, late, "kmsg");
+    let bad = r#"{"room_slug":"room-a","sender":"3","name":"a.txt","size_bytes":1}"#;
+    let good = bad.replace("\"3\"", "\"Alice\"");
+    fs::create_dir_all(bus.join("media")).unwrap();
+    fs::write(bus.join("media/captured.jsonl"), format!("{bad}\n{good}\n")).unwrap();
+}
+
+/// Every file under `root` with its content.
+fn contents(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| {
+        let data = fs::read(root.join(&name)).unwrap_or_default();
+        (name, data)
+    };
+    tree(root).into_iter().map(read).collect()
+}
+
+/// A link in the store is refused at every level, wherever it leads.
+#[test]
+fn a_repair_refuses_a_symbolic_link_in_the_store() {
+    use std::os::unix::fs::symlink;
+    // The place of the link, and whether the real entry moves to where it
+    // leads. A link beside the real entries leads nowhere or to a folder.
+    for (place, moved) in [
+        ("messages", true),
+        ("messages", false),
+        ("messages/room-a", true),
+        ("messages/room-a/2026-08-17", true),
+        ("messages/room-a/2026-08-17/c.json", true),
+        ("messages/room-b", false),
+        ("messages/room-a/2026-08-18", false),
+        ("messages/room-a/2026-08-16/note.txt", false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("bus");
+        store(&bus);
+        let (link, real) = (bus.join(place), home.path().join("real"));
+        if moved {
+            fs::rename(&link, &real).unwrap();
+        } else if link.exists() {
+            fs::remove_dir_all(&link).unwrap();
+        }
+        symlink(&real, &link).unwrap();
+        let before = contents(home.path());
+        for (command, root) in [
+            ("repair-messages", "bus/messages"),
+            ("repair-messages", "bus/messages/"),
+            ("repair-senders", "bus"),
+            ("repair-engines", "bus"),
+        ] {
+            for apply in [None, Some("--apply")] {
+                let args = [command, "--root", root];
+                let out = cli(home.path(), &args).args(apply).output().unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{place} {command}: {err}");
+                assert!(out.stdout.is_empty());
+                // A long path is cut anywhere, so compare without spaces.
+                let flat = err.split_whitespace().collect::<String>();
+                let name = format!("{place}isasymboliclink;nothingwasmoved");
+                assert!(flat.contains(&name), "{command}: {err}");
+                assert!(err.contains("then dry-run again\n"), "{err}");
+                assert_eq!(contents(home.path()), before);
+                assert!(!bus.join("quarantine").exists());
+                assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            }
+        }
+    }
+}
+
+/// Only the store itself must be free of links.
+#[test]
+fn a_sync_root_reached_through_a_link_works() {
+    for (command, below) in [
+        ("repair-messages", "/messages"),
+        ("repair-senders", "/"),
+        ("repair-engines", ""),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("bus");
+        store(&bus);
+        std::os::unix::fs::symlink(&bus, home.path().join("alias")).unwrap();
+        let root = format!("alias{below}");
+        let text = run(&mut cli(home.path(), &[command, "--root", &root]));
+        let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+        assert!(done.contains("Moved "), "{command}: {done}");
+        assert!(bus.join("quarantine").is_dir());
+    }
+}
+
+/// A folder that is used again could hold a taken name or a link elsewhere.
+#[test]
+fn a_repair_refuses_a_quarantine_folder_that_exists() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    let at = "2026-08-16T10:15:00+09:00";
+    envelope(&bus, "2026-08-16/a.json", "Alice", at, at, "native");
+    envelope(&bus, "2026-08-16/b.json", "1\n10:15 AM", at, at, "native");
+    let late = "2026-08-17T03:00:00+09:00";
+    envelope(&bus, "2026-08-17/c.json", "Alice", at, late, "kmsg");
+    fs::create_dir(home.path().join("folder")).unwrap();
+    fs::write(home.path().join("file"), "").unwrap();
+    std::os::unix::fs::symlink("/nonexistent", home.path().join("link")).unwrap();
+    let before = tree(home.path());
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        for name in ["folder", "file", "link", "link/"] {
+            for apply in [None, Some("--apply")] {
+                let args = [command, "--root", root, "--quarantine", name];
+                let out = cli(home.path(), &args).args(apply).output().unwrap();
+                assert_eq!(out.status.code(), Some(1));
+                assert!(out.stdout.is_empty());
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+                assert!(!err.contains("--quarantine"), "{err}");
+                assert_eq!(tree(home.path()), before);
+                let text = String::from_utf8(run_next(home.path(), &err).stdout).unwrap();
+                assert!(text.contains("(1 to move"), "{command}: {text}");
+            }
+        }
+    }
+}
+
+/// The default place cannot be used, and the plain dry run would take it
+/// again, so the next step asks for another one.
+#[test]
+fn a_repair_asks_for_a_folder_when_the_default_place_leads_nowhere() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    store(&bus);
+    std::os::unix::fs::symlink("/nonexistent", bus.join("quarantine")).unwrap();
+    let before = contents(home.path());
+    for apply in [None, Some("--apply")] {
+        let args = ["repair-senders", "--root", "bus"];
+        let out = cli(home.path(), &args).args(apply).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            unwrapped(&err).contains("nowhere; nothing was moved"),
+            "{err}"
+        );
+        assert!(err.contains("Give --quarantine a new folder"), "{err}");
+        assert_eq!(contents(home.path()), before);
+    }
+}
+
+/// The folder is refused before the first write, not when it cannot be made.
+#[test]
+fn a_repair_refuses_a_quarantine_folder_it_cannot_make() {
+    use std::os::unix::fs::PermissionsExt;
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        store(&home.path().join("bus"));
+        let locked = home.path().join("bus/quarantine");
+        fs::create_dir(&locked).unwrap();
+        let before = contents(home.path());
+        fs::set_permissions(&locked, PermissionsExt::from_mode(0o555)).unwrap();
+        for quarantine in [None, Some("bus/quarantine/new/q")] {
+            for apply in [None, Some("--apply")] {
+                let mut args = vec![command, "--root", root];
+                args.extend(quarantine.iter().flat_map(|dir| ["--quarantine", dir]));
+                let out = cli(home.path(), &args).args(apply).output().unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+                assert!(out.stdout.is_empty());
+                assert!(unwrapped(&err).contains("cannot write in"), "{err}");
+                assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+                let asks = err.contains("Give --quarantine a new folder");
+                assert_eq!(asks, quarantine.is_none(), "{err}");
+                assert_eq!(contents(home.path()), before);
+            }
+        }
+        // A folder elsewhere, as the refusal asks, is accepted.
+        let args = [command, "--root", root, "--quarantine", "q"];
+        let text = run(&mut cli(home.path(), &args));
+        let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+        assert!(done.contains("Moved "), "{command}: {done}");
+        fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Making `new` would let `new/..` lead somewhere that the volume check did
+/// not look at.
+#[test]
+fn a_repair_refuses_a_quarantine_folder_above_a_missing_one() {
+    let home = tempfile::tempdir().unwrap();
+    store(&home.path().join("bus"));
+    fs::create_dir(home.path().join("folder")).unwrap();
+    let before = contents(home.path());
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        for name in ["new/../q", "new/..", "folder/new/../q"] {
+            for apply in [None, Some("--apply")] {
+                let args = [command, "--root", root, "--quarantine", name];
+                let out = cli(home.path(), &args).args(apply).output().unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{command} {name}: {err}");
+                assert!(out.stdout.is_empty());
+                let why = "goes up (..) from a folder that does not exist; nothing was moved";
+                assert!(unwrapped(&err).contains(why), "{err}");
+                assert!(!err.contains("--quarantine"), "{err}");
+                assert_eq!(contents(home.path()), before);
+                for made in ["new", "folder/new", "q"] {
+                    assert!(!home.path().join(made).exists(), "{command} {name}");
+                }
+                assert!(run_next(home.path(), &err).status.success());
+            }
+        }
+    }
+    // The folder before `..` exists, so the path leads where it says.
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        store(&home.path().join("bus"));
+        fs::create_dir(home.path().join("folder")).unwrap();
+        let args = [command, "--root", root, "--quarantine", "folder/../q2"];
+        let text = run(&mut cli(home.path(), &args));
+        let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+        assert!(done.contains("Moved "), "{command}: {done}");
+        assert!(home.path().join("q2").is_dir());
+    }
+}
+
+/// A folder that cannot be read is not an empty one.
+#[test]
+fn a_repair_needs_a_folder_it_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let messages = home.path().join("bus/messages");
+    fs::create_dir_all(&messages).unwrap();
+    let fails = |args: &[&str], step: &str| {
+        let out = cli(home.path(), args).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(out.stdout.is_empty() && err.contains(step), "{err}");
+    };
+    fails(&["repair-messages", "--root", "none"], "Set --root to the");
+    fails(&["repair-engines", "--root", "none"], "Set --root to the");
+    let mode = |bits| fs::set_permissions(&messages, PermissionsExt::from_mode(bits)).unwrap();
+    mode(0o000);
+    let step = "Check that this account can read";
+    fails(&["repair-messages", "--root", "bus/messages"], step);
+    fails(&["repair-senders", "--root", "bus"], step);
+    fails(&["repair-engines", "--root", "bus"], step);
+    mode(0o700);
+}
+
+#[test]
+fn all_repairs_name_unreadable_room_and_date_folders_before_moving_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    store(&bus);
+    let before = contents(&bus);
+    for place in ["messages/room-a", "messages/room-a/2026-08-17"] {
+        let blocked = bus.join(place);
+        let permissions = fs::metadata(&blocked).unwrap().permissions();
+        fs::set_permissions(&blocked, PermissionsExt::from_mode(0o000)).unwrap();
+        for (command, root) in [
+            ("repair-messages", "bus/messages"),
+            ("repair-senders", "bus"),
+            ("repair-engines", "bus"),
+        ] {
+            for apply in [None, Some("--apply")] {
+                let out = cli(home.path(), &[command, "--root", root])
+                    .args(apply)
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+                assert!(out.stdout.is_empty());
+                assert!(
+                    err.split_whitespace().collect::<String>().contains(place),
+                    "{err}"
+                );
+                assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+            }
+        }
+        fs::set_permissions(&blocked, permissions).unwrap();
+        assert_eq!(contents(&bus), before);
+    }
+}
+
+/// `text` on one line: where it wraps depends on how long the temporary path
+/// is, which differs between machines.
+fn unwrapped(text: &str) -> String {
+    let joined = text.replace("\\\n", " ");
+    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Runs the last `→` command of `text` in a shell, from another folder.
+fn run_next(home: &Path, text: &str) -> std::process::Output {
+    let (_, next) = text.rsplit_once("→").unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_maru-kakao-relay"));
+    Command::new("/bin/sh")
+        .args(["-c", next.trim()])
+        .env_clear()
+        .env("HOME", home)
+        .env("LANG", "ko_KR.UTF-8")
+        .env("PATH", bin.parent().unwrap())
+        .current_dir("/")
+        .output()
+        .unwrap()
+}
+
+/// A store that changed since the dry run is not repaired by a command
+/// that was reviewed for another plan.
+#[test]
+fn the_printed_command_refuses_a_plan_nobody_reviewed() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    let at = |time: &str| format!("2026-08-16T{time}:00+09:00");
+    let add = |name: &str, sender: &str, time: &str| {
+        let captured = at("23:00");
+        envelope(
+            &bus,
+            &format!("2026-08-16/{name}"),
+            sender,
+            &at(time),
+            &captured,
+            "native",
+        );
+    };
+    add("a.json", "Alice", "10:15");
+    add("b.json", "1\n10:15 AM", "10:15");
+    add("c.json", "1\n11:20 AM", "11:20");
+    let args = ["repair-senders", "--root", "bus"];
+    let text = run(&mut cli(home.path(), &args));
+    assert!(text.contains("keep  messages/room-a/2026-08-16/c.json"));
+
+    // The corrected copy of c arrives: a new scan would move it too.
+    add("d.json", "Alice", "11:20");
+    let before = tree(&bus);
+    let out = run_next(home.path(), &text);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(tree(&bus), before);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(unwrapped(&err).contains("nothing was moved"), "{err}");
+
+    // Its next step is the dry run again, whose command then works.
+    let text = String::from_utf8(run_next(home.path(), &err).stdout).unwrap();
+    assert!(text.contains("2 to move"), "{text}");
+    let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+    assert!(done.contains("Moved 2 records to"), "{done}");
+
+    let out = cli(home.path(), &args)
+        .args(["--plan", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// An envelope edited in place keeps its path, but it is not the record that
+/// was reviewed, whichever repair would move it.
+#[test]
+fn the_printed_command_refuses_a_record_edited_since() {
+    let at = "2026-08-16T10:15:00+09:00";
+    let late = "2026-08-17T03:00:00+09:00";
+    for (kind, sender, edited, engine) in [
+        ("messages", "Alice", "Alice ", "native"),
+        ("senders", "1\n10:15 AM", "2\n10:15 AM", "native"),
+        ("engines", "Alice", "Bob", "kmsg"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("bus");
+        envelope(&bus, "2026-08-16/a.json", "Alice", at, at, "native");
+        let write = |sender: &str| envelope(&bus, "2026-08-17/b.json", sender, at, late, engine);
+        write(sender);
+        let root = if kind == "messages" {
+            "bus/messages"
+        } else {
+            "bus"
+        };
+        let args = [&format!("repair-{kind}"), "--root", root];
+        let text = run(&mut cli(home.path(), &args));
+        assert!(text.contains("(1 to move"), "{text}");
+        write(edited);
+        // The edit alone does not change what a new scan selects.
+        assert!(run(&mut cli(home.path(), &args)).contains("(1 to move"));
+        let before = tree(&bus);
+        let out = run_next(home.path(), &text);
+        assert_eq!(out.status.code(), Some(1), "{kind}");
+        assert_eq!(tree(&bus), before);
+        // Put back, it is the reviewed record again.
+        write(sender);
+        let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
+        assert!(done.contains("Moved 1 record to"), "{kind}: {done}");
+    }
+}
+
+/// A manifest line is reviewed whole, trailing spaces included.
+#[test]
+fn the_printed_command_refuses_a_manifest_line_edited_since() {
+    let home = tempfile::tempdir().unwrap();
+    let manifest = home.path().join("bus/media/captured.jsonl");
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let bad = r#"{"room_slug":"room-a","sender":"3","name":"a.txt","size_bytes":1}"#;
+    let good = bad.replace("\"3\"", "\"Alice\"");
+    fs::write(&manifest, format!("{bad}\n{good}\n")).unwrap();
+    let text = run(&mut cli(home.path(), &["repair-senders", "--root", "bus"]));
+    assert!(text.contains("1 to move"), "{text}");
+    let edited = format!("{bad} \n{good}\n");
+    fs::write(&manifest, &edited).unwrap();
+    let out = run_next(home.path(), &text);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), edited);
+}
+
+#[test]
+fn pending_rename_diagnostics_follow_the_config_without_installing_or_logging() {
+    use maru_kakao_relay::room_rename::{BLOCK, EDIT_STEP};
+    let home = setup();
+    let dir = home.path().join(".maru-kakao-relay");
+    let state = dir.join("state");
+    fs::create_dir(&state).unwrap();
+    let config = dir.join("config.yaml");
+    let journal = state.join("room-rename.json");
+    let original = fs::read_to_string(&config).unwrap();
+    let planned = format!("{original}# planned\n");
+    let edited = format!("{original}# edited\n");
+    let mut record = serde_json::json!({
+        "original_config": original, "config": planned,
+        "registry": "{}", "dedupe": "{}", "files": "{}", "last": "{}", "failing": "{}"
+    });
+    // A heartbeat from before the edit still carries the generic block.
+    let mut beat: serde_json::Value = serde_json::from_str(HEARTBEAT).unwrap();
+    beat["last_error"] = format!("2026-12-01T08:15:00+09:00 {BLOCK}").into();
+    let heartbeat = beat.to_string();
+    let bus = home.path().join("bus/status/relay.json");
+    fs::write(&bus, &heartbeat).unwrap();
+    let check = |bytes: &str, current: &str, changed: bool| {
+        fs::write(&journal, bytes).unwrap();
+        fs::write(&config, current).unwrap();
+        let before = contents(home.path());
+        for (command, code) in [("doctor", 1), ("status", 0)] {
+            let out = cli(home.path(), &[command]).output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            let text = unwrapped(&String::from_utf8(out.stderr).unwrap());
+            assert_eq!(text.contains(EDIT_STEP), changed, "{command}: {text}");
+            assert_eq!(
+                text.contains("Restore storage access"),
+                !changed,
+                "{command}: {text}"
+            );
+            let stdout = unwrapped(&String::from_utf8(out.stdout).unwrap());
+            assert_eq!(
+                stdout.contains("Restore storage access"),
+                !changed && command == "status",
+                "{stdout}"
+            );
+            assert_eq!(contents(home.path()), before);
+        }
+        assert_eq!(
+            run(&mut cli(home.path(), &["status", "--json"])).trim_end(),
+            heartbeat
+        );
+        assert_eq!(contents(home.path()), before);
+    };
+    check(&record.to_string(), &original, false);
+    check(&record.to_string(), &planned, false);
+    check(&record.to_string(), &edited, true);
+    beat["last_error"] = "Unrelated error".into();
+    fs::write(&bus, beat.to_string()).unwrap();
+    let status = cli(home.path(), &["status"]).output().unwrap();
+    assert!(unwrapped(&String::from_utf8(status.stdout).unwrap()).contains("Unrelated error"));
+    fs::write(&bus, &heartbeat).unwrap();
+    fs::write(&config, "chats: [").unwrap();
+    let invalid = cli(home.path(), &["status"]).output().unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(unwrapped(&String::from_utf8(invalid.stderr).unwrap()).contains(EDIT_STEP));
+    record.as_object_mut().unwrap().remove("original_config");
+    check(&record.to_string(), &edited, false);
+    check("unreadable journal", &edited, false);
+}
+
+/// `status` and the daemon start name the step for the kind of failure.
+/// The daemon exits on each, before it touches anything.
+#[test]
+fn a_config_failure_keeps_its_kind_up_to_the_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, bits| {
+        fs::set_permissions(path, PermissionsExt::from_mode(bits)).unwrap();
+    };
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".maru-kakao-relay");
+    let file = dir.join("config.yaml");
+    let fails = |args: &[&str], what: &str, step: &str| {
+        let out = cli(home.path(), args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            err.starts_with(&format!("maru-kakao-relay: {what}: ")),
+            "{err}"
+        );
+        assert!(err.contains(&format!("→ {step}")), "{err}");
+        assert_eq!(err.matches('→').count(), 1, "{err}");
+    };
+    let start = "Start the relay once without a command";
+    let access = "Check that ~/.maru-kakao-relay/config.yaml is a file this account can read";
+    let write = "Check that this account can write to ~/.maru-kakao-relay and";
+    fails(&["status"], "load config", start);
+    fails(&["repair-senders"], "load config", start);
+    // A file where the folder belongs.
+    fs::write(&dir, "").unwrap();
+    fails(&["status"], "load config", access);
+    fails(&[], "load config", access);
+    fs::remove_file(&dir).unwrap();
+
+    fs::create_dir(&dir).unwrap();
+    mode(&dir, 0o500);
+    fails(&["status"], "load config", start);
+    fails(&[], "create config", write);
+    mode(&dir, 0o700);
+    fs::write(&file, "chats: [").unwrap();
+    for args in [&["status"][..], &["status", "--json"], &[]] {
+        fails(args, "load config", "Fix ~/.maru-kakao-relay/config.yaml");
+        mode(&file, 0o000);
+        fails(args, "load config", access);
+        mode(&file, 0o600);
+        mode(&dir, 0o000);
+        fails(args, "load config", access);
+        mode(&dir, 0o700);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "chats: [");
+}
+
+/// `status --json` without a heartbeat leads to the view that knows how to
+/// start the daemon; an unreadable one does not claim it is missing.
+#[test]
+fn a_heartbeat_that_cannot_be_read_is_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = setup();
+    let file = home.path().join("bus/status/relay.json");
+    let step = |args: &[&str]| {
+        let out = cli(home.path(), args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8(out.stderr).unwrap();
+        let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        err.split_once("→ ").unwrap().1.to_string()
+    };
+    fs::set_permissions(&file, PermissionsExt::from_mode(0o000)).unwrap();
+    for args in [&["status"][..], &["status", "--json"]] {
+        assert!(step(args).starts_with("Check that status/relay.json"));
+    }
+    fs::remove_file(&file).unwrap();
+    assert_eq!(step(&["status", "--json"]), "maru-kakao-relay status");
+}
+
+#[test]
+fn rooms_commands_use_the_authenticated_daemon_and_revision() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let home = setup();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        home.path().join(".maru-kakao-relay/config.yaml"),
+        format!(
+            "ui:\n  bind: '{}'\n  token: synthetic\n",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut renamed = false;
+        for expected in [
+            "POST /api/rooms/add",
+            "GET /api/rooms",
+            "POST /api/rooms/save",
+            "GET /api/rooms",
+            "POST /api/rooms/rename",
+            "GET /api/rooms",
+            "POST /api/rooms/rename",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+            }
+            assert!(headers.starts_with(expected));
+            assert!(headers.contains("Authorization: Bearer synthetic"));
+            let size = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            if size > 0 {
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if expected.ends_with("add") {
+                    assert_eq!(payload["name"], "Alpha");
+                } else {
+                    assert_eq!(payload["revision"], "version");
+                    if expected.ends_with("rename") {
+                        assert_eq!(payload["new"], "Beta");
+                    } else {
+                        assert_eq!(payload["rooms"][0]["managed"], false);
+                        assert_eq!(payload["rooms"][0]["send_allowed"], true);
+                    }
+                }
+            }
+            let (status, data) = if renamed && expected.ends_with("rename") {
+                (
+                    "500 Internal Server Error",
+                    r#"{"message":"Collection stopped","detail":"Storage full","committed":true,"action":"restart_relay"}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"revision":"version","rooms":[{"configured":true,"name":"Alpha","send_allowed":true}]}"#,
+                )
+            };
+            renamed |= expected.ends_with("rename");
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                data.len(),
+                data
+            )
+            .unwrap();
+        }
+    });
+    for args in [
+        &["rooms", "add", "Alpha"][..],
+        &["rooms", "disable", "Alpha"],
+        &["rooms", "rename", "Alpha", "Beta"],
+    ] {
+        let text = run(&mut cli(home.path(), args));
+        assert!(!text.contains("synthetic"));
+    }
+    let failed = cli(home.path(), &["rooms", "rename", "Alpha", "Beta"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    let text = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "Collection stopped",
+        "Storage full",
+        "committed",
+        "restart the relay",
+    ] {
+        assert!(text.contains(phrase), "{text}");
+    }
+    server.join().unwrap();
+}

@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>maru-kakao-relay</title>
+<script>
+/* Theme override contract (checked in this order):
+   1. postMessage {type:"maru-theme", theme:"light"|"dark"|"system"} from an
+      embedding host. Applies live, is never persisted, and wins over
+      the stored choice until the next message.
+   2. ?theme=light|dark|system query param. Persisted to localStorage so a
+      standalone browser visit keeps the choice.
+   3. prefers-color-scheme, when neither of the above is set ("system").
+   Resolved dark sets data-theme="dark" on <html>; resolved light removes the
+   attribute, except an explicit light choice keeps data-theme="light" to
+   shield against the prefers-color-scheme fallback in style.css. Runs before
+   the stylesheet so first paint is already themed. */
+(function () {
+  var KEY = "kakaoRelayTheme";
+  var mq = window.matchMedia("(prefers-color-scheme: dark)");
+  var mode = "system";
+
+  function apply() {
+    var dark = mode === "dark" || (mode === "system" && mq.matches);
+    var root = document.documentElement;
+    if (dark) {
+      root.setAttribute("data-theme", "dark");
+    } else if (mode === "light") {
+      root.setAttribute("data-theme", "light");
+    } else {
+      root.removeAttribute("data-theme");
+    }
+  }
+
+  function setMode(next, persist) {
+    if (next !== "light" && next !== "dark" && next !== "system") return;
+    mode = next;
+    if (persist) {
+      try { localStorage.setItem(KEY, next); } catch (e) {}
+    }
+    apply();
+  }
+
+  var fromQuery = new URLSearchParams(window.location.search).get("theme");
+  if (fromQuery === "light" || fromQuery === "dark" || fromQuery === "system") {
+    setMode(fromQuery, true);
+  } else {
+    var saved = null;
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === "light" || saved === "dark" || saved === "system") mode = saved;
+    apply();
+  }
+
+  mq.addEventListener("change", function () {
+    if (mode === "system") apply();
+  });
+
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (data && data.type === "maru-theme") setMode(data.theme, false);
+  });
+})();
+</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>maru-kakao-relay</h1>
+  <div id="pause-area">
+    <span id="pause-state" class="badge">…</span>
+    <button id="pause-toggle" class="warn">…</button>
+  </div>
+</header>
+<p id="pause-error" class="alert-card" role="alert" hidden></p>
+
+<nav>
+  <button class="tab active" data-tab="dashboard" data-i18n="dashboard"></button>
+  <button class="tab" data-tab="rooms" data-i18n="rooms"></button>
+  <button class="tab" data-tab="send" data-i18n="test"></button>
+  <button class="tab" data-tab="queue" data-i18n="queue"></button>
+</nav>
+
+<main>
+  <section id="tab-dashboard" class="panel active">
+    <div id="rename-alert" class="alert-card" role="alert" hidden data-i18n="renamePending"></div>
+    <div id="tcc-alert" class="alert-card" hidden>
+      <h3 data-i18n="tcc"></h3>
+      <p id="tcc-alert-detail" class="dim"></p>
+      <ul>
+        <li><span data-i18n="access"></span> <code>~/.maru-kakao-relay/bin/maru-kakao-driver</code></li>
+        <li data-i18n="automation"></li>
+      </ul>
+      <p class="dim"><span data-i18n="signing"></span> <code>deploy/sign.sh</code></p>
+    </div>
+    <section id="escalated" class="alert-card" aria-labelledby="escalated-title" hidden>
+      <h3 id="escalated-title" data-i18n="repeated"></h3>
+      <div id="escalated-rooms"></div>
+    </section>
+    <p id="escalated-result" class="dim" role="status" aria-live="polite"></p>
+    <section class="card last-cycle" aria-labelledby="last-cycle-title">
+      <h3 id="last-cycle-title" data-i18n="lastCycle"></h3>
+      <p><span id="cycle-result" class="badge">…</span> <strong id="cycle-summary"></strong></p>
+      <p class="dim" id="cycle-summary-detail"></p>
+    </section>
+    <h3 data-i18n="rooms"></h3>
+    <p id="room-counts-empty" class="dim">…</p>
+    <table id="room-counts" hidden><thead><tr><th data-i18n="room"></th><th data-i18n="read"></th><th data-i18n="news"></th><th data-i18n="files"></th><th data-i18n="problem"></th></tr></thead><tbody></tbody></table>
+    <details id="rooms-unchanged" hidden>
+      <summary id="rooms-unchanged-count"></summary>
+      <table><thead><tr><th data-i18n="room"></th><th data-i18n="read"></th><th data-i18n="news"></th><th data-i18n="files"></th><th data-i18n="problem"></th></tr></thead><tbody></tbody></table>
+    </details>
+    <h3 data-i18n="nights"></h3>
+    <p id="nights-empty" class="dim"></p>
+    <ol id="nights"></ol>
+    <div class="cards">
+      <div class="card"><h3 data-i18n="kakao"></h3><p id="kakao-state">…</p><p class="dim" id="kakao-detail"></p></div>
+      <div class="card"><h3 data-i18n="nextRun"></h3><p id="next-poll">…</p><p class="dim" data-i18n="schedule"></p><p class="dim" id="last-cycle"></p></div>
+      <div class="card"><h3 data-i18n="sync"></h3><p id="sync-state">…</p><p class="dim" id="sync-root"></p></div>
+    </div>
+    <h3 data-i18n="files"></h3>
+    <p id="files-note" class="dim" role="status">…</p>
+    <table id="files" hidden><thead><tr><th data-i18n="room"></th><th data-i18n="sender"></th><th data-i18n="name"></th><th data-i18n="state"></th><th data-i18n="message"></th><th data-i18n="time"></th></tr></thead><tbody></tbody></table>
+    <h3 data-i18n="errors"></h3>
+    <pre id="error-tail" class="log"></pre>
+  </section>
+
+  <section id="tab-rooms" class="panel">
+    <div class="card room-add-card">
+      <h3 data-i18n="find"></h3>
+      <p class="dim" data-i18n="findHelp"></p>
+      <form id="room-add-form" class="row">
+        <label for="room-add-name" data-i18n="exact"></label>
+        <input id="room-add-name" type="text" maxlength="200" data-placeholder="exactHint" size="48">
+        <select id="room-add-kind" data-aria-label="kind"><option value="" data-i18n="unknownKind"></option><option value="direct" data-i18n="direct"></option><option value="group" data-i18n="group"></option></select>
+        <select id="room-add-priority" data-aria-label="registerPriority">
+          <option value="high" data-i18n="high"></option>
+          <option value="medium" selected data-i18n="medium"></option>
+          <option value="low" data-i18n="low"></option>
+        </select>
+        <button id="add-room" type="submit" class="primary" data-i18n="add"></button>
+        <span id="room-add-result" class="dim" role="status" aria-live="polite"></span>
+      </form>
+      <p class="dim" data-i18n="priorityHint"></p>
+    </div>
+    <div class="row">
+      <button id="scan" data-i18n="scan"></button>
+      <button id="save-rooms" class="primary" data-i18n="save"></button>
+      <button id="collect-selected" class="primary" disabled data-i18n="collectSelected" aria-describedby="manual-hint"></button>
+      <button id="collect-all" data-i18n="collectAll" aria-describedby="manual-hint"></button>
+      <input id="room-filter" data-aria-label="search" type="search" data-placeholder="filter">
+      <select id="room-scope-filter" data-aria-label="scope">
+        <option value="all" data-i18n="all"></option>
+        <option value="managed" selected data-i18n="managedOnly"></option>
+        <option value="unmanaged" data-i18n="unmanaged"></option>
+      </select>
+      <input id="room-since" type="date" data-aria-label="since">
+    </div>
+    <p class="dim" id="manual-hint" data-i18n="manualHint"></p>
+    <div class="row">
+      <button id="room-prev" data-i18n="prev"></button>
+      <span id="room-page" aria-live="polite"></span>
+      <button id="room-next" data-i18n="next"></button>
+    </div>
+    <dialog id="rename-dialog">
+      <form method="dialog">
+        <h3 data-i18n="renameTitle"></h3>
+        <p id="rename-source"></p>
+        <label><span data-i18n="target"></span> <select id="rename-target" required></select></label>
+        <p data-i18n="renameHint"></p>
+        <button value="cancel" formnovalidate data-i18n="cancel"></button>
+        <button value="rename" class="primary" data-i18n="rename"></button>
+      </form>
+    </dialog>
+    <p id="room-operation-note" role="status" aria-live="polite"></p>
+    <p id="rooms-consistency-note" role="status" aria-live="polite"></p>
+    <button id="repair-room-registry" hidden data-i18n="repair"></button>
+    <p id="rooms-draft-note" role="status" aria-live="polite"></p>
+    <p id="rooms-save-result" role="status" aria-live="polite"></p>
+    <div class="row"><button id="review-room-drafts" hidden data-i18n="review"></button><button id="discard-room-drafts" hidden data-i18n="discard"></button></div>
+    <details><summary data-i18n="history"></summary><div id="room-result-history"></div></details>
+    <p class="dim" id="rooms-updated"></p>
+    <p class="dim" id="rooms-scan-note"></p>
+    <p class="dim" id="collect-note" role="status"></p>
+    <p class="safety-note" data-i18n="safety"></p>
+    <table id="rooms-table">
+      <thead><tr><th><input type="checkbox" id="select-all-rooms" data-aria-label="selectPage" data-title="selectAll"> <span data-i18n="room"></span></th><th id="th-last-activity" class="sortable" data-title="sort"><button type="button" data-i18n="activity"></button></th><th data-i18n="managed"></th><th data-i18n="priority"></th><th data-i18n="collectionStatus"></th><th data-i18n="send_allowed"></th><th data-i18n="actions"></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="dim" id="scan-error" role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="tab-send" class="panel">
+    <p><span data-i18n="testTarget"></span> (<b id="self-chat"></b>)</p>
+    <div class="row">
+      <input id="send-text" data-aria-label="testText" type="text" data-placeholder="testHint" size="50">
+      <button id="send-test" class="warn" data-i18n="toSelf"></button>
+    </div>
+    <pre id="send-result" class="log"></pre>
+  </section>
+
+  <section id="tab-queue" class="panel">
+    <h3><span data-i18n="pending"></span> <span id="queue-send-state" class="badge"></span></h3>
+    <table id="pending-table"><thead><tr><th data-i18n="file"></th><th data-i18n="chat"></th><th data-i18n="text"></th></tr></thead><tbody></tbody></table>
+    <h3 data-i18n="done"></h3>
+    <table id="done-table"><thead><tr><th data-i18n="id"></th><th data-i18n="chat"></th><th data-i18n="success"></th><th data-i18n="error"></th></tr></thead><tbody></tbody></table>
+  </section>
+</main>
+
+<footer>
+  <span id="token-area"><input id="token" data-aria-label="token" type="password" data-placeholder="tokenHint"> <button id="token-save" data-i18n="set"></button></span>
+</footer>
+<script src="/room-state.js"></script>
+<script src="/dashboard.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

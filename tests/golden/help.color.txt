@@ -1,0 +1,24 @@
+<ESC>[1;34m maru-kakao-relay Help<ESC>[0m
+
+<ESC>[1;35m▸ Usage<ESC>[0m
+  maru-kakao-relay [command] [options]
+  maru-kakao-relay help <command>
+
+<ESC>[1;35m▸ Service<ESC>[0m
+  (no command)  Run the collection daemon
+  install       Write the LaunchAgent plist
+  pause         Stop scheduled collection and sending
+  resume        Resume scheduled collection and sending
+  status        Show whether collection is working
+  rooms         Manage rooms through the local relay
+  doctor        Check permissions, config and KakaoTalk
+
+<ESC>[1;35m▸ Maintenance<ESC>[0m<ESC>[90m (dry runs unless --apply is given)<ESC>[0m
+  repair-messages  Quarantine duplicate messages
+  repair-senders   Quarantine records with a wrong sender
+  repair-engines   Quarantine copies left by the old reader
+
+<ESC>[1;35m▸ Options<ESC>[0m
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else

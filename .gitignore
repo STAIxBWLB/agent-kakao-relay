@@ -4,3 +4,8 @@
 !/.agenthub/config.json
 !/.agenthub/routing.toml
 !/.agenthub/sdlc.toml
+target/
+/dist
+.DS_Store
+.build/
+.worktrees/

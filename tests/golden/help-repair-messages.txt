@@ -1,0 +1,21 @@
+ maru-kakao-relay Help: repair-messages
+
+▸ Usage
+  maru-kakao-relay repair-messages [--apply [--plan <id>]] [--root <dir>]
+  [--quarantine <dir>]
+
+▸ Description
+  Finds messages that were filed more than once and moves the extra copies to a
+  quarantine folder. Nothing is deleted.
+
+▸ Flags (7)
+  --apply                    Move the records (default: dry run)
+  --plan <id>                Move only if the plan is still this one
+  --root <dir>               Messages folder (default: from the config)
+  --quarantine <dir>         New folder for the moved records
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay repair-messages --root ~/bus/messages

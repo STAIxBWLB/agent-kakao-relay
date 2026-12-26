@@ -1,0 +1,146 @@
+# Native reader
+
+How the relay turns a KakaoTalk window into messages. This page holds the contracts that must stay stable and the KakaoTalk behaviour they rest on. KakaoTalk documents none of that behaviour: it was observed, and an update can change it.
+
+## Two parts
+
+| Part | Task |
+| --- | --- |
+| `maru-kakao-driver` (Swift, `helpers/maru-kakao-driver/`) | Operates KakaoTalk through macOS Accessibility and prints what it sees as JSON. It does not decide who wrote a message. |
+| `src/native.rs` (Rust) | Holds all rules that find sender, side, time, text and attachments. |
+
+The split keeps the rules testable without KakaoTalk: each rule has invented dumps in `fixtures/native/`. To see the result for one dump, run:
+
+```bash
+cargo run --example native_extract -- fixtures/native/korean-times.json
+```
+
+## Driver contract
+
+- Each command prints one JSON object on one line. A failure prints `{"error": "..."}` and exits with a non-zero status.
+- A known failure starts with a tag such as `[AMBIGUOUS]` or `[NOT_FRONTMOST]`. A refusal is final for the room in that cycle. The relay does not send the input again.
+- A room is addressed by its exact title, compared in Unicode NFC. If two rows have the title, the driver refuses with `[AMBIGUOUS]` unless `--kind direct` or `--kind group` leaves one.
+
+A read is `open <title>`, then `read <title> --limit N`, which closes the window afterwards unless `--keep-window` is given. The relay limits `open` to 90 seconds and `read` to 60 seconds.
+
+### Read dump
+
+```json
+{
+  "chat": "Garden Club",
+  "fetched_at": "...",
+  "transcript": {"x": 24, "y": 90, "w": 760, "h": 800},
+  "rows": [
+    {
+      "index": 0,
+      "frame": {"x": 24, "y": 100, "w": 760, "h": 40},
+      "items": [
+        {"role": "AXStaticText", "value": "Mina Han", "frame": {"x": 84, "y": 100, "w": 60, "h": 14}},
+        {"role": "AXTextArea", "value": "Seeds arrive on Friday.", "frame": {"x": 84, "y": 118, "w": 160, "h": 16}},
+        {"role": "AXStaticText", "value": "7:30 PM", "frame": {"x": 260, "y": 118, "w": 44, "h": 12}}
+      ]
+    }
+  ]
+}
+```
+
+An item has a `role` and, when present, `value`, `title`, `description`, `help` and `frame`. The dump also has fields about its own quality (`ready`, `ready_wait_ms`, `polls`, `framed_rows`, `populated_rows`, `dead_items`, `viewport_rows`, `viewport_readable`) and `rows_sha256`, a hash of the rows that `expand` checks later.
+
+The `chats` command returns the chat list in the same row form, without `chat` and `transcript`.
+
+## Stale dumps
+
+KakaoTalk builds the rows of a room only when it draws them. A read that comes too early sees a table that is partly empty. Such a dump must never be taken as "no new messages".
+
+A dump is **stale** when any of these is true:
+
+- an item has no role
+- some rows have a frame and others do not
+- a row before the last one has no items
+- all of several rows have a frame, but no row before the last holds any text or label
+- in every other shape (no frames at all, or at most one row), no frameless row has a text body or a `Save` button
+
+The driver waits up to 4 seconds for a complete table. If the dump is still stale, the relay opens the room again once after 2 seconds. If that fails too, the room counts as failed for this cycle.
+
+## Sender side
+
+The sender name is shown only on the first of several messages in a row, and never for your own messages. So the side of the bubble matters. The first signal that decides wins:
+
+1. An image left of the text is an avatar: other side. An image right of the text: own side.
+2. A `Profile` button left of the bubble: other side.
+3. The time label is left of the bubble: own side. Right of it: other side.
+4. The bubble ends within 40 points of the right edge and starts at least 77 points from the left edge: own side.
+5. The middle of the bubble is at 56 percent of the width or less: other side. At 62 percent or more: own side. Between the two: unknown.
+
+A row without text, such as a file or a photo, uses the frame of its file name or its largest photo in place of the text.
+
+The sender is then:
+
+- the name on the row, if there is one
+- otherwise, on the other side, the last name seen above, as long as the time does not go backwards and neither a message of yours nor a date separator lies between
+- otherwise `(me)`, **only** for a row on the own side
+- otherwise `(unknown)`
+
+A wrong `(me)` is worse than `(unknown)`. Never guess the user.
+
+These labels are never a sender: times, dates, unread counts, `Edited` and `수정됨`, and the size and expiry labels of a file. On a file row, the file name is not one either.
+
+The title of the profile button is known only for the English interface. In the Korean interface such rows are decided by the later signals.
+
+## Time and date
+
+- A time label is `오전 9:05`, `오후 9:05`, `9:05`, `9:05 AM` or `9:05 PM`. KakaoTalk puts a narrow no-break space (U+202F) before `AM` and `PM`. Whitespace is normalised before every comparison.
+- KakaoTalk can join the unread count and the time in one label: a count, a line break, then the time. The count is removed only when a valid time remains.
+- Several messages in one minute share one label, on the last bubble of the run. A bubble without a label takes the next label below it on the same side in its run. If there is none, it takes the last label above.
+- The date comes from the tooltip of a label (`2026. 3. 2.` or `3/2/26`) or from a separator row (`2026-3-2`, `2026.3.2`, `2026/3/2`, `3월 2일`). A separator without a year means this year, or last year if the date would lie in the future.
+- Newer versions of KakaoTalk show the separator as an empty button in the middle. It ends the run, but gives no date.
+- A message without a readable date gets one from the time of the read, and `sent_at_estimated` is `true`.
+
+All times are Korean time (UTC+9). [#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5) tracks other time zones.
+
+## Photos and files
+
+- An image is a photo when both sides are at least 48 points long. An image of up to 72 by 72 points left of the text is an avatar. A row with images only counts as a photo message when one of them is larger than 72 points in one direction.
+- An image that encloses the text is the background of the bubble, not a photo.
+- A row is a file when it has a `Save` button (`Save`, `Save As`, `저장`, `다른 이름으로 저장`) or a size or expiry label.
+
+## Long messages
+
+KakaoTalk shows the first 500 characters of a long message, then `…`, with a button below it. The button has no title and no description. The reader recognises it by its place: directly below the text, at least as wide, 30 to 40 points high. An `…` alone is not enough, because people type it too.
+
+`expand` presses that button, reads the full text from the dialog that opens, checks that it begins with the preview, and closes the dialog. It refuses if the rows changed since the read (`rows_sha256`). If it fails, the relay keeps the preview and sets `text_truncated: true`.
+
+## Notices
+
+A single text in the middle, 15 points high and without sender or time (links are allowed), is a notice, such as someone joining. Notices are not written as messages.
+
+## Message identity
+
+The id is the SHA-256 of `chat|time|sender|text`. Text is compared in NFC, without zero-width characters, and with each run of whitespace as one space, because KakaoTalk can return the same message with small differences.
+
+- `time` is `YYYY-MM-DDTHH:MM` when the date is known, and `HH:MM` when it is estimated.
+- The second and later identical messages in the same minute add `#2`, `#3` and so on to `time`.
+- A message that holds only photos puts `photo:<count>:` in front of `time`.
+
+The relay writes the message file before it saves the room's recent IDs. If that save fails or the local state becomes unreadable, a later read can reconstruct the recent IDs from published messages. For a dated message the relay checks its destination. For an estimate the same ID may appear under an earlier date, so it searches the room's date folders. The short hash in the filename narrows the search. Only a matching full ID restores the entry, using the original timestamp without counting a new message.
+
+A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
+
+## Room list
+
+- The title is the first label of a row that is neither a count nor a date.
+- In a group row, the label after the title is the number of members, digits only. In a direct chat it is the date.
+- `chat_id` is `chat_` and the first 12 hex digits of the SHA-256 of the title, in NFC, letters and digits only, in lower case. Two rooms with the same title have the same `chat_id`.
+
+## What the driver may press
+
+- `press-save` presses the `Save` button of one file. If the exact English warning about people who are not on the friends list appears, it presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
+- A window that shows a dialog, or whose last press is uncertain, is never closed by the relay.
+- Input goes only to the expected KakaoTalk window. If another app is in front, the driver stops with `[NOT_FRONTMOST]`.
+- `send` checks the room and the result. An uncertain result is `[SEND_UNVERIFIED]` and is never repeated.
+
+## Limits
+
+- KakaoTalk loads about 60 rows when a room opens. Older messages are not read.
+- Reading can mark the chat as read.
+- A layout change in KakaoTalk can break any rule on this page. Fix it with an invented fixture, as described in [CONTRIBUTING.md](../CONTRIBUTING.md).

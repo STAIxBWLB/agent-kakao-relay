@@ -1,0 +1,174 @@
+{
+  "chat": "Fixture Project Contact",
+  "fetched_at": "2026-10-08T06:43:00+09:00",
+  "rows": [
+    {
+      "frame": {
+        "h": 36,
+        "w": 760,
+        "x": 1195,
+        "y": 621
+      },
+      "index": 0,
+      "items": [
+        {
+          "frame": {
+            "h": 36,
+            "w": 760,
+            "x": 1195,
+            "y": 621
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 28,
+            "w": 234,
+            "x": 1458,
+            "y": 630
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 128,
+        "w": 760,
+        "x": 1195,
+        "y": 657
+      },
+      "index": 1,
+      "items": [
+        {
+          "frame": {
+            "h": 128,
+            "w": 760,
+            "x": 1195,
+            "y": 657
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 45,
+            "x": 1663,
+            "y": 770
+          },
+          "help": "9/30/26",
+          "role": "AXStaticText",
+          "value": "3:59 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 1662,
+            "y": 710.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 34,
+            "w": 152,
+            "x": 1721,
+            "y": 679
+          },
+          "role": "AXStaticText",
+          "value": "project-proposal.docx"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 110,
+            "x": 1721,
+            "y": 719
+          },
+          "role": "AXStaticText",
+          "value": "Expiry : ~10/14/2026"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 75,
+            "x": 1721,
+            "y": 736
+          },
+          "role": "AXStaticText",
+          "value": "Size: 979.6KB"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 9,
+            "x": 1753.5,
+            "y": 758.5
+          },
+          "role": "AXStaticText",
+          "value": "· "
+        },
+        {
+          "description": "Save",
+          "frame": {
+            "h": 18,
+            "w": 33.5,
+            "x": 1721,
+            "y": 758
+          },
+          "role": "AXButton",
+          "title": "Save"
+        },
+        {
+          "description": "Save As",
+          "frame": {
+            "h": 18,
+            "w": 51,
+            "x": 1761.5,
+            "y": 758
+          },
+          "role": "AXButton",
+          "title": "Save As"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 15,
+        "w": 760,
+        "x": 1195,
+        "y": 785
+      },
+      "index": 2,
+      "items": [
+        {
+          "frame": {
+            "h": 15,
+            "w": 760,
+            "x": 1195,
+            "y": 785
+          },
+          "role": "AXCell"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 648,
+        "w": 760,
+        "x": 1195,
+        "y": 621
+      },
+      "index": 3,
+      "items": []
+    }
+  ],
+  "transcript": {
+    "h": 648,
+    "w": 760,
+    "x": 1195,
+    "y": 621
+  }
+}

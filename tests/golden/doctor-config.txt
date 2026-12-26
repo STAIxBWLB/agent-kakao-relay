@@ -1,0 +1,18 @@
+ maru-kakao-relay Doctor
+
+▸ Attention (1)
+  ✗  Config: cannot parse /Users/me/.maru-kakao-relay/config.yaml: bad
+     indentation
+    →  Fix ~/.maru-kakao-relay/config.yaml
+
+▸ Checks
+  ✗  Config: failed
+  ?  Sync root: not checked, the config did not load
+  ?  Rooms: not checked, the config did not load
+  ?  File collection: not checked, the config did not load
+  ✓  Automation: System Events granted (85 processes visible)
+  ✓  Driver: Accessibility granted,
+     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+  ✓  KakaoTalk: ready, running, chat UI
+
+✗ 1 failed  ? 3 unknown  ✓ 3 ok

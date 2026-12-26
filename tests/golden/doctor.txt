@@ -1,0 +1,13 @@
+ maru-kakao-relay Doctor
+
+▸ Checks
+  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Sync root: /Users/me/bus (writable)
+  ✓  Rooms: 12 managed rooms
+  ✓  Automation: System Events granted (85 processes visible)
+  ✓  Driver: Accessibility granted,
+     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver
+  ✓  File collection: on
+  ✓  KakaoTalk: ready, running, chat UI
+
+✓ 7 ok

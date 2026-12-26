@@ -1,0 +1,18 @@
+ maru-kakao-relay Repair engines
+  moves the listed records
+
+▸ Summary
+  Sync root:          /Users/me/bus/
+  Copies to move:     1
+  kmsg envelopes:     1
+  Native envelopes:   3
+  Unreadable (kept):  1
+
+▸ Records (1 to move, 1 to keep)
+  ~  move  messages/room-a/2026-08-17/b.json (copy of
+     messages/room-a/2026-08-16/a.json, same time)
+  -  keep  messages/room-a/2026-08-16/a.json (native copy)
+
+▸ Result
+  ✓  Moved 1 record to
+     /Users/me/bus/quarantine/repair-engines-2026-08-18T090000+0900

@@ -1,0 +1,27 @@
+ maru-kakao-relay Repair messages
+  dry run, nothing is moved
+
+▸ Summary
+  Messages folder:     /Users/me/bus/messages
+  Scanned:             5
+  Keep:                3
+  Move:                1
+  Unparseable (kept):  1
+  Ambiguous groups:    0
+
+▸ Rooms
+  ROOM        KEEP  MOVE
+  room-a      3     1
+
+▸ Records (1 to move, 4 to keep)
+  ~  move  room-a/2026-08-17/b.json
+  -  keep  room-a/2026-08-17/e.json (cannot parse: expected value at line 1
+     column 1)
+  -  keep  room-a/2026-08-16/a.json
+  -  keep  room-a/2026-08-17/c.json
+  -  keep  room-a/2026-08-17/d.json
+
+▸ Next step
+    →  maru-kakao-relay repair-messages --apply --plan 0123456789ab --root \
+       /Users/me/bus/messages --quarantine \
+       /Users/me/bus/quarantine/repair-messages-2026-08-18T090000+0900

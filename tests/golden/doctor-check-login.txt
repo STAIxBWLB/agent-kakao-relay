@@ -1,0 +1,21 @@
+ maru-kakao-relay Doctor
+
+▸ Attention (2)
+  ✗  Driver: cannot tell whether Accessibility is granted to
+     /Users/me/.maru-kakao-relay/bin/maru-kakao-driver: maru-kakao-driver check
+     timed out
+    →  Run doctor again; if it still fails, rebuild the driver with
+       helpers/maru-kakao-driver/build.sh
+  ✗  KakaoTalk: blocks collection: KakaoTalk shows its login form
+    →  Log in to KakaoTalk on this Mac
+
+▸ Checks
+  ✓  Config: /Users/me/.maru-kakao-relay/config.yaml
+  ✓  Sync root: /Users/me/bus (writable)
+  ✓  Rooms: 12 managed rooms
+  ✓  Automation: System Events granted (85 processes visible)
+  ✗  Driver: failed
+  ✓  File collection: on
+  ✗  KakaoTalk: failed
+
+✗ 2 failed  ✓ 5 ok

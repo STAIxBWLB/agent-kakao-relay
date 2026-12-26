@@ -1,0 +1,282 @@
+{
+  "chat": "Fixture Partner",
+  "fetched_at": "2026-10-08T06:40:00+09:00",
+  "transcript": {
+    "h": 692,
+    "w": 760,
+    "x": 37,
+    "y": 500
+  },
+  "rows": [
+    {
+      "frame": {
+        "h": 471,
+        "w": 760,
+        "x": 37,
+        "y": 497
+      },
+      "index": 55,
+      "items": [
+        {
+          "frame": {
+            "h": 471,
+            "w": 760,
+            "x": 37,
+            "y": 497
+          },
+          "role": "AXCell"
+        },
+        {
+          "description": "Profile",
+          "frame": {
+            "h": 36,
+            "w": 36,
+            "x": 47,
+            "y": 507
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 45.5,
+            "x": 326,
+            "y": 953
+          },
+          "help": "9/16/26",
+          "role": "AXStaticText",
+          "value": "9:49 AM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 341,
+            "y": 856
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 18,
+            "w": 80,
+            "x": 92,
+            "y": 506
+          },
+          "role": "AXStaticText",
+          "value": "Fixture Partner"
+        },
+        {
+          "frame": {
+            "h": 239,
+            "w": 441,
+            "x": 89,
+            "y": 531
+          },
+          "role": "AXImage"
+        },
+        {
+          "frame": {
+            "h": 224,
+            "w": 428,
+            "x": 97,
+            "y": 539
+          },
+          "role": "AXTextArea",
+          "value": "Please review the workshop outline."
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 232.76220703125003,
+            "x": 157.923359375,
+            "y": 603
+          },
+          "role": "AXLink",
+          "title": "https://example.com/workshop"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 36,
+        "w": 760,
+        "x": 37,
+        "y": 968
+      },
+      "index": 56,
+      "items": [
+        {
+          "frame": {
+            "h": 36,
+            "w": 760,
+            "x": 37,
+            "y": 968
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 28,
+            "w": 211,
+            "x": 311.5,
+            "y": 977
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 173,
+        "w": 760,
+        "x": 37,
+        "y": 1004
+      },
+      "index": 57,
+      "items": [
+        {
+          "frame": {
+            "h": 173,
+            "w": 760,
+            "x": 37,
+            "y": 1004
+          },
+          "role": "AXCell"
+        },
+        {
+          "frame": {
+            "h": 24,
+            "w": 24,
+            "x": 761,
+            "y": 1151
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 16,
+            "w": 44,
+            "x": 506,
+            "y": 1133
+          },
+          "help": "9/21/26",
+          "role": "AXStaticText",
+          "value": "5:27 PM"
+        },
+        {
+          "description": "Share",
+          "frame": {
+            "h": 31,
+            "w": 31,
+            "x": 504,
+            "y": 1065.5
+          },
+          "role": "AXButton"
+        },
+        {
+          "frame": {
+            "h": 50,
+            "w": 158.5,
+            "x": 563,
+            "y": 1026
+          },
+          "role": "AXStaticText",
+          "value": "workshop-outline.pdf"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 104.5,
+            "x": 563,
+            "y": 1082
+          },
+          "role": "AXStaticText",
+          "value": "Expiry : ~10/5/2026"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 75.5,
+            "x": 563,
+            "y": 1099
+          },
+          "role": "AXStaticText",
+          "value": "Size: 244.2KB"
+        },
+        {
+          "frame": {
+            "h": 17,
+            "w": 9,
+            "x": 598.5,
+            "y": 1121.5
+          },
+          "role": "AXStaticText",
+          "value": "· "
+        },
+        {
+          "description": "Open",
+          "frame": {
+            "h": 18,
+            "w": 36.5,
+            "x": 563,
+            "y": 1121
+          },
+          "role": "AXButton",
+          "title": "Open"
+        },
+        {
+          "description": "Show in Finder",
+          "frame": {
+            "h": 18,
+            "w": 89.5,
+            "x": 606.5,
+            "y": 1121
+          },
+          "role": "AXButton",
+          "title": "Show in Finder"
+        },
+        {
+          "frame": {
+            "h": 42,
+            "w": 42,
+            "x": 735,
+            "y": 1021
+          },
+          "role": "AXButton"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 15,
+        "w": 760,
+        "x": 37,
+        "y": 1177
+      },
+      "index": 58,
+      "items": [
+        {
+          "frame": {
+            "h": 15,
+            "w": 760,
+            "x": 37,
+            "y": 1177
+          },
+          "role": "AXCell"
+        }
+      ]
+    },
+    {
+      "frame": {
+        "h": 5441,
+        "w": 760,
+        "x": 37,
+        "y": -4249
+      },
+      "index": 59,
+      "items": []
+    }
+  ]
+}

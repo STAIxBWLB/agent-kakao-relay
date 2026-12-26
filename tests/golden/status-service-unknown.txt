@@ -1,0 +1,15 @@
+ maru-kakao-relay Status
+  daemon not running, heartbeat 4h5m ago, /Users/me/bus
+
+▸ Attention (1)
+  ✗  The daemon looks stopped: its last heartbeat was 4h5m ago (service state
+     unknown).
+    →  launchctl print gui/501/com.maru.kakao-relay
+
+▸ Collection
+  State:       daemon not running
+  Last cycle:  finished 9h8m ago
+  Next run:    in 14h40m
+  Rooms:       2 read, 1 with news, 0 failed, 0 truncated
+  Files:       1 captured in the last cycle
+  Send:        disabled

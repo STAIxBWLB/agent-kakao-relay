@@ -1,0 +1,21 @@
+ maru-kakao-relay Help: repair-engines
+
+▸ Usage
+  maru-kakao-relay repair-engines [--apply [--plan <id>]] [--root <dir>]
+  [--quarantine <dir>]
+
+▸ Description
+  Finds messages the removed kmsg reader filed again, and moves those copies to
+  a quarantine folder. The native copies stay.
+
+▸ Flags (7)
+  --apply                    Move the records (default: dry run)
+  --plan <id>                Move only if the plan is still this one
+  --root <dir>               Sync root (default: from the config)
+  --quarantine <dir>         New folder for the moved records
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay repair-engines --root ~/bus

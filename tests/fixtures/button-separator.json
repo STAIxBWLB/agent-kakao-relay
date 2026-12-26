@@ -1,0 +1,26 @@
+{
+  "chat":"Sample Buddy",
+  "transcript":{"x":23,"y":192,"w":760,"h":692},
+  "rows":[
+    {"index":0,"frame":{"x":23,"y":-636,"w":760,"h":65},"items":[
+      {"role":"AXStaticText","value":"Robin","frame":{"x":78,"y":-627,"w":68,"h":18}},
+      {"role":"AXTextArea","value":"First part","frame":{"x":83,"y":-594,"w":73,"h":16}}
+    ]},
+    {"index":1,"frame":{"x":23,"y":-571,"w":760,"h":36},"items":[
+      {"role":"AXStaticText","value":"4:15 PM","help":"9/10/26","frame":{"x":162,"y":-550,"w":41,"h":16}},
+      {"role":"AXTextArea","value":"Last part","frame":{"x":83,"y":-558,"w":70,"h":16}}
+    ]},
+    {"index":2,"frame":{"x":23,"y":-535,"w":760,"h":36},"items":[
+      {"role":"AXCell"},
+      {"role":"AXButton","frame":{"x":292,"y":-526,"w":222,"h":28}}
+    ]},
+    {"index":3,"frame":{"x":23,"y":-499,"w":760,"h":97},"items":[
+      {"role":"AXStaticText","value":"Morgan","frame":{"x":78,"y":-490,"w":68,"h":18}},
+      {"role":"AXTextArea","value":"A new draft","frame":{"x":83,"y":-457,"w":285,"h":48}}
+    ]},
+    {"index":4,"frame":{"x":23,"y":-402,"w":760,"h":36},"items":[
+      {"role":"AXStaticText","value":"9:25 AM","help":"9/11/26","frame":{"x":297,"y":-381,"w":44.5,"h":16}},
+      {"role":"AXTextArea","value":"Ready to review","frame":{"x":83,"y":-389,"w":205,"h":16}}
+    ]}
+  ]
+}

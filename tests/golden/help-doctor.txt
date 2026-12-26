@@ -1,0 +1,17 @@
+ maru-kakao-relay Help: doctor
+
+▸ Usage
+  maru-kakao-relay doctor
+
+▸ Description
+  Runs every check a deploy needs and names the fix for each failure. It may
+  show a macOS permission prompt and starts KakaoTalk when it is not running.
+  Exits 1 when a check fails.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay doctor

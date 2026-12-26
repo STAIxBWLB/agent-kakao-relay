@@ -1,0 +1,40 @@
+{
+  "chat": "Sample Team Room",
+  "fetched_at": "2026-10-03T07:50:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 123}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 400, "w": 760, "h": 123}},
+      {"role": "AXStaticText", "value": "4:41 PM", "frame": {"x": 313, "y": 508, "w": 44.5, "h": 16}},
+      {"role": "AXButton", "title": "Share", "frame": {"x": 328, "y": 448.5, "w": 31, "h": 31}},
+      {"role": "AXStaticText", "value": "minutes-draft.pdf", "frame": {"x": 88, "y": 417, "w": 156, "h": 34}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 88, "y": 457, "w": 105, "h": 17}},
+      {"role": "AXStaticText", "value": "Size: 1.4MB", "frame": {"x": 88, "y": 474, "w": 72.5, "h": 17}},
+      {"role": "AXStaticText", "value": "· ", "frame": {"x": 123.5, "y": 496.5, "w": 9, "h": 17}},
+      {"role": "AXButton", "title": "Open", "frame": {"x": 88, "y": 496, "w": 36.5, "h": 18}},
+      {"role": "AXButton", "title": "Show in Finder", "frame": {"x": 131.5, "y": 496, "w": 89.5, "h": 18}},
+      {"role": "AXButton", "frame": {"x": 260, "y": 412, "w": 42, "h": 42}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 529, "w": 760, "h": 128}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 529, "w": 760, "h": 128}},
+      {"role": "AXStaticText", "value": "4:46 PM", "frame": {"x": 487.5, "y": 642, "w": 49.5, "h": 16}},
+      {"role": "AXButton", "title": "Share", "frame": {"x": 491, "y": 582.5, "w": 31, "h": 31}},
+      {"role": "AXStaticText", "value": "report-final.pdf", "frame": {"x": 550, "y": 551, "w": 161.5, "h": 34}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 550, "y": 591, "w": 104.5, "h": 17}},
+      {"role": "AXStaticText", "value": "Size: 51.8KB", "frame": {"x": 550, "y": 608, "w": 67, "h": 17}},
+      {"role": "AXStaticText", "value": "· ", "frame": {"x": 582.5, "y": 630.5, "w": 9, "h": 17}},
+      {"role": "AXButton", "title": "Save", "frame": {"x": 550, "y": 630, "w": 33.5, "h": 18}},
+      {"role": "AXButton", "title": "Save As", "frame": {"x": 590.5, "y": 630, "w": 51, "h": 18}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 663, "w": 760, "h": 128}, "items": [
+      {"role": "AXCell", "frame": {"x": 24, "y": 663, "w": 760, "h": 128}},
+      {"role": "AXButton", "title": "Share", "frame": {"x": 491, "y": 716.5, "w": 31, "h": 31}},
+      {"role": "AXStaticText", "value": "budget-appendix.xlsx", "frame": {"x": 550, "y": 685, "w": 159, "h": 34}},
+      {"role": "AXStaticText", "value": "Expiry : ~10/16/2026", "frame": {"x": 550, "y": 725, "w": 106.5, "h": 17}},
+      {"role": "AXStaticText", "value": "Size: 371.6KB", "frame": {"x": 550, "y": 742, "w": 73.5, "h": 17}},
+      {"role": "AXStaticText", "value": "· ", "frame": {"x": 582.5, "y": 764.5, "w": 9, "h": 17}},
+      {"role": "AXButton", "title": "Save", "frame": {"x": 550, "y": 764, "w": 33.5, "h": 18}},
+      {"role": "AXButton", "title": "Save As", "frame": {"x": 590.5, "y": 764, "w": 51, "h": 18}}
+    ]}
+  ]
+}

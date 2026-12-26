@@ -1,0 +1,1 @@
+  ✓  Paused. The daemon picks this up within a second.

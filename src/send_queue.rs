@@ -1,0 +1,2022 @@
+//! Outbox consumer: other machines drop `kakao-send/v1` requests into
+//! `outbox/pending/`, this relay validates and sends them through the
+//! driver's `send`, then moves them to `outbox/done/` with the result
+//! appended.
+//!
+//! Safety rails, in validation order:
+//! 1. `send.enabled` master switch — nothing is even inspected while off.
+//! 2. A request with an attachment fails as unsupported, whatever else it
+//!    holds: only text is sent, and its text is not sent alone.
+//! 3. The chat must be in the config's `send_allowed` allowlist.
+//! 4. The chat name is re-resolved against a fresh chats scan: exactly one
+//!    room, not an ambiguous title, else no send (also when the scan
+//!    failed). We never guess a room. The driver's `send` then opens it with
+//!    `open`'s whole-list check.
+//!
+//! Every rail but the fourth needs no KakaoTalk: a pass settles those
+//! requests first and runs the Chats-tab guard and the scan only when a
+//! request is left to send.
+//!
+//! A failed, refused or unverified send is archived as failed and never
+//! retried: a send whose press went out may have arrived. Before the
+//! driver runs, the relay writes an in-flight marker into its own state dir
+//! (`<state>/send-inflight/<id>.json`, owner-only, never on the bus, so
+//! `done/` only ever holds final results); without it there is no send and
+//! the request stays pending. An id with a marker counts as attempted. The
+//! driver's outcome is recorded in the marker before the final `done/`
+//! write; a marker left behind becomes, at the start of the next pass, the
+//! `done/` record of that outcome, or, with none recorded, a failed one
+//! saying the message may or may not have been sent. It is never sent
+//! again.
+//!
+//! Idempotency: a request id already present in `outbox/done/` is never
+//! re-sent. Malformed or unknown requests go to `done/` as failed — no
+//! infinite retry.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+
+use crate::config::{Config, RoomKind};
+use crate::kakao::{KakaoClient, KakaoError};
+use crate::state;
+
+pub const MIN_FILE_AGE: Duration = Duration::from_secs(5);
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+
+struct QueueLock(File);
+
+impl Drop for QueueLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can still hold a descriptor between fork and
+        // exec. End the lock with this pass instead of waiting for last close.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+/// The lock file is stable and intentionally never removed: unlinking it
+/// could let two processes lock different inodes at the same path.
+fn try_queue_lock(state_dir: &Path) -> Result<Option<QueueLock>, String> {
+    fs::create_dir_all(state_dir).map_err(|error| format!("cannot create state dir: {error}"))?;
+    let path = state_dir.join("send-queue.lock");
+    let fd = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map_err(|error| format!("cannot open send queue lock: {error}"))?;
+    let file = File::from(fd);
+    if !file
+        .metadata()
+        .map_err(|error| format!("cannot inspect send queue lock: {error}"))?
+        .is_file()
+    {
+        return Err("send queue lock is not a regular file".into());
+    }
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(QueueLock(file))),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(format!("cannot lock send queue: {error}")),
+    }
+}
+
+fn queue_lock_or_log(state_dir: &Path) -> Option<QueueLock> {
+    match try_queue_lock(state_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            state::log_line(state_dir, &format!("send queue: {error}"));
+            None
+        }
+    }
+}
+
+/// Sending backend, abstracted so tests can use a mock.
+pub trait Sender {
+    fn send_text(&self, chat: &str, kind: Option<RoomKind>, text: &str) -> Result<(), KakaoError>;
+}
+
+impl Sender for KakaoClient {
+    fn send_text(&self, chat: &str, kind: Option<RoomKind>, text: &str) -> Result<(), KakaoError> {
+        self.send(chat, text, kind)
+    }
+}
+
+/// The fresh scan rail 2 checks against: each scanned title and whether it
+/// is ambiguous (`rooms::by_title`), or why the scan failed.
+pub type FreshRooms = Result<Vec<(String, bool)>, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueOutcome {
+    /// Master switch off: file left untouched in pending/.
+    Disabled,
+    /// File too fresh (still syncing): left for the next pass.
+    TooNew,
+    /// Id already in done/: stale pending copy removed, never re-sent.
+    AlreadyDone,
+    /// Sent successfully, moved to done/ with ok=true.
+    Sent,
+    /// Validation or send failure, moved to done/ with ok=false.
+    Failed(String),
+    /// The in-flight marker could not be written (not sent, left in
+    /// pending/), or an interrupted send could not be settled yet.
+    Deferred(String),
+}
+
+#[derive(Serialize)]
+struct SendResult {
+    ok: bool,
+    error: Option<String>,
+    sent_at: String,
+}
+
+/// The error of a send a relay stop cut off.
+const STOPPED_MID_SEND: &str = "the relay stopped in the middle of this send: the message may or may not have been sent; it is never sent again";
+
+/// The relay's marker of a send under way: in its own state dir, never on
+/// the bus.
+fn marker_path(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join("send-inflight").join(format!("{id}.json"))
+}
+
+/// Write the marker, owner-only (it holds the message text): the request
+/// before the driver runs, and the request with the driver's outcome as
+/// `result` once it returned, which is the final `done/` record itself.
+fn write_marker(
+    marker: &Path,
+    request: &serde_json::Value,
+    result: Option<&SendResult>,
+) -> Result<(), String> {
+    let mut record = request.clone();
+    if let Some(result) = result {
+        record["result"] = serde_json::to_value(result).unwrap_or_default();
+    }
+    let json = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
+    crate::atomic_file::write_atomic_private(marker, &json)
+}
+
+/// What settling a marker found.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// A final `done/` record was already there.
+    AlreadyFinal,
+    /// The driver had returned: its recorded outcome is the final record.
+    Recorded { ok: bool, error: Option<String> },
+    /// No outcome recorded: archived as failed, stopped mid-send.
+    Stopped,
+}
+
+/// Settle the send a marker records, which a relay stop (or a failed final
+/// write) left unfinished: the driver's recorded outcome becomes the final
+/// `done/` record, or, when none was recorded, a failed one saying the
+/// relay stopped mid-send (unless a final record is there already); the
+/// pending copy is archived and the marker removed. Never sends.
+fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String> {
+    let id = marker
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let done_path = sync_root.join("outbox/done").join(format!("{id}.json"));
+    let settled = if done_path.exists() {
+        Settled::AlreadyFinal
+    } else {
+        let mut record: serde_json::Value = fs::read_to_string(marker)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| serde_json::json!({ "id": id }));
+        let recorded = record
+            .get("result")
+            .and_then(|result| Some((result.get("ok")?.as_bool()?, result)))
+            .map(|(ok, result)| Settled::Recorded {
+                ok,
+                error: result["error"].as_str().map(str::to_string),
+            });
+        if recorded.is_none() {
+            record["result"] = serde_json::to_value(SendResult {
+                ok: false,
+                error: Some(STOPPED_MID_SEND.to_string()),
+                sent_at: state::now_kst_string(),
+            })
+            .unwrap_or_default();
+        }
+        let json = serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string());
+        crate::atomic_file::write_atomic(&done_path, json.as_bytes())?;
+        recorded.unwrap_or(Settled::Stopped)
+    };
+    let _ = fs::remove_file(sync_root.join("outbox/pending").join(format!("{id}.json")));
+    match fs::remove_file(marker) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {err}", marker.display()))
+        }
+        _ => Ok(settled),
+    }
+}
+
+/// The start of every pass: each send a relay stop left unfinished is
+/// settled and never sent again.
+pub fn settle_interrupted_sends(sync_root: &Path, state_dir: &Path) {
+    let Some(_lock) = queue_lock_or_log(state_dir) else {
+        return;
+    };
+    settle_interrupted_sends_locked(sync_root, state_dir);
+}
+
+fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir.join("send-inflight")) else {
+        return;
+    };
+    for marker in entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+    {
+        let name = display_name(&marker);
+        let line = match settle_interrupted(sync_root, &marker) {
+            Ok(Settled::Stopped) => format!(
+                "send queue: {name} was cut off by a relay stop mid-send; archived as failed, not resent"
+            ),
+            Ok(Settled::Recorded { ok, .. }) => format!(
+                "send queue: {name} had finished (ok: {ok}) but its result was not archived; archived now, not resent"
+            ),
+            Ok(Settled::AlreadyFinal) => {
+                format!("send queue: {name} had its result already; in-flight marker removed")
+            }
+            Err(err) => format!("send queue: cannot settle the interrupted send {name}: {err}"),
+        };
+        state::log_line(state_dir, &line);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Daemon entry point
+
+/// One pass over outbox/pending/, oldest first. Called by the poller loop
+/// after each cycle; the caller already checked the pause flag.
+pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path) {
+    if !config.send.enabled {
+        return;
+    }
+    run_queue(
+        config,
+        client,
+        state_dir,
+        SystemTime::now(),
+        || {
+            crate::kakao_window::ensure_chats_tab(
+                &crate::kakao_window::OsaScript,
+                !crate::files::any_awaiting(state_dir),
+            )
+        },
+        || fresh_rooms(client, config, state_dir),
+    );
+}
+
+/// `process_queue` with the Chats-tab guard and the chats scan passed in.
+/// Every request that needs no KakaoTalk to decide (an id already done or
+/// cut off, a malformed request, an attachment, a room outside the
+/// allowlist, no text) is settled first; the guard and the scan run only
+/// when a request is left to send, so an attachment
+/// request never drives KakaoTalk.
+fn run_queue(
+    config: &Config,
+    sender: &dyn Sender,
+    state_dir: &Path,
+    now: SystemTime,
+    mut guard: impl FnMut() -> Result<bool, String>,
+    fresh: impl FnOnce() -> FreshRooms,
+) {
+    if !config.send.enabled {
+        return;
+    }
+    let Some(_lock) = queue_lock_or_log(state_dir) else {
+        return;
+    };
+    if state::is_paused(state_dir) {
+        return;
+    }
+    let sync_root = config.sync_root();
+    settle_interrupted_sends_locked(&sync_root, state_dir);
+    let mut ready = Vec::new();
+    for path in pending_files(&sync_root) {
+        match screen_one(config, &sync_root, &path, state_dir, now) {
+            Ok(screened) => ready.push((path, screened)),
+            Err(outcome) => log_outcome(state_dir, &path, &outcome),
+        }
+    }
+    if ready.is_empty() {
+        return;
+    }
+    // Leave pending requests untouched until a usable Chats window exists.
+    match guard() {
+        Ok(true) => state::log_line(
+            state_dir,
+            "chats-tab guard: switched KakaoTalk to Chats (send queue)",
+        ),
+        Ok(false) => {}
+        Err(err) => {
+            state::log_line(state_dir, &err);
+            return;
+        }
+    }
+    if state::is_paused(state_dir) {
+        return;
+    }
+    // One fresh scan serves the re-resolution check for the whole pass.
+    let fresh = fresh();
+    for (path, screened) in ready {
+        // A pause can arrive while the Chats scan is running or between
+        // requests. Leave the remaining pending files for the next pass.
+        if state::is_paused(state_dir) {
+            break;
+        }
+        let outcome = send_one(screened, &path, &fresh, sender, state_dir);
+        log_outcome(state_dir, &path, &outcome);
+    }
+}
+
+fn log_outcome(state_dir: &Path, path: &Path, outcome: &QueueOutcome) {
+    match outcome {
+        QueueOutcome::Sent => state::log_line(
+            state_dir,
+            &format!("send queue: sent {}", display_name(path)),
+        ),
+        QueueOutcome::Failed(reason) => state::log_line(
+            state_dir,
+            &format!("send queue: failed {}: {reason}", display_name(path)),
+        ),
+        _ => {}
+    }
+}
+
+/// The chats scan grouped by title, each with its ambiguity mark.
+pub fn fresh_rooms(client: &KakaoClient, config: &Config, state_dir: &Path) -> FreshRooms {
+    let scan = client.chats_native().inspect_err(|error| {
+        state::log_line(
+            state_dir,
+            &format!("send queue: cannot re-resolve rooms: {error}"),
+        )
+    })?;
+    Ok(crate::rooms::by_title(&scan, config)
+        .into_iter()
+        .map(|(row, ambiguous)| (row.title.clone(), ambiguous))
+        .collect())
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Pending request files, oldest first (by modification time).
+pub fn pending_files(sync_root: &Path) -> Vec<PathBuf> {
+    let pending = sync_root.join("outbox/pending");
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(&pending)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                .filter_map(|p| {
+                    let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                    Some((mtime, p))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Files younger than this may still be mid-sync.
+pub fn is_too_new(mtime: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(mtime)
+        .map(|age| age < MIN_FILE_AGE)
+        .unwrap_or(true)
+}
+
+// ---------------------------------------------------------------------------
+// Single request processing (the testable core)
+
+/// A request every rail that needs no KakaoTalk has passed.
+struct Screened {
+    done_path: PathBuf,
+    marker: PathBuf,
+    request: serde_json::Value,
+    chat: String,
+    kind: Option<RoomKind>,
+    text: String,
+}
+
+/// One request through every rail.
+pub fn process_one(
+    config: &Config,
+    sync_root: &Path,
+    pending_path: &Path,
+    fresh: &FreshRooms,
+    sender: &dyn Sender,
+    state_dir: &Path,
+    now: SystemTime,
+) -> QueueOutcome {
+    if !config.send.enabled {
+        return QueueOutcome::Disabled;
+    }
+    let _lock = match try_queue_lock(state_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return QueueOutcome::Deferred("send queue is already processing; not sent".into())
+        }
+        Err(error) => return QueueOutcome::Deferred(format!("{error}; not sent")),
+    };
+    match screen_one(config, sync_root, pending_path, state_dir, now) {
+        Ok(screened) => send_one(screened, pending_path, fresh, sender, state_dir),
+        Err(outcome) => outcome,
+    }
+}
+
+/// The rails that need no KakaoTalk: Err with the outcome when one settles
+/// the request, Ok when it is left for the fresh scan and the send.
+fn screen_one(
+    config: &Config,
+    sync_root: &Path,
+    pending_path: &Path,
+    state_dir: &Path,
+    now: SystemTime,
+) -> Result<Screened, QueueOutcome> {
+    // Rail 0: master switch — leave the file alone entirely.
+    if !config.send.enabled {
+        return Err(QueueOutcome::Disabled);
+    }
+
+    let Some(stem) = pending_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+    else {
+        return Err(QueueOutcome::Failed("pending file has no name".to_string()));
+    };
+    let done_path = sync_root.join("outbox/done").join(format!("{stem}.json"));
+    let marker = marker_path(state_dir, &stem);
+
+    // Idempotency: an id that already landed in done/ is never re-sent.
+    if done_path.exists() {
+        let _ = fs::remove_file(pending_path);
+        let _ = fs::remove_file(&marker);
+        return Err(QueueOutcome::AlreadyDone);
+    }
+    // Nor is one with an in-flight marker: its send was attempted.
+    if marker.exists() {
+        return Err(match settle_interrupted(sync_root, &marker) {
+            Ok(Settled::AlreadyFinal) => QueueOutcome::AlreadyDone,
+            Ok(Settled::Recorded { ok: true, .. }) => QueueOutcome::Sent,
+            Ok(Settled::Recorded { error, .. }) => QueueOutcome::Failed(error.unwrap_or_default()),
+            Ok(Settled::Stopped) => QueueOutcome::Failed(STOPPED_MID_SEND.to_string()),
+            Err(err) => QueueOutcome::Deferred(format!(
+                "cannot settle the interrupted send: {err}; not sent"
+            )),
+        });
+    }
+
+    // Skip files that are probably still syncing.
+    if let Ok(mtime) = fs::metadata(pending_path).and_then(|m| m.modified()) {
+        if is_too_new(mtime, now) {
+            return Err(QueueOutcome::TooNew);
+        }
+    }
+
+    let fail = |request: serde_json::Value, reason: String| {
+        fail_and_archive(state_dir, pending_path, &done_path, request, reason)
+    };
+    let raw = match read_request(pending_path) {
+        Ok(raw) => raw,
+        Err(PendingReadError::TooLarge) => {
+            return Err(fail(
+                serde_json::json!({"rejected": "request exceeds maximum size"}),
+                format!(
+                    "request exceeds the maximum size of {MAX_REQUEST_BYTES} bytes; submit a smaller request with a new id"
+                ),
+            ));
+        }
+        Err(PendingReadError::UnsafeOrUnreadable(error)) => {
+            return Err(fail(
+                serde_json::json!({"unreadable": true}),
+                format!("cannot safely read request: {error}"),
+            ));
+        }
+    };
+    let request: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            return Err(fail(
+                serde_json::json!({"unparsed": String::from_utf8_lossy(&raw)}),
+                format!("malformed request json: {err}"),
+            ));
+        }
+    };
+
+    if let Err(reason) = validate_schema(&request) {
+        return Err(fail(request, reason));
+    }
+    if request["id"].as_str() != Some(stem.as_str()) {
+        return Err(fail(
+            request,
+            "request id does not match pending filename".to_string(),
+        ));
+    }
+    let chat = request["chat"].as_str().unwrap_or_default().to_string();
+    let text = request["text"].as_str().unwrap_or_default().to_string();
+
+    // Text only, checked before the rails below so an attachment
+    // request always fails as unsupported; its text is not sent on its own.
+    if request
+        .get("attachment")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(fail(
+            request,
+            "attachments are not supported: only text is sent".to_string(),
+        ));
+    }
+
+    // Rail 1: send allowlist (separate from read management).
+    let Some(room) = config.chat(&chat).filter(|c| c.send_allowed) else {
+        return Err(fail(
+            request,
+            format!("chat '{chat}' is not in the send_allowed allowlist"),
+        ));
+    };
+
+    if text.trim().is_empty() {
+        return Err(fail(request, "request has no text".to_string()));
+    }
+    Ok(Screened {
+        kind: room.kind,
+        done_path,
+        marker,
+        request,
+        chat,
+        text,
+    })
+}
+
+enum PendingReadError {
+    TooLarge,
+    UnsafeOrUnreadable(String),
+}
+
+fn read_request(path: &Path) -> Result<Vec<u8>, PendingReadError> {
+    let file = crate::atomic_file::open_regular(path)
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if metadata.len() > MAX_REQUEST_BYTES {
+        return Err(PendingReadError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_REQUEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(PendingReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The dashboard can inspect a pending request before the queue screens it.
+pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
+    read_request(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({"unparsed": true}))
+}
+
+/// Rail 2 against the fresh scan, then the send.
+fn send_one(
+    screened: Screened,
+    pending_path: &Path,
+    fresh: &FreshRooms,
+    sender: &dyn Sender,
+    state_dir: &Path,
+) -> QueueOutcome {
+    let Screened {
+        done_path,
+        marker,
+        request,
+        chat,
+        kind,
+        text,
+    } = screened;
+
+    // Rail 2: exactly one room in a fresh chats scan, not an ambiguous title.
+    let resolved = match fresh {
+        Err(error) => Err(format!(
+            "chat '{chat}' cannot be re-resolved: the fresh chats scan failed ({error}); never guessing"
+        )),
+        Ok(rooms) => match rooms.iter().find(|(name, _)| name == &chat) {
+            None => Err(format!(
+                "chat '{chat}' not found in the fresh chats scan; never guessing"
+            )),
+            Some((_, true)) => Err(format!(
+                "chat '{chat}' is ambiguous in the fresh chats scan (more than one room has this title); never guessing"
+            )),
+            Some((_, false)) => Ok(()),
+        },
+    };
+    if let Err(reason) = resolved {
+        return fail_and_archive(state_dir, pending_path, &done_path, request, reason);
+    }
+
+    // Never retried: the in-flight marker goes down before the
+    // driver runs, so a relay that stops mid-send settles it on its next
+    // pass and never sends this id again. Without it, no send.
+    if let Err(err) = write_marker(&marker, &request, None) {
+        let reason = format!(
+            "cannot write the in-flight marker {}: {err}; not sent, left pending",
+            marker.display()
+        );
+        state::log_line(
+            state_dir,
+            &format!("send queue: {}: {reason}", display_name(pending_path)),
+        );
+        return QueueOutcome::Deferred(reason);
+    }
+
+    // One send in flight: this function is called sequentially by design.
+    let result = match sender.send_text(&chat, kind, &text) {
+        Ok(()) => SendResult {
+            ok: true,
+            error: None,
+            sent_at: state::now_kst_string(),
+        },
+        Err(err) => SendResult {
+            ok: false,
+            error: Some(format!("send failed: {err}")),
+            sent_at: state::now_kst_string(),
+        },
+    };
+    // The driver's outcome goes into the marker first: if the final write
+    // fails or the relay stops before it, the next pass archives this
+    // outcome rather than "stopped mid-send".
+    if let Err(err) = write_marker(&marker, &request, Some(&result)) {
+        state::log_line(
+            state_dir,
+            &format!(
+                "send queue: {}: cannot record the send's outcome in its marker: {err}",
+                display_name(pending_path)
+            ),
+        );
+    }
+    let outcome = archive(state_dir, pending_path, &done_path, request, result);
+    // With the final record down the marker goes; without it the marker
+    // stays, and the next pass archives the outcome it holds.
+    if done_path.exists() {
+        let _ = fs::remove_file(&marker);
+    }
+    outcome
+}
+
+fn validate_schema(request: &serde_json::Value) -> Result<(), String> {
+    if request.get("schema").and_then(|s| s.as_str()) != Some("kakao-send/v1") {
+        return Err("schema is not kakao-send/v1".to_string());
+    }
+    if request
+        .get("id")
+        .and_then(|s| s.as_str())
+        .is_none_or(|s| s.is_empty())
+    {
+        return Err("missing request id".to_string());
+    }
+    if request
+        .get("chat")
+        .and_then(|s| s.as_str())
+        .is_none_or(|s| s.is_empty())
+    {
+        return Err("missing chat".to_string());
+    }
+    Ok(())
+}
+
+/// Write done/<id>.json: the request with `result` appended.
+fn write_done(
+    done_path: &Path,
+    request: &serde_json::Value,
+    result: &SendResult,
+) -> Result<(), String> {
+    let mut record = match request {
+        serde_json::Value::Object(_) => request.clone(),
+        _ => serde_json::json!({"request": request}),
+    };
+    record["result"] = serde_json::to_value(result).unwrap_or_default();
+    let json = serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string());
+    crate::atomic_file::write_atomic(done_path, json.as_bytes())
+}
+
+/// Write done/<id>.json with the result appended and remove the pending file.
+fn archive(
+    state_dir: &Path,
+    pending_path: &Path,
+    done_path: &Path,
+    request: serde_json::Value,
+    result: SendResult,
+) -> QueueOutcome {
+    let outcome = if result.ok {
+        QueueOutcome::Sent
+    } else {
+        QueueOutcome::Failed(result.error.clone().unwrap_or_default())
+    };
+    if let Err(err) = write_done(done_path, &request, &result) {
+        // Losing the done record risks a re-send; keep the pending file and
+        // report the failure so the next pass retries the archive (after a
+        // send, the next pass finds the in-flight marker instead and settles
+        // the send as cut off, unsent).
+        state::log_line(
+            state_dir,
+            &format!("cannot write {}: {err}", done_path.display()),
+        );
+        return QueueOutcome::Failed(format!("cannot archive result: {err}"));
+    }
+    let _ = fs::remove_file(pending_path);
+    outcome
+}
+
+fn fail_and_archive(
+    state_dir: &Path,
+    pending_path: &Path,
+    done_path: &Path,
+    request: serde_json::Value,
+    reason: String,
+) -> QueueOutcome {
+    archive(
+        state_dir,
+        pending_path,
+        done_path,
+        request,
+        SendResult {
+            ok: false,
+            error: Some(reason),
+            sent_at: state::now_kst_string(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockSender {
+        texts: Mutex<Vec<(String, Option<RoomKind>, String)>>,
+    }
+
+    impl MockSender {
+        fn new() -> Self {
+            Self {
+                texts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Sender for MockSender {
+        fn send_text(
+            &self,
+            chat: &str,
+            kind: Option<RoomKind>,
+            text: &str,
+        ) -> Result<(), KakaoError> {
+            self.texts
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), kind, text.to_string()));
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        sync_root: PathBuf,
+        state_dir: PathBuf,
+        config: Config,
+    }
+
+    impl Fixture {
+        fn new(send_enabled: bool) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let sync_root = tmp.path().join("bus");
+            for sub in ["outbox/pending", "outbox/done", "outbox/attachments"] {
+                fs::create_dir_all(sync_root.join(sub)).unwrap();
+            }
+            let state_dir = tmp.path().join("state");
+            let config = Config {
+                sync_root: sync_root.display().to_string(),
+                send: crate::config::SendConfig {
+                    enabled: send_enabled,
+                },
+                chats: vec![crate::config::ChatConfig {
+                    name: "Lantern Society".to_string(),
+                    enabled: true,
+                    priority: crate::config::Priority::High,
+                    send_allowed: true,
+                    kind: None,
+                }],
+                ..Config::default()
+            };
+            Self {
+                _tmp: tmp,
+                sync_root,
+                state_dir,
+                config,
+            }
+        }
+
+        fn write_pending(&self, id: &str, body: &str) -> PathBuf {
+            let path = self
+                .sync_root
+                .join("outbox/pending")
+                .join(format!("{id}.json"));
+            fs::write(&path, body).unwrap();
+            path
+        }
+
+        fn done(&self, id: &str) -> Option<serde_json::Value> {
+            let path = self
+                .sync_root
+                .join("outbox/done")
+                .join(format!("{id}.json"));
+            fs::read_to_string(path)
+                .ok()
+                .map(|raw| serde_json::from_str(&raw).unwrap())
+        }
+    }
+
+    fn valid_request(id: &str, chat: &str) -> String {
+        format!(
+            r#"{{"schema":"kakao-send/v1","id":"{id}","chat":"{chat}","text":"안녕하세요","attachment":null,"requested_by":"other-mac","requested_at":"2026-07-30T00:00:00+09:00"}}"#
+        )
+    }
+
+    fn fresh_chats() -> FreshRooms {
+        Ok(vec![
+            ("Lantern Society".to_string(), false),
+            ("Book Swap".to_string(), false),
+        ])
+    }
+
+    fn future_now() -> SystemTime {
+        // Well past any file mtime created during the test.
+        SystemTime::now() + Duration::from_secs(3600)
+    }
+
+    #[test]
+    fn master_switch_off_leaves_pending_untouched() {
+        let fx = Fixture::new(false);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-1", &valid_request("req-1", "Lantern Society"));
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::Disabled);
+        assert!(path.exists(), "pending file must be left alone");
+        assert!(fx.done("req-1").is_none());
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_allowlisted_room_fails_without_sending() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-2", &valid_request("req-2", "Book Swap"));
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(matches!(outcome, QueueOutcome::Failed(r) if r.contains("allowlist")));
+        assert!(!path.exists());
+        let done = fx.done("req-2").unwrap();
+        assert_eq!(done["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_room_after_reresolution_fails() {
+        let mut fx = Fixture::new(true);
+        let sender = MockSender::new();
+        // Config allows it, but the fresh scan does not know the room.
+        fx.config.chats.push(crate::config::ChatConfig {
+            name: "Ghost Room".to_string(),
+            enabled: false,
+            priority: crate::config::Priority::Medium,
+            send_allowed: true,
+            kind: None,
+        });
+        let path = fx.write_pending("req-3", &valid_request("req-3", "Ghost Room"));
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(matches!(outcome, QueueOutcome::Failed(r) if r.contains("never guessing")));
+        assert!(fx.done("req-3").unwrap()["result"]["ok"] == false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_json_is_archived_as_failed() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-4", "{not json");
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(matches!(outcome, QueueOutcome::Failed(r) if r.contains("malformed")));
+        assert!(!path.exists());
+        let done = fx.done("req-4").unwrap();
+        assert_eq!(done["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_request_is_rejected_without_archiving_its_body() {
+        const EXPECTED_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let oversized = format!("\"{}\"", "x".repeat(EXPECTED_MAX_REQUEST_BYTES + 1));
+        let path = fx.write_pending("req-large", &oversized);
+        assert_eq!(
+            pending_preview(&path),
+            serde_json::json!({"unparsed": true})
+        );
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("request exceeds the maximum size"))
+        );
+        let done = fx.done("req-large").unwrap();
+        assert!(done["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("maximum size"));
+        assert!(
+            done.to_string().len() < 2048,
+            "oversized body was copied into done/"
+        );
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_symlink_is_refused_without_reading_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let target = fx._tmp.path().join("request-target.json");
+        fs::write(&target, valid_request("req-link", "Lantern Society")).unwrap();
+        let path = fx.sync_root.join("outbox/pending/req-link.json");
+        symlink(&target, &path).unwrap();
+        assert_eq!(
+            pending_preview(&path),
+            serde_json::json!({"unparsed": true})
+        );
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("cannot safely read request"))
+        );
+        assert!(target.exists(), "the symlink target must not be changed");
+        assert_eq!(fx.done("req-link").unwrap()["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_object_json_is_archived_and_the_next_request_still_runs() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let malformed = fx.write_pending("req-array", "[1,2,3]");
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &malformed,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(matches!(outcome, QueueOutcome::Failed(_)));
+        assert_eq!(
+            fx.done("req-array").unwrap()["request"],
+            serde_json::json!([1, 2, 3])
+        );
+        assert_eq!(fx.done("req-array").unwrap()["result"]["ok"], false);
+
+        let valid = fx.write_pending(
+            "req-after-array",
+            &valid_request("req-after-array", "Lantern Society"),
+        );
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &valid,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert_eq!(outcome, QueueOutcome::Sent);
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn request_id_must_match_pending_filename() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending(
+            "renamed-copy",
+            &valid_request("original-id", "Lantern Society"),
+        );
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(
+            matches!(outcome, QueueOutcome::Failed(reason) if reason.contains("does not match pending filename"))
+        );
+        assert_eq!(fx.done("renamed-copy").unwrap()["result"]["ok"], false);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn too_new_files_are_skipped() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.sync_root.join("outbox/pending/req-5.json");
+        fs::write(&path, valid_request("req-5", "Lantern Society")).unwrap();
+        // mtime is "right now": still syncing.
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            SystemTime::now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::TooNew);
+        assert!(path.exists());
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn valid_request_is_sent_and_archived() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-6", &valid_request("req-6", "Lantern Society"));
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::Sent);
+        assert!(!path.exists());
+        let done = fx.done("req-6").unwrap();
+        assert_eq!(done["result"]["ok"], true);
+        assert_eq!(done["chat"], "Lantern Society");
+        assert_eq!(done["schema"], "kakao-send/v1");
+        let texts = sender.texts.lock().unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(
+            texts[0],
+            (
+                "Lantern Society".to_string(),
+                None,
+                "안녕하세요".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn id_already_in_done_is_never_resent() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        // Pre-existing done record for the same id.
+        fs::write(
+            fx.sync_root.join("outbox/done/req-7.json"),
+            r#"{"schema":"kakao-send/v1","id":"req-7","result":{"ok":true}}"#,
+        )
+        .unwrap();
+        let path = fx.write_pending("req-7", &valid_request("req-7", "Lantern Society"));
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::AlreadyDone);
+        assert!(!path.exists(), "stale pending copy is removed");
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wrong_schema_is_rejected() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let request =
+            r#"{"schema":"kakao-send/v0","id":"req-10","chat":"Lantern Society","text":"hi"}"#;
+        let path = fx.write_pending("req-10", request);
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert!(matches!(outcome, QueueOutcome::Failed(r) if r.contains("schema")));
+        assert!(fx.done("req-10").unwrap()["result"]["ok"] == false);
+    }
+
+    // ---------------------------------------------------------------------
+    // Text only, through the driver, never retried
+
+    /// Any attachment value fails the request before any send, its text
+    /// included.
+    #[test]
+    fn an_attachment_request_fails_as_unsupported_without_a_send() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        for (id, attachment) in [
+            ("att-1", r#""outbox/attachments/att-1-photo.png""#),
+            ("att-2", r#""../../etc/passwd""#),
+            ("att-3", r#"{"path":"x"}"#),
+        ] {
+            let request = format!(
+                r#"{{"schema":"kakao-send/v1","id":"{id}","chat":"Lantern Society","text":"see attached","attachment":{attachment}}}"#
+            );
+            let path = fx.write_pending(id, &request);
+            let outcome = process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh_chats(),
+                &sender,
+                &fx.state_dir,
+                future_now(),
+            );
+            assert!(
+                matches!(&outcome, QueueOutcome::Failed(r) if r.contains("attachments are not supported")),
+                "{outcome:?}"
+            );
+            assert!(!path.exists());
+            assert_eq!(fx.done(id).unwrap()["result"]["ok"], false);
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    /// Rail 2: an ambiguous title, or a scan that failed, fails the request
+    /// without a send.
+    #[test]
+    fn an_ambiguous_room_or_a_failed_scan_is_refused_by_the_queue() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let ambiguous: FreshRooms = Ok(vec![
+            ("Lantern Society".to_string(), true),
+            ("Book Swap".to_string(), false),
+        ]);
+        let failed: FreshRooms = Err("native chats: no chat-list table".to_string());
+        for (id, fresh, needle) in [
+            ("amb-1", &ambiguous, "is ambiguous"),
+            ("amb-2", &failed, "fresh chats scan failed (native chats"),
+        ] {
+            let path = fx.write_pending(id, &valid_request(id, "Lantern Society"));
+            let outcome = process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                fresh,
+                &sender,
+                &fx.state_dir,
+                future_now(),
+            );
+            assert!(
+                matches!(&outcome, QueueOutcome::Failed(r) if r.contains(needle) && r.contains("never guessing")),
+                "{outcome:?}"
+            );
+            assert_eq!(fx.done(id).unwrap()["result"]["ok"], false);
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    /// A driver in `dir` that records its argv in `<driver>.args` and its
+    /// stdin in `<driver>.stdin`; `send` prints `send_reply` (exit 1 when it
+    /// is an error) and `chats` serves `chats`.
+    fn send_rig(dir: &Path, send_reply: &str, chats: &str) -> (KakaoClient, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(dir.join("send-reply.json"), send_reply).unwrap();
+        fs::write(dir.join("chats.json"), chats).unwrap();
+        let driver = dir.join("maru-kakao-driver");
+        fs::write(
+            &driver,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+case "$1" in
+  send) cat > "$0.stdin"; cat '{reply}'; grep -q '"error"' '{reply}' && exit 1; exit 0 ;;
+  chats) cat '{chats}' ;;
+  *) echo 'unknown driver command' >&2; exit 2 ;;
+esac
+"#,
+                reply = dir.join("send-reply.json").display(),
+                chats = dir.join("chats.json").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        (KakaoClient::new(driver.clone()), driver)
+    }
+
+    fn lines(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn args_of(binary: &Path) -> Vec<String> {
+        lines(&binary.with_extension("args"))
+    }
+
+    const SENT: &str = r#"{"ok":true,"sent":true,"title":"Garden Club","strategy":"list_select"}"#;
+
+    /// The text goes to the driver's stdin, the configured kind to its
+    /// `--kind`.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_is_sent_through_the_driver_with_the_kind() {
+        let fx = Fixture::new(true);
+        let mut config = fx.config.clone();
+        config.chats[0].name = "Garden Club".to_string();
+        config.chats[0].kind = Some(RoomKind::Direct);
+        let (client, driver) = send_rig(fx._tmp.path(), SENT, "{}");
+        let text = "first line\n둘째 줄";
+        let request = format!(
+            r#"{{"schema":"kakao-send/v1","id":"txt-1","chat":"Garden Club","text":{}}}"#,
+            serde_json::to_string(text).unwrap()
+        );
+        let path = fx.write_pending("txt-1", &request);
+        let fresh: FreshRooms = Ok(vec![("Garden Club".to_string(), false)]);
+
+        let outcome = process_one(
+            &config,
+            &fx.sync_root,
+            &path,
+            &fresh,
+            &client,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::Sent);
+        assert_eq!(fx.done("txt-1").unwrap()["result"]["ok"], true);
+        assert_eq!(args_of(&driver), ["send Garden Club --kind direct"]);
+        assert_eq!(
+            fs::read_to_string(driver.with_extension("stdin")).unwrap(),
+            text
+        );
+    }
+
+    /// A refused, unverified or failed send (`[NOT_FRONTMOST]` too), or a
+    /// reply that does not confirm it, is archived as failed once: the pending file is gone,
+    /// a second pass finds the done record.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_or_unverified_send_is_archived_failed_without_retry() {
+        for (index, reply) in [
+            r#"{"error":"[SEND_UNVERIFIED] Send was pressed once but no new row with the text appeared within 5 s"}"#,
+            r#"{"error":"[REFUSED] the message input is not empty (a draft is present)"}"#,
+            r#"{"error":"[AMBIGUOUS] 2 chat-list rows are titled 'Lantern Society'"}"#,
+            r#"{"error":"[WINDOW_NOT_READY] chat window for 'Lantern Society' did not open"}"#,
+            // No input went out; a plain failed open, never retried.
+            r#"{"error":"[NOT_FRONTMOST] KakaoTalk is not frontmost (focused: Sample Clip com.example.clip): quit or dismiss the app holding focus, then retry"}"#,
+            r#"{"ok":true}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fx = Fixture::new(true);
+            let (client, driver) = send_rig(fx._tmp.path(), reply, "{}");
+            let id = format!("fail-{index}");
+            let path = fx.write_pending(&id, &valid_request(&id, "Lantern Society"));
+
+            let outcome = process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh_chats(),
+                &client,
+                &fx.state_dir,
+                future_now(),
+            );
+            assert!(
+                matches!(&outcome, QueueOutcome::Failed(r) if r.starts_with("send failed")),
+                "{reply}: {outcome:?}"
+            );
+            let done = fx.done(&id).unwrap();
+            assert_eq!(done["result"]["ok"], false, "{reply}");
+            assert!(!path.exists(), "{reply}");
+
+            // The next pass sees no pending copy; a stale one is dropped unsent.
+            assert!(pending_files(&fx.sync_root).is_empty());
+            fs::write(&path, valid_request(&id, "Lantern Society")).unwrap();
+            let again = process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh_chats(),
+                &client,
+                &fx.state_dir,
+                future_now(),
+            );
+            assert_eq!(again, QueueOutcome::AlreadyDone, "{reply}");
+            assert_eq!(args_of(&driver), ["send Lantern Society"], "{reply}");
+        }
+    }
+
+    /// The fresh scan from the driver's `chats`: a title on two rows comes
+    /// back ambiguous and the queue refuses it, while another room still
+    /// sends.
+    #[cfg(unix)]
+    #[test]
+    fn the_queue_refuses_a_title_the_scan_finds_twice() {
+        let fx = Fixture::new(true);
+        let mut config = fx.config.clone();
+        config.chats[0].name = "Garden Club".to_string();
+        config.chats.push(crate::config::ChatConfig {
+            name: "Chess Circle".to_string(),
+            send_allowed: true,
+            ..Default::default()
+        });
+        let row = |index: usize, title: &str, label: &str| {
+            format!(
+                r#"{{"index":{index},"items":[{{"role":"AXStaticText","value":"{title}"}},{{"role":"AXStaticText","value":"{label}"}}]}}"#
+            )
+        };
+        let chats = format!(
+            r#"{{"rows":[{},{},{}]}}"#,
+            row(0, "Garden Club", "12"),
+            row(1, "Chess Circle", "Sep 15"),
+            row(2, "Garden Club", "Sep 14")
+        );
+        let (client, driver) = send_rig(fx._tmp.path(), SENT, &chats);
+        let fresh = fresh_rooms(&client, &config, &fx.state_dir);
+        assert_eq!(
+            fresh,
+            Ok(vec![
+                ("Garden Club".to_string(), true),
+                ("Chess Circle".to_string(), false)
+            ])
+        );
+
+        let refused = fx.write_pending("twin", &valid_request("twin", "Garden Club"));
+        let outcome = process_one(
+            &config,
+            &fx.sync_root,
+            &refused,
+            &fresh,
+            &client,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(matches!(&outcome, QueueOutcome::Failed(r) if r.contains("ambiguous")));
+        let sent = fx.write_pending("single", &valid_request("single", "Chess Circle"));
+        let outcome = process_one(
+            &config,
+            &fx.sync_root,
+            &sent,
+            &fresh,
+            &client,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert_eq!(outcome, QueueOutcome::Sent);
+        assert_eq!(args_of(&driver), ["chats --limit 500", "send Chess Circle"]);
+    }
+
+    // ---------------------------------------------------------------------
+    // A send-queue log line was once written with
+    // `state::default_state_dir()` instead of the caller's state dir, so
+    // `cargo test` appended into the developer's real
+    // `~/.maru-kakao-relay/state/relay.log`. The queue's lines now go to the
+    // state dir it is handed, and `state::log_line` panics in test builds if
+    // ever handed a path under the real state dir (see
+    // `forbid_real_home_state_dir` in state.rs).
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_failure_logs_only_under_the_fixtures_state_dir() {
+        let fx = Fixture::new(true);
+        let (client, _) = send_rig(fx._tmp.path(), SENT, "not json");
+        assert!(fx.state_dir.starts_with(fx._tmp.path()));
+        assert!(!fx.state_dir.starts_with(state::default_state_dir()));
+
+        assert!(fresh_rooms(&client, &fx.config, &fx.state_dir).is_err());
+        let log = fs::read_to_string(fx.state_dir.join("relay.log"))
+            .expect("relay.log must be written under the fixture's state dir");
+        assert!(log.contains("send queue: cannot re-resolve rooms"));
+    }
+
+    // ---------------------------------------------------------------------
+    // The in-flight marker, off the bus
+
+    /// A sender that looks at the marker and done/ at the moment it runs.
+    struct RecordingSender {
+        marker: PathBuf,
+        done_path: PathBuf,
+        seen: Mutex<Option<(Option<serde_json::Value>, bool)>>,
+    }
+
+    impl Sender for RecordingSender {
+        fn send_text(
+            &self,
+            _chat: &str,
+            _kind: Option<RoomKind>,
+            _text: &str,
+        ) -> Result<(), KakaoError> {
+            let marker = fs::read_to_string(&self.marker)
+                .ok()
+                .map(|raw| serde_json::from_str(&raw).unwrap());
+            *self.seen.lock().unwrap() = Some((marker, self.done_path.exists()));
+            Ok(())
+        }
+    }
+
+    /// The marker is down in the state dir before the send, done/ holds
+    /// nothing until the final result, and the marker goes after it.
+    #[test]
+    fn the_in_flight_marker_is_written_before_the_send_and_removed_after() {
+        let fx = Fixture::new(true);
+        let path = fx.write_pending("fly-1", &valid_request("fly-1", "Lantern Society"));
+        let marker = marker_path(&fx.state_dir, "fly-1");
+        let sender = RecordingSender {
+            marker: marker.clone(),
+            done_path: fx.sync_root.join("outbox/done/fly-1.json"),
+            seen: Mutex::new(None),
+        };
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+
+        assert_eq!(outcome, QueueOutcome::Sent);
+        let (seen_marker, done_during_send) = sender.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            seen_marker.expect("a marker before the send")["id"],
+            "fly-1"
+        );
+        assert!(
+            !done_during_send,
+            "done/ holds no record while the send runs"
+        );
+        assert!(!marker.exists(), "the marker goes once the result is down");
+        assert!(marker.starts_with(&fx.state_dir) && !marker.starts_with(&fx.sync_root));
+        assert_eq!(fx.done("fly-1").unwrap()["result"]["ok"], true);
+    }
+
+    #[test]
+    fn a_second_processor_cannot_settle_an_active_send_marker() {
+        use std::sync::mpsc;
+
+        struct BlockingSender {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Sender for BlockingSender {
+            fn send_text(
+                &self,
+                _chat: &str,
+                _kind: Option<RoomKind>,
+                _text: &str,
+            ) -> Result<(), KakaoError> {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Ok(())
+            }
+        }
+
+        let fx = Fixture::new(true);
+        let path = fx.write_pending("lock-1", &valid_request("lock-1", "Lantern Society"));
+        let marker = marker_path(&fx.state_dir, "lock-1");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sender = std::sync::Arc::new(BlockingSender {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let config = fx.config.clone();
+        let sync_root = fx.sync_root.clone();
+        let pending = path.clone();
+        let state_dir = fx.state_dir.clone();
+        let first_sender = sender.clone();
+        let first = std::thread::spawn(move || {
+            process_one(
+                &config,
+                &sync_root,
+                &pending,
+                &fresh_chats(),
+                first_sender.as_ref(),
+                &state_dir,
+                future_now(),
+            )
+        });
+
+        if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            let _ = release_tx.send(());
+            let _ = first.join();
+            panic!("first processor did not enter the fake send");
+        }
+        let second = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            sender.as_ref(),
+            &fx.state_dir,
+            future_now(),
+        );
+        settle_interrupted_sends(&fx.sync_root, &fx.state_dir);
+        let marker_remained_during_send = marker.exists();
+        let done_during_send = fx.done("lock-1");
+        release_tx.send(()).unwrap();
+        let first = first.join().unwrap();
+
+        assert!(matches!(second, QueueOutcome::Deferred(_)), "{second:?}");
+        assert!(
+            marker_remained_during_send,
+            "second pass removed the active marker"
+        );
+        assert!(
+            done_during_send.is_none(),
+            "second pass wrote a premature final result"
+        );
+        assert_eq!(first, QueueOutcome::Sent);
+        assert_eq!(fx.done("lock-1").unwrap()["result"]["ok"], true);
+        assert!(!marker.exists());
+    }
+
+    /// A relay that stopped mid-send left its marker and the pending copy:
+    /// the next pass writes a final failed record and sends nothing, whether
+    /// the start-of-pass sweep or the request itself finds the marker.
+    #[test]
+    fn a_send_cut_off_by_a_relay_stop_is_archived_failed_and_never_sent() {
+        for sweep in [true, false] {
+            let fx = Fixture::new(true);
+            let sender = MockSender::new();
+            let path = fx.write_pending("fly-2", &valid_request("fly-2", "Lantern Society"));
+            let marker = marker_path(&fx.state_dir, "fly-2");
+            crate::atomic_file::write_atomic(
+                &marker,
+                valid_request("fly-2", "Lantern Society").as_bytes(),
+            )
+            .unwrap();
+
+            if sweep {
+                settle_interrupted_sends(&fx.sync_root, &fx.state_dir);
+                assert!(!path.exists(), "the pending copy is archived");
+                let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+                assert!(log.contains("cut off by a relay stop mid-send"), "{log}");
+            } else {
+                let outcome = process_one(
+                    &fx.config,
+                    &fx.sync_root,
+                    &path,
+                    &fresh_chats(),
+                    &sender,
+                    &fx.state_dir,
+                    future_now(),
+                );
+                assert_eq!(outcome, QueueOutcome::Failed(STOPPED_MID_SEND.to_string()));
+                assert!(!path.exists());
+            }
+            let done = fx.done("fly-2").unwrap();
+            assert_eq!(done["result"]["ok"], false, "sweep {sweep}");
+            assert!(done["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("may or may not have been sent"));
+            assert_eq!(done["chat"], "Lantern Society");
+            assert!(!marker.exists());
+            assert!(sender.texts.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A marker whose final record is already there (the relay stopped
+    /// after writing it) is just removed; the record stands.
+    #[test]
+    fn a_marker_behind_a_final_record_is_only_removed() {
+        let fx = Fixture::new(true);
+        fs::write(
+            fx.sync_root.join("outbox/done/fly-4.json"),
+            r#"{"id":"fly-4","result":{"ok":true,"error":null,"sent_at":"x"}}"#,
+        )
+        .unwrap();
+        let marker = marker_path(&fx.state_dir, "fly-4");
+        crate::atomic_file::write_atomic(&marker, b"{}").unwrap();
+        settle_interrupted_sends(&fx.sync_root, &fx.state_dir);
+        assert!(!marker.exists());
+        assert_eq!(fx.done("fly-4").unwrap()["result"]["ok"], true);
+    }
+
+    /// Without the marker there is no send: the request stays pending, with
+    /// the reason logged, and done/ stays empty.
+    #[cfg(unix)]
+    #[test]
+    fn no_in_flight_marker_means_no_send() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("fly-3", &valid_request("fly-3", "Lantern Society"));
+        let markers = fx.state_dir.join("send-inflight");
+        fs::create_dir_all(&markers).unwrap();
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(&outcome, QueueOutcome::Deferred(r) if r.contains("not sent, left pending")),
+            "{outcome:?}"
+        );
+        assert!(path.exists(), "the request stays pending");
+        assert!(fx.done("fly-3").is_none());
+        assert!(sender.texts.lock().unwrap().is_empty());
+        let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("cannot write the in-flight marker"), "{log}");
+    }
+
+    /// done/ only ever holds a final result: `ok` is true or false, never
+    /// null, and the record keeps the readers' {ok, error, sent_at} shape.
+    #[test]
+    fn done_records_hold_only_final_results() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        for (id, chat) in [("fin-1", "Lantern Society"), ("fin-2", "Book Swap")] {
+            let path = fx.write_pending(id, &valid_request(id, chat));
+            process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh_chats(),
+                &sender,
+                &fx.state_dir,
+                future_now(),
+            );
+            let result = fx.done(id).unwrap()["result"].clone();
+            assert!(result["ok"].is_boolean(), "{id}: {result}");
+            let mut keys: Vec<&str> = result
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            assert_eq!(keys, ["error", "ok", "sent_at"], "{id}");
+        }
+    }
+
+    /// The attachment check comes first: an attachment request fails as
+    /// unsupported even for a room the allowlist or the scan would refuse.
+    #[test]
+    fn an_attachment_request_fails_as_unsupported_before_the_other_rails() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let failed_scan: FreshRooms = Err("no chat-list table".to_string());
+        for (id, chat, fresh) in [
+            ("att-a", "Book Swap", fresh_chats()),
+            ("att-b", "Lantern Society", failed_scan),
+        ] {
+            let request = format!(
+                r#"{{"schema":"kakao-send/v1","id":"{id}","chat":"{chat}","text":"see attached","attachment":"outbox/attachments/{id}.png"}}"#
+            );
+            let path = fx.write_pending(id, &request);
+            let outcome = process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh,
+                &sender,
+                &fx.state_dir,
+                future_now(),
+            );
+            assert!(
+                matches!(&outcome, QueueOutcome::Failed(r) if r.contains("attachments are not supported")),
+                "{id}: {outcome:?}"
+            );
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // The pre-pass, the recorded outcome, the marker mode
+
+    /// Counts of the guard and scan calls `run_queue` made.
+    fn queue_pass(
+        fx: &Fixture,
+        sender: &dyn Sender,
+        guard: Result<bool, String>,
+        fresh: FreshRooms,
+    ) -> (u32, u32) {
+        let (mut guards, mut scans) = (0, 0);
+        run_queue(
+            &fx.config,
+            sender,
+            &fx.state_dir,
+            future_now(),
+            || {
+                guards += 1;
+                guard.clone()
+            },
+            || {
+                scans += 1;
+                fresh
+            },
+        );
+        (guards, scans)
+    }
+
+    #[test]
+    fn ending_a_pass_unlocks_even_if_a_descriptor_is_still_open() {
+        let fx = Fixture::new(true);
+        let lock = try_queue_lock(&fx.state_dir).unwrap().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
+        drop(inherited);
+    }
+
+    #[test]
+    fn another_queue_pass_cannot_dispatch_a_screened_request_during_the_scan() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        fx.write_pending("scan-race", &valid_request("scan-race", "Lantern Society"));
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            || {
+                // The request has passed screening, but there is no marker yet.
+                std::thread::scope(|s| {
+                    s.spawn(|| queue_pass(&fx, &sender, Ok(false), fresh_chats()))
+                        .join()
+                        .unwrap();
+                });
+                fresh_chats()
+            },
+        );
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+        assert_eq!(fx.done("scan-race").unwrap()["result"]["ok"], true);
+        assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pause_during_the_fresh_scan_leaves_queued_requests_pending() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("req-pause", &valid_request("req-pause", "Lantern Society"));
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            || {
+                state::set_paused(&fx.state_dir, true).unwrap();
+                fresh_chats()
+            },
+        );
+        assert!(path.exists());
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    fn attachment_request(id: &str) -> String {
+        format!(
+            r#"{{"schema":"kakao-send/v1","id":"{id}","chat":"Lantern Society","text":"see attached","attachment":"outbox/attachments/{id}.png"}}"#
+        )
+    }
+
+    /// An attachment-only queue never drives KakaoTalk: no guard, no scan,
+    /// no send, and the request is archived as failed.
+    #[test]
+    fn an_attachment_only_queue_makes_no_ui_call() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("only-att", &attachment_request("only-att"));
+
+        let calls = queue_pass(&fx, &sender, Ok(false), fresh_chats());
+
+        assert_eq!(calls, (0, 0), "guard and scan calls");
+        assert!(!path.exists());
+        let done = fx.done("only-att").unwrap();
+        assert_eq!(done["result"]["ok"], false);
+        assert!(done["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("attachments are not supported"));
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    /// In a mixed queue the attachment request fails as unsupported even
+    /// when the guard or the scan then fails; the text request stays
+    /// pending on a guard failure and fails rail 2 on a scan failure.
+    #[test]
+    fn a_mixed_queue_fails_the_attachment_request_whatever_the_ui_does() {
+        for guard_fails in [true, false] {
+            let fx = Fixture::new(true);
+            let sender = MockSender::new();
+            let attached = fx.write_pending("mix-att", &attachment_request("mix-att"));
+            let text = fx.write_pending("mix-txt", &valid_request("mix-txt", "Lantern Society"));
+            let guard = if guard_fails {
+                Err("missing main KakaoTalk window".to_string())
+            } else {
+                Ok(false)
+            };
+
+            let calls = queue_pass(&fx, &sender, guard, Err("no chat-list table".to_string()));
+
+            assert_eq!(
+                calls,
+                (1, u32::from(!guard_fails)),
+                "guard fails: {guard_fails}"
+            );
+            assert!(!attached.exists());
+            assert!(fx.done("mix-att").unwrap()["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("attachments are not supported"));
+            if guard_fails {
+                assert!(text.exists(), "the text request waits for a usable window");
+                assert!(fx.done("mix-txt").is_none());
+            } else {
+                let error = fx.done("mix-txt").unwrap()["result"]["error"].clone();
+                assert!(
+                    error.as_str().unwrap().contains("fresh chats scan failed"),
+                    "{error}"
+                );
+            }
+            assert!(sender.texts.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The driver's outcome is recorded in the marker before the final
+    /// write: when that write fails, the next pass archives the recorded
+    /// outcome (here a verified send, ok true) and sends nothing again.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_outcome_survives_a_failed_final_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("rec-1", &valid_request("rec-1", "Lantern Society"));
+        let done_dir = fx.sync_root.join("outbox/done");
+        fs::set_permissions(&done_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let outcome = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        fs::set_permissions(&done_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(&outcome, QueueOutcome::Failed(r) if r.contains("cannot archive")),
+            "{outcome:?}"
+        );
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+        let marker = marker_path(&fx.state_dir, "rec-1");
+        let recorded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(recorded["result"]["ok"], true);
+
+        settle_interrupted_sends(&fx.sync_root, &fx.state_dir);
+        let done = fx.done("rec-1").unwrap();
+        assert_eq!(done["result"]["ok"], true);
+        assert!(done["result"]["error"].is_null());
+        assert!(!path.exists() && !marker.exists());
+        assert_eq!(sender.texts.lock().unwrap().len(), 1, "never sent again");
+        let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("had finished (ok: true)"), "{log}");
+    }
+
+    /// The marker holds the message text: owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new(true);
+        let marker = marker_path(&fx.state_dir, "own-1");
+        write_marker(
+            &marker,
+            &serde_json::json!({"id": "own-1", "text": "private"}),
+            None,
+        )
+        .unwrap();
+        let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

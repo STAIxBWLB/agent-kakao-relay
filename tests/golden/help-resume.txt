@@ -1,0 +1,15 @@
+ maru-kakao-relay Help: resume
+
+▸ Usage
+  maru-kakao-relay resume
+
+▸ Description
+  Clears the pause flag. The daemon reads the change within a second.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay resume

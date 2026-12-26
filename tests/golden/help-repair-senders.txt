@@ -1,0 +1,21 @@
+ maru-kakao-relay Help: repair-senders
+
+▸ Usage
+  maru-kakao-relay repair-senders [--apply [--plan <id>]] [--root <dir>]
+  [--quarantine <dir>]
+
+▸ Description
+  Finds records whose sender is an unread count, and moves those that have a
+  corrected copy to a quarantine folder. Pause the relay before --apply.
+
+▸ Flags (7)
+  --apply                    Move the records (default: dry run)
+  --plan <id>                Move only if the plan is still this one
+  --root <dir>               Sync root (default: from the config)
+  --quarantine <dir>         New folder for the moved records
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  maru-kakao-relay repair-senders --root ~/bus

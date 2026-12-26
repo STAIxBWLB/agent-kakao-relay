@@ -1,0 +1,31 @@
+{
+  "chat": "Sample Project Group",
+  "fetched_at": "2026-09-11T09:20:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "frame": {"x": 24, "y": 400, "w": 760, "h": 64}, "items": [
+      {"role": "AXStaticText", "value": "Minsu Kim", "frame": {"x": 80, "y": 400, "w": 90, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 32, "y": 400, "w": 36, "h": 36}},
+      {"role": "AXTextArea", "value": "Sharing the agenda for today.", "frame": {"x": 80, "y": 420, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "9:05 AM", "help": "2026. 9. 11.", "frame": {"x": 330, "y": 450, "w": 60, "h": 14}}
+    ]},
+    {"index": 1, "frame": {"x": 24, "y": 470, "w": 760, "h": 48}, "items": [
+      {"role": "AXTextArea", "value": "Slides are in the drive folder.", "frame": {"x": 80, "y": 470, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "9:06 AM", "frame": {"x": 330, "y": 500, "w": 60, "h": 14}}
+    ]},
+    {"index": 2, "frame": {"x": 24, "y": 526, "w": 760, "h": 64}, "items": [
+      {"role": "AXStaticText", "value": "Jiyoung Park", "frame": {"x": 80, "y": 526, "w": 100, "h": 16}},
+      {"role": "AXImage", "description": "", "frame": {"x": 32, "y": 526, "w": 36, "h": 36}},
+      {"role": "AXTextArea", "value": "Lovely, taking a look now.", "frame": {"x": 80, "y": 546, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "9:10 AM", "frame": {"x": 330, "y": 576, "w": 60, "h": 14}}
+    ]},
+    {"index": 3, "frame": {"x": 24, "y": 596, "w": 760, "h": 48}, "items": [
+      {"role": "AXStaticText", "value": "9:12 AM", "frame": {"x": 452, "y": 626, "w": 60, "h": 14}},
+      {"role": "AXTextArea", "value": "Let's start at 10.", "frame": {"x": 520, "y": 596, "w": 240, "h": 40}}
+    ]},
+    {"index": 4, "frame": {"x": 24, "y": 652, "w": 760, "h": 48}, "items": [
+      {"role": "AXTextArea", "value": "Anchor was reset by the row above.", "frame": {"x": 80, "y": 652, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "9:15 AM", "frame": {"x": 330, "y": 682, "w": 60, "h": 14}}
+    ]}
+  ]
+}

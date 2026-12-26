@@ -1,0 +1,29 @@
+ maru-kakao-relay Status
+  running, heartbeat 12s ago, /Users/me/bus
+
+▸ Attention (8)
+  ✗  The relay cannot write to the sync root.
+    →  Check that this account can write to the sync root and that the disk has
+       free space, or set sync_root in the config to another folder
+  ✗  KakaoTalk is not ready: KakaoTalk shows its login form
+    →  Log in to KakaoTalk on this Mac
+  ✗  room-a: not read for 3 cycles in a row
+    →  See the detail in ~/.maru-kakao-relay/state/rooms-failing.json
+  ⚠  room-b: an error in the last cycle
+    →  maru-kakao-relay status --json
+  ⚠  room-b: the last read may miss older messages
+    →  Read them in KakaoTalk
+  ⚠  2 files wait for an answer in KakaoTalk.
+    →  Answer the save dialog in KakaoTalk
+  ⚠  1 file has not arrived after a Save press that timed out.
+    →  Answer the save dialog if KakaoTalk shows one; otherwise download the
+       file there by hand
+  ⚠  Last error, 5h10m ago: the driver timed out
+
+▸ Collection
+  State:       running
+  Last cycle:  finished 5h3m ago
+  Next run:    in 18h44m
+  Rooms:       0 read, 1 with news, 2 failed, 1 truncated
+  Files:       1 captured in the last cycle
+  Send:        disabled

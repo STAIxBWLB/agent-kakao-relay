@@ -1,0 +1,19 @@
+<ESC>[1;34m maru-kakao-relay Repair engines<ESC>[0m
+  <ESC>[90mdry run, nothing is moved<ESC>[0m
+
+<ESC>[1;35m▸ Summary<ESC>[0m
+  <ESC>[34mSync root:<ESC>[0m          /Users/me/bus/
+  <ESC>[34mCopies to move:<ESC>[0m     1
+  <ESC>[34mkmsg envelopes:<ESC>[0m     1
+  <ESC>[34mNative envelopes:<ESC>[0m   3
+  <ESC>[34mUnreadable (kept):<ESC>[0m  1
+
+<ESC>[1;35m▸ Records<ESC>[0m<ESC>[90m (1 to move, 1 to keep)<ESC>[0m
+  <ESC>[90m~ <ESC>[0m move  messages/room-a/2026-08-17/b.json (copy of
+     messages/room-a/2026-08-16/a.json, same time)
+  <ESC>[90m- <ESC>[0m keep  messages/room-a/2026-08-16/a.json (native copy)
+
+<ESC>[1;35m▸ Next step<ESC>[0m
+    <ESC>[36m→  maru-kakao-relay repair-engines --apply --plan 0123456789ab --root \<ESC>[0m
+       <ESC>[36m/Users/me/bus --quarantine \<ESC>[0m
+       <ESC>[36m/Users/me/bus/quarantine/repair-engines-2026-08-18T090000+0900<ESC>[0m
