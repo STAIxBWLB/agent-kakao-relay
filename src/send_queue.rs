@@ -27,7 +27,8 @@
 //! write; a marker left behind becomes, at the start of the next pass, the
 //! `done/` record of that outcome, or, with none recorded, a failed one
 //! saying the message may or may not have been sent. It is never sent
-//! again.
+//! again. Refusals also go through the private marker so a failed final
+//! write cannot turn a recorded refusal into a send on a later pass.
 //!
 //! Idempotency: a request id already present in `outbox/done/` is never
 //! re-sent. Malformed or unknown requests go to `done/` as failed — no
@@ -46,6 +47,9 @@ use crate::state;
 
 pub const MIN_FILE_AGE: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+// Malformed input can expand sixfold when escaped in a failure record.
+// Allow room for that and the result, but bound reads from both stores.
+const MAX_RECORD_BYTES: u64 = 8 * MAX_REQUEST_BYTES;
 
 struct QueueLock(File);
 
@@ -124,8 +128,7 @@ pub enum QueueOutcome {
     Sent,
     /// Validation or send failure, moved to done/ with ok=false.
     Failed(String),
-    /// The in-flight marker could not be written (not sent, left in
-    /// pending/), or an interrupted send could not be settled yet.
+    /// Storage needs attention. Keep the request pending for recovery.
     Deferred(String),
 }
 
@@ -145,20 +148,42 @@ fn marker_path(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join("send-inflight").join(format!("{id}.json"))
 }
 
-/// Write the marker, owner-only (it holds the message text): the request
-/// before the driver runs, and the request with the driver's outcome as
-/// `result` once it returned, which is the final `done/` record itself.
-fn write_marker(
-    marker: &Path,
-    request: &serde_json::Value,
-    result: Option<&SendResult>,
-) -> Result<(), String> {
-    let mut record = request.clone();
-    if let Some(result) = result {
-        record["result"] = serde_json::to_value(result).unwrap_or_default();
-    }
-    let json = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
+/// The screened request has no result until the driver returns.
+fn write_marker(marker: &Path, request: &serde_json::Value) -> Result<(), String> {
+    let json = serde_json::to_vec(request).map_err(|err| err.to_string())?;
     crate::atomic_file::write_atomic_private(marker, &json)
+}
+
+/// An inaccessible path is not evidence that a request is new.
+fn record_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(format!("{} is not a regular file", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("cannot inspect {}: {err}", path.display())),
+    }
+}
+
+fn read_record(path: &Path) -> Result<serde_json::Value, String> {
+    let bytes = read_bounded(path, MAX_RECORD_BYTES).map_err(|err| match err {
+        QueueReadError::TooLarge => format!(
+            "queue record exceeds {MAX_RECORD_BYTES} bytes in {}",
+            path.display()
+        ),
+        QueueReadError::UnsafeOrUnreadable(err) => format!("cannot read {}: {err}", path.display()),
+    })?;
+    serde_json::from_slice(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| format!("invalid queue record in {}", path.display()))
+}
+
+fn has_final_record(path: &Path) -> Result<bool, String> {
+    if !record_exists(path)? {
+        return Ok(false);
+    }
+    recorded_result(&read_record(path)?["result"], path)?;
+    Ok(true)
 }
 
 /// What settling a marker found.
@@ -166,10 +191,50 @@ fn write_marker(
 enum Settled {
     /// A final `done/` record was already there.
     AlreadyFinal,
-    /// The driver had returned: its recorded outcome is the final record.
+    /// A driver outcome or a refusal was recorded before publication.
     Recorded { ok: bool, error: Option<String> },
     /// No outcome recorded: archived as failed, stopped mid-send.
     Stopped,
+}
+
+/// Both stores hold the same receipt. A missing error differs from the
+/// explicit null that the relay writes for a successful send.
+fn recorded_result(result: &serde_json::Value, path: &Path) -> Result<Settled, String> {
+    let invalid = || format!("invalid final result in {}", path.display());
+    let ok = result["ok"].as_bool().ok_or_else(invalid)?;
+    let error = match (ok, result.get("error")) {
+        (true, Some(serde_json::Value::Null)) => None,
+        (false, Some(serde_json::Value::String(s))) if !s.trim().is_empty() => Some(s.clone()),
+        _ => return Err(invalid()),
+    };
+    if !result["sent_at"]
+        .as_str()
+        .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+    {
+        return Err(invalid());
+    }
+    Ok(Settled::Recorded { ok, error })
+}
+
+fn recover_marker(marker: &Path, id: &str) -> Result<(serde_json::Value, Settled), String> {
+    let mut record = read_record(marker)?;
+    let outcome = if let Some(result) = record.get("result") {
+        recorded_result(result, marker)?
+    } else {
+        // Only a screened request can be an unfinished send. Refusals
+        // can have malformed input, but always carry a recorded result.
+        validate_schema(&record)?;
+        if record["id"] != id || record["text"].as_str().is_none_or(|t| t.trim().is_empty()) {
+            return Err(format!("invalid in-flight request in {}", marker.display()));
+        }
+        record["result"] = serde_json::json!(SendResult {
+            ok: false,
+            error: Some(STOPPED_MID_SEND.to_string()),
+            sent_at: state::now_kst_string(),
+        });
+        Settled::Stopped
+    };
+    Ok((record, outcome))
 }
 
 /// Settle the send a marker records, which a relay stop (or a failed final
@@ -183,31 +248,22 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let done_path = sync_root.join("outbox/done").join(format!("{id}.json"));
-    let settled = if done_path.exists() {
+    let settled = if has_final_record(&done_path)? {
         Settled::AlreadyFinal
     } else {
-        let mut record: serde_json::Value = fs::read_to_string(marker)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| serde_json::json!({ "id": id }));
-        let recorded = record
-            .get("result")
-            .and_then(|result| Some((result.get("ok")?.as_bool()?, result)))
-            .map(|(ok, result)| Settled::Recorded {
-                ok,
-                error: result["error"].as_str().map(str::to_string),
-            });
-        if recorded.is_none() {
-            record["result"] = serde_json::to_value(SendResult {
-                ok: false,
-                error: Some(STOPPED_MID_SEND.to_string()),
-                sent_at: state::now_kst_string(),
-            })
-            .unwrap_or_default();
-        }
-        let json = serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string());
-        crate::atomic_file::write_atomic(&done_path, json.as_bytes())?;
-        recorded.unwrap_or(Settled::Stopped)
+        let uncertain = |err: String| {
+            format!("{err}. Delivery is uncertain. Check the chat before submitting again")
+        };
+        let (record, outcome) = recover_marker(marker, &id).map_err(uncertain)?;
+        let json = serde_json::to_vec(&record).map_err(|err| err.to_string())?;
+        crate::atomic_file::write_atomic(&done_path, &json).map_err(|err| match outcome {
+            Settled::Recorded { ok: false, .. } => {
+                format!("cannot archive recorded failure: {err}")
+            }
+            Settled::Recorded { ok: true, .. } => format!("cannot archive recorded success: {err}"),
+            _ => uncertain(err),
+        })?;
+        outcome
     };
     let _ = fs::remove_file(sync_root.join("outbox/pending").join(format!("{id}.json")));
     match fs::remove_file(marker) {
@@ -247,7 +303,7 @@ fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
             Ok(Settled::AlreadyFinal) => {
                 format!("send queue: {name} had its result already; in-flight marker removed")
             }
-            Err(err) => format!("send queue: cannot settle the interrupted send {name}: {err}"),
+            Err(err) => format!("send queue: cannot recover {name}: {err}. Check queue storage"),
         };
         state::log_line(state_dir, &line);
     }
@@ -349,6 +405,13 @@ fn log_outcome(state_dir: &Path, path: &Path, outcome: &QueueOutcome) {
         QueueOutcome::Failed(reason) => state::log_line(
             state_dir,
             &format!("send queue: failed {}: {reason}", display_name(path)),
+        ),
+        QueueOutcome::Deferred(reason) => state::log_line(
+            state_dir,
+            &format!(
+                "send queue: deferred {}: {reason}. Check queue storage before resuming",
+                display_name(path)
+            ),
         ),
         _ => {}
     }
@@ -464,21 +527,19 @@ fn screen_one(
     let marker = marker_path(state_dir, &stem);
 
     // Idempotency: an id that already landed in done/ is never re-sent.
-    if done_path.exists() {
+    if has_final_record(&done_path).map_err(QueueOutcome::Deferred)? {
         let _ = fs::remove_file(pending_path);
         let _ = fs::remove_file(&marker);
         return Err(QueueOutcome::AlreadyDone);
     }
-    // Nor is one with an in-flight marker: its send was attempted.
-    if marker.exists() {
+    // A marker means the request was refused or a send was attempted.
+    if record_exists(&marker).map_err(QueueOutcome::Deferred)? {
         return Err(match settle_interrupted(sync_root, &marker) {
             Ok(Settled::AlreadyFinal) => QueueOutcome::AlreadyDone,
             Ok(Settled::Recorded { ok: true, .. }) => QueueOutcome::Sent,
             Ok(Settled::Recorded { error, .. }) => QueueOutcome::Failed(error.unwrap_or_default()),
             Ok(Settled::Stopped) => QueueOutcome::Failed(STOPPED_MID_SEND.to_string()),
-            Err(err) => QueueOutcome::Deferred(format!(
-                "cannot settle the interrupted send: {err}; not sent"
-            )),
+            Err(err) => QueueOutcome::Deferred(format!("cannot recover queue record: {err}")),
         });
     }
 
@@ -490,11 +551,18 @@ fn screen_one(
     }
 
     let fail = |request: serde_json::Value, reason: String| {
-        fail_and_archive(state_dir, pending_path, &done_path, request, reason)
+        fail_and_archive(
+            state_dir,
+            pending_path,
+            &done_path,
+            &marker,
+            request,
+            reason,
+        )
     };
-    let raw = match read_request(pending_path) {
+    let raw = match read_bounded(pending_path, MAX_REQUEST_BYTES) {
         Ok(raw) => raw,
-        Err(PendingReadError::TooLarge) => {
+        Err(QueueReadError::TooLarge) => {
             return Err(fail(
                 serde_json::json!({"rejected": "request exceeds maximum size"}),
                 format!(
@@ -502,7 +570,7 @@ fn screen_one(
                 ),
             ));
         }
-        Err(PendingReadError::UnsafeOrUnreadable(error)) => {
+        Err(QueueReadError::UnsafeOrUnreadable(error)) => {
             return Err(fail(
                 serde_json::json!({"unreadable": true}),
                 format!("cannot safely read request: {error}"),
@@ -564,33 +632,33 @@ fn screen_one(
     })
 }
 
-enum PendingReadError {
+enum QueueReadError {
     TooLarge,
     UnsafeOrUnreadable(String),
 }
 
-fn read_request(path: &Path) -> Result<Vec<u8>, PendingReadError> {
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, QueueReadError> {
     let file = crate::atomic_file::open_regular(path)
-        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
+        .map_err(|error| QueueReadError::UnsafeOrUnreadable(error.to_string()))?;
     let metadata = file
         .metadata()
-        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
-    if metadata.len() > MAX_REQUEST_BYTES {
-        return Err(PendingReadError::TooLarge);
+        .map_err(|error| QueueReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if metadata.len() > limit {
+        return Err(QueueReadError::TooLarge);
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_REQUEST_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| PendingReadError::UnsafeOrUnreadable(error.to_string()))?;
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(PendingReadError::TooLarge);
+        .map_err(|error| QueueReadError::UnsafeOrUnreadable(error.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(QueueReadError::TooLarge);
     }
     Ok(bytes)
 }
 
 /// The dashboard can inspect a pending request before the queue screens it.
 pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
-    read_request(path)
+    read_bounded(path, MAX_REQUEST_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_else(|| serde_json::json!({"unparsed": true}))
@@ -629,13 +697,20 @@ fn send_one(
         },
     };
     if let Err(reason) = resolved {
-        return fail_and_archive(state_dir, pending_path, &done_path, request, reason);
+        return fail_and_archive(
+            state_dir,
+            pending_path,
+            &done_path,
+            &marker,
+            request,
+            reason,
+        );
     }
 
     // Never retried: the in-flight marker goes down before the
     // driver runs, so a relay that stops mid-send settles it on its next
     // pass and never sends this id again. Without it, no send.
-    if let Err(err) = write_marker(&marker, &request, None) {
+    if let Err(err) = write_marker(&marker, &request) {
         let reason = format!(
             "cannot write the in-flight marker {}: {err}; not sent, left pending",
             marker.display()
@@ -660,30 +735,22 @@ fn send_one(
             sent_at: state::now_kst_string(),
         },
     };
-    // The driver's outcome goes into the marker first: if the final write
-    // fails or the relay stops before it, the next pass archives this
-    // outcome rather than "stopped mid-send".
-    if let Err(err) = write_marker(&marker, &request, Some(&result)) {
-        state::log_line(
-            state_dir,
-            &format!(
-                "send queue: {}: cannot record the send's outcome in its marker: {err}",
-                display_name(pending_path)
-            ),
-        );
-    }
-    let outcome = archive(state_dir, pending_path, &done_path, request, result);
-    // With the final record down the marker goes; without it the marker
-    // stays, and the next pass archives the outcome it holds.
-    if done_path.exists() {
-        let _ = fs::remove_file(&marker);
-    }
-    outcome
+    archive(
+        state_dir,
+        pending_path,
+        &done_path,
+        &marker,
+        request,
+        result,
+    )
 }
 
 fn validate_schema(request: &serde_json::Value) -> Result<(), String> {
     if request.get("schema").and_then(|s| s.as_str()) != Some("kakao-send/v1") {
         return Err("schema is not kakao-send/v1".to_string());
+    }
+    if request.get("result").is_some() {
+        return Err("only the relay can add a result; check the original send before submitting a new request".to_string());
     }
     if request
         .get("id")
@@ -702,26 +769,13 @@ fn validate_schema(request: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Write done/<id>.json: the request with `result` appended.
-fn write_done(
-    done_path: &Path,
-    request: &serde_json::Value,
-    result: &SendResult,
-) -> Result<(), String> {
-    let mut record = match request {
-        serde_json::Value::Object(_) => request.clone(),
-        _ => serde_json::json!({"request": request}),
-    };
-    record["result"] = serde_json::to_value(result).unwrap_or_default();
-    let json = serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string());
-    crate::atomic_file::write_atomic(done_path, json.as_bytes())
-}
-
-/// Write done/<id>.json with the result appended and remove the pending file.
+/// Record the same outcome locally and on the bus. Both paths are keyed
+/// by the pending filename, including when the request id is missing or wrong.
 fn archive(
     state_dir: &Path,
     pending_path: &Path,
     done_path: &Path,
+    marker: &Path,
     request: serde_json::Value,
     result: SendResult,
 ) -> QueueOutcome {
@@ -730,18 +784,32 @@ fn archive(
     } else {
         QueueOutcome::Failed(result.error.clone().unwrap_or_default())
     };
-    if let Err(err) = write_done(done_path, &request, &result) {
-        // Losing the done record risks a re-send; keep the pending file and
-        // report the failure so the next pass retries the archive (after a
-        // send, the next pass finds the in-flight marker instead and settles
-        // the send as cut off, unsent).
+    let mut record = match request {
+        serde_json::Value::Object(_) => request,
+        _ => serde_json::json!({"request": request}),
+    };
+    record["result"] = serde_json::json!(result);
+    let json = match serde_json::to_vec(&record) {
+        Ok(json) => json,
+        Err(err) => return QueueOutcome::Deferred(format!("cannot encode result: {err}")),
+    };
+    let saved = crate::atomic_file::write_atomic_private(marker, &json);
+    if let Err(err) = &saved {
         state::log_line(
             state_dir,
-            &format!("cannot write {}: {err}", done_path.display()),
+            &format!("cannot record queue result in {}: {err}", marker.display()),
         );
+    }
+    if let Err(err) = crate::atomic_file::write_atomic(done_path, &json) {
+        if saved.is_err() {
+            return QueueOutcome::Deferred(format!(
+                "cannot record or archive result: {err}; pause the relay and check the pending request"
+            ));
+        }
         return QueueOutcome::Failed(format!("cannot archive result: {err}"));
     }
     let _ = fs::remove_file(pending_path);
+    let _ = fs::remove_file(marker);
     outcome
 }
 
@@ -749,6 +817,7 @@ fn fail_and_archive(
     state_dir: &Path,
     pending_path: &Path,
     done_path: &Path,
+    marker: &Path,
     request: serde_json::Value,
     reason: String,
 ) -> QueueOutcome {
@@ -756,6 +825,7 @@ fn fail_and_archive(
         state_dir,
         pending_path,
         done_path,
+        marker,
         request,
         SendResult {
             ok: false,
@@ -1166,7 +1236,7 @@ mod tests {
         // Pre-existing done record for the same id.
         fs::write(
             fx.sync_root.join("outbox/done/req-7.json"),
-            r#"{"schema":"kakao-send/v1","id":"req-7","result":{"ok":true}}"#,
+            r#"{"schema":"kakao-send/v1","id":"req-7","result":{"ok":true,"error":null,"sent_at":"2026-03-15T10:00:00+09:00"}}"#,
         )
         .unwrap();
         let path = fx.write_pending("req-7", &valid_request("req-7", "Lantern Society"));
@@ -1548,10 +1618,9 @@ esac
 
         assert_eq!(outcome, QueueOutcome::Sent);
         let (seen_marker, done_during_send) = sender.seen.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            seen_marker.expect("a marker before the send")["id"],
-            "fly-1"
-        );
+        let initial = seen_marker.expect("a marker before the send");
+        assert_eq!(initial["id"], "fly-1");
+        assert!(initial.get("result").is_none());
         assert!(
             !done_during_send,
             "done/ holds no record while the send runs"
@@ -1699,7 +1768,7 @@ esac
         let fx = Fixture::new(true);
         fs::write(
             fx.sync_root.join("outbox/done/fly-4.json"),
-            r#"{"id":"fly-4","result":{"ok":true,"error":null,"sent_at":"x"}}"#,
+            r#"{"id":"fly-4","result":{"ok":true,"error":null,"sent_at":"2026-03-15T10:00:00+09:00"}}"#,
         )
         .unwrap();
         let marker = marker_path(&fx.state_dir, "fly-4");
@@ -1832,6 +1901,232 @@ esac
             },
         );
         (guards, scans)
+    }
+
+    #[test]
+    fn pending_results_are_refused_before_any_ui_work() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        for (id, result) in [
+            ("claimed", serde_json::json!({"ok": true})),
+            ("empty", serde_json::Value::Null),
+        ] {
+            let mut request: serde_json::Value =
+                serde_json::from_str(&valid_request(id, "Lantern Society")).unwrap();
+            request["result"] = result;
+            fx.write_pending(id, &request.to_string());
+        }
+        let calls = queue_pass(&fx, &sender, Ok(false), fresh_chats());
+        assert_eq!(sender.texts.lock().unwrap().len(), 0);
+        assert_eq!(calls, (0, 0));
+        for id in ["claimed", "empty"] {
+            let done = fx.done(id).unwrap();
+            assert_eq!(done["result"]["ok"], false);
+            assert!(done["result"]["error"].as_str().unwrap().contains("result"));
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refusals_survive_an_archive_outage_and_changed_eligibility() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let done = fx.sync_root.join("outbox/done");
+        fs::set_permissions(&done, fs::Permissions::from_mode(0o555)).unwrap();
+        fx.write_pending("ambiguous", &valid_request("ambiguous", "Lantern Society"));
+        fx.write_pending("denied", &valid_request("denied", "Book Swap"));
+        fx.write_pending("copy", &valid_request("other", "Lantern Society"));
+        fx.write_pending("array", "[1]");
+        let scan = Ok(vec![("Lantern Society".into(), true)]);
+        let calls = queue_pass(&fx, &sender, Ok(false), scan);
+        let retry = queue_pass(&fx, &sender, Ok(false), fresh_chats());
+        fs::set_permissions(&done, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(calls, (1, 1));
+        assert_eq!(retry, (0, 0));
+        let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("recorded failure") && !log.contains("Delivery is uncertain"));
+        assert_eq!(pending_files(&fx.sync_root).len(), 4);
+
+        // A new pass could send both requests if it evaluated them again.
+        fx.config.chats.push(crate::config::ChatConfig {
+            name: "Book Swap".into(),
+            ..fx.config.chats[0].clone()
+        });
+        for _ in 0..2 {
+            let calls = queue_pass(&fx, &sender, Ok(false), fresh_chats());
+            assert_eq!(sender.texts.lock().unwrap().len(), 0);
+            assert_eq!(calls, (0, 0));
+        }
+        for (id, reason) in [
+            ("ambiguous", "ambiguous in the fresh"),
+            ("denied", "send_allowed"),
+            ("copy", "does not match"),
+            ("array", "schema"),
+        ] {
+            let done = fx.done(id).unwrap();
+            assert_eq!(done["result"]["ok"], false);
+            assert!(done["result"]["error"].as_str().unwrap().contains(reason));
+            assert!(!marker_path(&fx.state_dir, id).exists());
+        }
+        assert_eq!(fx.done("array").unwrap()["request"], serde_json::json!([1]));
+        assert!(fx.done("other").is_none());
+        assert!(pending_files(&fx.sync_root).is_empty());
+    }
+
+    #[test]
+    fn partial_receipts_preserve_pending_and_recovery_files() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let request = valid_request("receipt", "Lantern Society");
+        let pending = fx.write_pending("receipt", &request);
+        let marker = marker_path(&fx.state_dir, "receipt");
+        let done = fx.sync_root.join("outbox/done/receipt.json");
+        let at = "2026-03-15T10:00:00+09:00";
+        for result in [
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"ok": false, "error": "refused"}),
+            serde_json::json!({"ok": true, "sent_at": at}),
+            serde_json::json!({"ok": true, "error": null, "sent_at": 1}),
+            serde_json::json!({"ok": true, "error": null, "sent_at": "invalid"}),
+            serde_json::json!({"ok": true, "error": "refused", "sent_at": at}),
+            serde_json::json!({"ok": false, "error": null, "sent_at": at}),
+            serde_json::json!({"ok": false, "error": 42, "sent_at": at}),
+            serde_json::json!({"ok": "yes", "error": null, "sent_at": at}),
+        ] {
+            let receipt = serde_json::json!({"id": "receipt", "result": result}).to_string();
+            fs::write(&done, &receipt).unwrap();
+            for with_marker in [false, true] {
+                if with_marker {
+                    crate::atomic_file::write_atomic_private(&marker, request.as_bytes()).unwrap();
+                }
+                assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+                assert_eq!(fs::read_to_string(&pending).unwrap(), request);
+                assert_eq!(fs::read_to_string(&done).unwrap(), receipt);
+                if with_marker {
+                    assert_eq!(fs::read_to_string(&marker).unwrap(), request);
+                }
+            }
+            fs::remove_file(&done).unwrap();
+            crate::atomic_file::write_atomic_private(&marker, receipt.as_bytes()).unwrap();
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(fs::read_to_string(&pending).unwrap(), request);
+            assert_eq!(fs::read_to_string(&marker).unwrap(), receipt);
+            assert!(!done.exists());
+            fs::remove_file(&marker).unwrap();
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_receipts_are_deferred_even_if_the_json_is_valid() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let req = fx.write_pending("large", &valid_request("large", "Lantern Society"));
+        let done = fx.sync_root.join("outbox/done/large.json");
+        let marker = marker_path(&fx.state_dir, "large");
+        let mut record =
+            br#"{"result":{"ok":true,"error":null,"sent_at":"2026-03-15T10:00:00+09:00"}}"#
+                .to_vec();
+        record.resize(8 * 1024 * 1024 + 1, b' ');
+        for file in [&done, &marker] {
+            crate::atomic_file::write_atomic_private(file, &record).unwrap();
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert!(req.exists() && file.exists());
+            fs::remove_file(file).unwrap();
+            assert!(!done.exists());
+        }
+        // The same receipt at the limit is valid and clears the stale copy.
+        record.pop();
+        fs::write(&done, &record).unwrap();
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        assert!(!req.exists() && done.exists());
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unusable_final_record_blocks_dispatch_without_consuming_the_request() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("blocked", &valid_request("blocked", "Lantern Society"));
+        let done = fx.sync_root.join("outbox/done/blocked.json");
+        let check = || {
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert!(path.exists());
+        };
+        fs::create_dir(&done).unwrap();
+        check();
+        fs::remove_dir(&done).unwrap();
+        fs::write(&done, "{}").unwrap();
+        check();
+        fs::remove_file(&done).unwrap();
+        let marker = marker_path(&fx.state_dir, "blocked");
+        for invalid in [
+            b"[]".as_slice(),
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A","text":"hi","result":null}"#,
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A","text":"hi","result":{"ok":"yes"}}"#,
+            b"{}",
+            br#"{"schema":"kakao-send/v1","id":"other","chat":"A","text":"hello"}"#,
+            br#"{"schema":"kakao-send/v1","id":"blocked","chat":"A"}"#,
+        ] {
+            crate::atomic_file::write_atomic_private(&marker, invalid).unwrap();
+            check();
+            assert_eq!(fs::read(&marker).unwrap(), invalid);
+            assert!(!done.exists());
+        }
+        #[cfg(unix)]
+        {
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(&path, &marker).unwrap();
+            check();
+            assert!(marker.is_symlink());
+            assert!(!done.exists());
+        }
+        let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("Delivery is uncertain") && !log.contains("not sent"));
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_can_still_be_archived_when_private_storage_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("restricted", &valid_request("restricted", "Book Swap"));
+        let markers = fx.state_dir.join("send-inflight");
+        let done = fx.sync_root.join("outbox/done");
+        fs::create_dir_all(&markers).unwrap();
+        for dir in [&markers, &done] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let attempt = || {
+            process_one(
+                &fx.config,
+                &fx.sync_root,
+                &path,
+                &fresh_chats(),
+                &sender,
+                &fx.state_dir,
+                future_now(),
+            )
+        };
+        let both_blocked = attempt();
+        fs::set_permissions(&done, fs::Permissions::from_mode(0o755)).unwrap();
+        let pending = path.exists();
+        let fallback = attempt();
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(pending);
+        assert!(
+            matches!(both_blocked, QueueOutcome::Deferred(reason) if reason.contains("pending"))
+        );
+        assert!(
+            matches!(fallback, QueueOutcome::Failed(reason) if reason.contains("send_allowed"))
+        );
+        assert_eq!(fx.done("restricted").unwrap()["result"]["ok"], false);
+        assert!(!path.exists());
+        assert!(sender.texts.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2013,7 +2308,6 @@ esac
         write_marker(
             &marker,
             &serde_json::json!({"id": "own-1", "text": "private"}),
-            None,
         )
         .unwrap();
         let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
