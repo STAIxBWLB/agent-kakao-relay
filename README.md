@@ -231,6 +231,10 @@ The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": t
 
 Use regular JSON files up to 1 MiB each. The relay rejects larger requests without copying the body to the failure record. Only one relay process sharing the same local state directory can process the queue at a time. Use a single sending Mac for each synced outbox.
 
+Leave `result` out of requests. The relay rejects it even when it is `null`. If the relay records a refusal locally but cannot write to `done/`, it restores the refusal on a later pass without sending. If both locations are unwritable, no refusal can be saved. Pause the relay and inspect the pending request before restoring access. A later pass can evaluate it again.
+
+A final result needs a boolean `ok`, an RFC 3339 timestamp in `sent_at` and an explicit `error` (null on success, a nonempty reason on failure). If a receipt is incomplete or a receipt or recovery marker exceeds 8 MiB, the request stays pending. Check the saved result and the chat before submitting another request.
+
 Anyone who can write to that folder can send in your name to the allowed rooms. Keep it off if you do not need it.
 
 ## Troubleshooting
