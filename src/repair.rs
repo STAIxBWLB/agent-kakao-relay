@@ -36,7 +36,7 @@
 //! distinct messages. Review the dry-run per-room counts before `--apply`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,8 @@ pub struct RepairPlan {
     pub stats: RepairStats,
     /// Root the relative paths in `quarantine` are relative to.
     pub messages_root: PathBuf,
+    /// Only keepers in groups that will lose at least one copy.
+    required_keepers: Vec<PathBuf>,
     digests: Digests,
 }
 
@@ -137,6 +139,7 @@ pub fn plan(messages_root: &Path) -> Result<RepairPlan, Refusal> {
     }
 
     let mut quarantine = Vec::new();
+    let mut required_keepers = Vec::new();
     let mut ambiguous_groups = 0;
 
     for (key, mut candidates) in groups {
@@ -180,9 +183,13 @@ pub fn plan(messages_root: &Path) -> Result<RepairPlan, Refusal> {
                 .then_with(|| a.path.cmp(&b.path))
         });
         let keep_flags = select_keepers(&candidates, keep_count);
+        let affected = keep_flags.contains(&false);
         for (i, candidate) in candidates.into_iter().enumerate() {
             let entry = per_room.entry(key.slug.clone()).or_default();
             if keep_flags[i] {
+                if affected {
+                    required_keepers.push(candidate.path.clone());
+                }
                 keep.push(candidate.path);
                 entry.0 += 1;
             } else {
@@ -206,6 +213,7 @@ pub fn plan(messages_root: &Path) -> Result<RepairPlan, Refusal> {
         skipped,
         stats,
         messages_root: messages_root.to_path_buf(),
+        required_keepers,
         digests,
     })
 }
@@ -400,8 +408,8 @@ impl Failure {
     }
 }
 
-/// A short id of what a plan moves, for the command a dry run prints: apply
-/// refuses when a new scan of the store would move anything else.
+/// A dry-run id covers both the records to move and the survivor evidence
+/// for those moves. A fresh scan must agree before apply can proceed.
 pub fn plan_id(moves: &[Vec<u8>]) -> String {
     let mut moves: Vec<&Vec<u8>> = moves.iter().collect();
     moves.sort();
@@ -418,7 +426,9 @@ pub fn plan_id(moves: &[Vec<u8>]) -> String {
 /// folder and the digest of the content the plan was made from, so an
 /// envelope edited in place is not the one that was reviewed.
 pub fn message_moves(plan: &RepairPlan) -> Vec<Vec<u8>> {
-    let entry = |path: &PathBuf| plan.digests.entry(path, &plan.messages_root);
+    let entry = plan
+        .digests
+        .move_entry(&plan.messages_root, &plan.required_keepers);
     plan.quarantine.iter().map(entry).collect()
 }
 
@@ -427,8 +437,11 @@ pub fn sender_moves(plan: &SenderRepairPlan) -> Vec<Vec<u8>> {
     let lines: Vec<&str> = plan.manifest.split_inclusive('\n').collect();
     let envelopes = plan.envelopes.iter().filter(|record| record.2);
     let manifest = plan.manifest_lines.iter().filter(|line| line.2);
+    let entry = plan
+        .digests
+        .move_entry(&plan.sync_root, &plan.required_keepers);
     envelopes
-        .map(|envelope| plan.digests.entry(&envelope.0, &plan.sync_root))
+        .map(|envelope| entry(&envelope.0))
         .chain(
             manifest.map(|line| format!("{MANIFEST}\0{}\0{}", line.0, lines[line.0]).into_bytes()),
         )
@@ -462,10 +475,32 @@ impl Digests {
         [path.as_os_str().as_bytes(), b"\0", content.as_bytes()].concat()
     }
 
+    /// Bind the affected keepers to the dry run without counting them as
+    /// moves. Compute their order-independent id once per scan.
+    fn move_entry<'a>(
+        &'a self,
+        root: &'a Path,
+        keepers: &[PathBuf],
+    ) -> impl Fn(&PathBuf) -> Vec<u8> + 'a {
+        let kept = plan_id(
+            &keepers
+                .iter()
+                .map(|p| self.entry(p, root))
+                .collect::<Vec<_>>(),
+        );
+        move |path| {
+            let mut entry = self.entry(path, root);
+            entry.extend_from_slice(kept.as_bytes());
+            entry
+        }
+    }
+
     /// Fails unless `file` holds what `listed` held when the plan was made.
     fn check(&self, listed: &Path, file: &Path) -> Result<(), String> {
-        let now =
-            std::fs::read(file).map_err(|err| format!("cannot read {}: {err}", shown(file)))?;
+        let mut now = Vec::new();
+        crate::atomic_file::open_regular(file)
+            .and_then(|mut f| f.read_to_end(&mut now))
+            .map_err(|err| format!("cannot read {}: {err}", shown(file)))?;
         if self.0.get(listed) == Some(&digest(&now)) {
             return Ok(());
         }
@@ -489,8 +524,14 @@ fn digest(raw: &[u8]) -> String {
 /// Execute a plan: move every quarantined file under `quarantine_dir`,
 /// preserving its path relative to the messages root, and write the report.
 pub fn apply(plan: &RepairPlan, quarantine_dir: &Path) -> Result<(), Failure> {
+    if plan.quarantine.is_empty() {
+        return Ok(());
+    }
     let report_path = quarantine_dir.join("repair-report.json");
-    plan.digests.check_all(&plan.quarantine)?;
+    // Older repairs can ignore the store lock. Check every affected group
+    // before moving anything, including the copies that must stay put.
+    plan.digests
+        .check_all(plan.quarantine.iter().chain(&plan.required_keepers))?;
     create_quarantine(quarantine_dir)?;
     move_into_quarantine(
         &plan.messages_root,
@@ -634,6 +675,23 @@ pub struct Refusal {
     pub step: Option<String>,
 }
 
+/// All three commands share the sync root, even when invoked via an alias
+/// or for a media-only store. Lock its directory without creating a file.
+pub fn lock_store(root: &Path) -> Result<std::fs::File, Refusal> {
+    let dir = std::fs::File::open(root).map_err(|err| unknown_type(root, &err))?;
+    dir.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => Refusal {
+            why: format!("another repair is running in {}", shown(root)),
+            step: Some("Wait for that repair to finish, then dry-run again".into()),
+        },
+        std::fs::TryLockError::Error(err) => Refusal {
+            why: format!("cannot lock {} for repair: {err}", shown(root)),
+            step: Some("Check that the store supports file locking".into()),
+        },
+    })?;
+    Ok(dir)
+}
+
 /// Where a plan moves and writes. A volume can be mounted at any folder of the
 /// store, so each record's own folder counts, not the root.
 #[derive(Default)]
@@ -769,6 +827,8 @@ pub struct SenderRepairPlan {
     /// The manifest exactly as read. `apply_senders` rewrites it only while
     /// it still reads the same (the relay appends to it concurrently).
     manifest: String,
+    /// Corrected envelopes that justify removing unread-prefixed copies.
+    required_keepers: Vec<PathBuf>,
     digests: Digests,
 }
 
@@ -792,7 +852,7 @@ fn unread_label(sender: &str) -> Option<String> {
 /// row), so room, name and size alone decide. Envelopes never carried a bare count:
 /// the native reader always refused it as an author.
 pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
-    let mut clean = HashSet::new();
+    let mut clean = HashMap::<_, Vec<_>>::new();
     let mut bad = Vec::new();
     let mut unreadable = 0;
     let mut digests = Digests::default();
@@ -821,15 +881,25 @@ pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
             Some(label) => bad.push((path, sender.to_string(), (slug, text, date, label))),
             None => {
                 if let Some(hhmm) = message["sent_at"].as_str().and_then(|at| at.get(11..16)) {
-                    clean.insert((slug, text, date, hhmm.to_string()));
+                    clean
+                        .entry((slug, text, date, hhmm.to_string()))
+                        .or_default()
+                        .push(path);
                 }
             }
         }
     }
+    let mut required_keepers = Vec::new();
     let mut envelopes: Vec<(PathBuf, String, bool)> = bad
         .into_iter()
         .map(|(path, sender, key)| {
-            let corrected = clean.contains(&key);
+            // Keep the key for further matches but check each path only once.
+            let corrected = if let Some(paths) = clean.get_mut(&key) {
+                required_keepers.append(paths);
+                true
+            } else {
+                false
+            };
             (path, sender, corrected)
         })
         .collect();
@@ -902,6 +972,7 @@ pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
         manifest_lines,
         unreadable,
         manifest,
+        required_keepers,
         digests,
     })
 }
@@ -932,8 +1003,9 @@ pub fn apply_senders(plan: &SenderRepairPlan, quarantine_dir: &Path) -> Result<(
     } else {
         Some(crate::files::lock_manifest(&plan.sync_root)?)
     };
+    let listed = plan.envelopes.iter().map(|envelope| &envelope.0);
     plan.digests
-        .check_all(plan.envelopes.iter().map(|envelope| &envelope.0))?;
+        .check_all(listed.chain(&plan.required_keepers))?;
     if !drop.is_empty() {
         let (mut kept, mut removed) = (String::new(), String::new());
         for (index, line) in plan.manifest.split_inclusive('\n').enumerate() {
@@ -1552,7 +1624,9 @@ mod tests {
         assert!(plan.skipped.is_empty());
         assert_eq!(plan.stats.kept, 2);
         assert_eq!(plan.stats.per_room["room-a"], (2, 0));
-        apply(&plan, &tmp.path().join("quarantine")).unwrap();
+        let dir = tmp.path().join("quarantine");
+        apply(&plan, &dir).unwrap();
+        assert!(!dir.exists());
         assert!(plan.keep.iter().all(|path| path.is_file()));
     }
 
@@ -1585,6 +1659,95 @@ mod tests {
         let plan = plan(&root).unwrap();
         assert!(plan.quarantine.is_empty());
         assert_eq!(plan.keep.len(), 2);
+    }
+
+    #[test]
+    fn message_repair_checks_all_affected_keepers_before_the_first_move() {
+        for change in ["moved", "edited", "link"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("messages");
+            let dir = tmp.path().join("quarantine");
+            for room in ["garden", "paper"] {
+                for day in ["2026-08-16", "2026-08-17"] {
+                    write_envelope(
+                        &root,
+                        room,
+                        day,
+                        "Robin",
+                        "Green",
+                        "101500",
+                        &format!("{day}T03:00:00+09:00"),
+                        Some(true),
+                    );
+                }
+            }
+            let plan = plan(&root).unwrap();
+            assert_eq!((plan.keep.len(), plan.quarantine.len()), (2, 2));
+            let keeper = &plan.keep[1];
+            if change == "edited" {
+                std::fs::write(keeper, "changed").unwrap();
+            } else {
+                let moved = tmp.path().join("moved.json");
+                std::fs::rename(keeper, &moved).unwrap();
+                if change == "link" {
+                    std::os::unix::fs::symlink(moved, keeper).unwrap();
+                }
+            }
+            let err = apply(&plan, &dir).unwrap_err();
+            assert_eq!(err.moved, 0);
+            assert!(err
+                .why
+                .contains(keeper.file_name().unwrap().to_str().unwrap()));
+            assert!(!dir.exists() && plan.quarantine.iter().all(|p| p.exists()));
+        }
+    }
+
+    #[test]
+    fn message_repair_does_not_depend_on_unrelated_keepers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("messages");
+        let add = |room, day| {
+            write_envelope(
+                &root,
+                room,
+                day,
+                "Robin",
+                "Green",
+                "101500",
+                &format!("{day}T03:00:00+09:00"),
+                Some(true),
+            )
+        };
+        let kept = add("garden", "2026-08-16");
+        let extra = add("garden", "2026-08-17");
+        let unrelated = add("paper", "2026-08-16");
+        let plan = plan(&root).unwrap();
+        std::fs::remove_file(unrelated).unwrap();
+        apply(&plan, &tmp.path().join("quarantine")).unwrap();
+        assert!(kept.exists() && !extra.exists());
+    }
+
+    #[test]
+    fn sender_repair_needs_the_corrected_envelope_before_writing() {
+        let (tmp, bad, _) = senders_fixture();
+        let plan = plan_senders(tmp.path()).unwrap();
+        let dir = tmp.path().join("quarantine");
+        let manifest = std::fs::read(tmp.path().join(MANIFEST)).unwrap();
+        let corrected = std::fs::read_dir(bad.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("15:53:00-")
+            })
+            .unwrap();
+        std::fs::remove_file(corrected).unwrap();
+        let err = apply_senders(&plan, &dir).unwrap_err();
+        assert_eq!(err.moved, 0);
+        assert!(bad.exists() && !dir.exists());
+        assert_eq!(std::fs::read(tmp.path().join(MANIFEST)).unwrap(), manifest);
     }
 
     #[test]

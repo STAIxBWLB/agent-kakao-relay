@@ -580,11 +580,6 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
         return unprintable(&root);
     }
     let kind = command.trim_start_matches("repair-");
-    let named = quarantine.is_some();
-    let dir = quarantine.unwrap_or_else(|| {
-        let stamp = state::now_kst_string().replace(':', "");
-        new_folder(&base.join("quarantine"), &format!("{kind}-{stamp}"))
-    });
     // The step after a failure: it shows what is left, in a new folder.
     let dry_run = views::repair_dry_run(command, &root);
     let refused = |why: &str, step: Option<String>| {
@@ -635,20 +630,39 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
             _ => {}
         }
     }
-    if let Err(why) = bus::new_quarantine(&dir) {
-        // The dry run would take the same default place again.
-        let step = (!named).then(|| "Give --quarantine a new folder".into());
-        return refused(&why, step);
-    }
+    // For repair-messages, root is the messages directory and base is
+    // its parent. For the other two commands base is the same sync root.
+    let store_lock = match bus::lock_store(&base) {
+        Ok(lock) => lock,
+        Err(refusal) => return refused(&refusal.why, refusal.step),
+    };
 
     let plan = match RepairPlan::scan(kind, &root) {
         Ok(plan) => plan,
         Err(refusal) => return refused(&refusal.why, refusal.step),
     };
+    if !apply {
+        drop(store_lock);
+    }
     let moves = plan.moves();
     let id = bus::plan_id(&moves);
     if reviewed.is_some_and(|reviewed| reviewed != id) {
-        return refused("the records to move have changed since the dry run", None);
+        return refused("the repair plan has changed since the dry run", None);
+    }
+    if messages && moves.is_empty() {
+        output::view(|report| plan.show(report, apply));
+        output::view(views::nothing_to_move);
+        return ExitCode::SUCCESS;
+    }
+    let named = quarantine.is_some();
+    let dir = quarantine.unwrap_or_else(|| {
+        let stamp = state::now_kst_string().replace(':', "");
+        new_folder(&base.join("quarantine"), &format!("{kind}-{stamp}"))
+    });
+    if let Err(why) = bus::new_quarantine(&dir) {
+        // The dry run would take the same default place again.
+        let step = (!named).then(|| "Give --quarantine a new folder".into());
+        return refused(&why, step);
     }
     if let Err(refusal) = plan.places().check(&dir, named, bus::device) {
         return refused(&refusal.why, refusal.step);
