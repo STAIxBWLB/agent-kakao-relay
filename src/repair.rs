@@ -521,13 +521,18 @@ fn digest(raw: &[u8]) -> String {
     format!("{:x}", Sha256::digest(raw))
 }
 
+const REPORT: &str = "repair-report.json";
+
 /// Execute a plan: move every quarantined file under `quarantine_dir`,
 /// preserving its path relative to the messages root, and write the report.
 pub fn apply(plan: &RepairPlan, quarantine_dir: &Path) -> Result<(), Failure> {
+    plan.places()
+        .check_targets(quarantine_dir)
+        .map_err(|refusal| refusal.why)?;
     if plan.quarantine.is_empty() {
         return Ok(());
     }
-    let report_path = quarantine_dir.join("repair-report.json");
+    let report_path = quarantine_dir.join(REPORT);
     // Older repairs can ignore the store lock. Check every affected group
     // before moving anything, including the copies that must stay put.
     plan.digests
@@ -562,6 +567,11 @@ fn move_into_quarantine(
     for (moved, path) in paths.iter().enumerate() {
         let target = quarantine_target(root, path, quarantine_dir)
             .map_err(|why| Failure::after(moved, why))?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                Failure::after(moved, format!("cannot create {}: {err}", shown(parent)))
+            })?;
+        }
         move_listed(path, &target, digests)
             .map_err(|failure| Failure::after(moved + failure.moved, failure.why))?;
     }
@@ -616,17 +626,12 @@ fn create_quarantine(dir: &Path) -> Result<(), String> {
     })
 }
 
-/// Where `path` goes, with its folder made.
+/// Preflight and the actual move must compute exactly the same path.
 fn quarantine_target(root: &Path, path: &Path, quarantine_dir: &Path) -> Result<PathBuf, String> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", shown(path), shown(root)))?;
-    let target = quarantine_dir.join(relative);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("cannot create {}: {err}", shown(parent)))?;
-    }
-    Ok(target)
+    Ok(quarantine_dir.join(relative))
 }
 
 /// Rename that fails when `to` exists, in one step, so no writer can put a
@@ -696,7 +701,9 @@ pub fn lock_store(root: &Path) -> Result<std::fs::File, Refusal> {
 /// store, so each record's own folder counts, not the root.
 #[derive(Default)]
 pub struct Places<'a> {
+    root: PathBuf,
     moves: Vec<&'a PathBuf>,
+    report: bool,
     /// The folder of the manifest, when lines leave it.
     manifest: Option<PathBuf>,
 }
@@ -704,7 +711,9 @@ pub struct Places<'a> {
 impl RepairPlan {
     pub fn places(&self) -> Places<'_> {
         Places {
+            root: self.messages_root.clone(),
             moves: self.quarantine.iter().collect(),
+            report: !self.quarantine.is_empty(),
             manifest: None,
         }
     }
@@ -715,7 +724,9 @@ impl SenderRepairPlan {
         let moves = self.envelopes.iter().filter(|envelope| envelope.2);
         let lines = self.manifest_lines.iter().any(|line| line.2);
         Places {
+            root: self.sync_root.clone(),
             moves: moves.map(|envelope| &envelope.0).collect(),
+            report: false,
             manifest: lines.then(|| self.sync_root.join("media")),
         }
     }
@@ -724,13 +735,52 @@ impl SenderRepairPlan {
 impl EngineRepairPlan {
     pub fn places(&self) -> Places<'_> {
         Places {
+            root: self.sync_root.clone(),
             moves: self.pairs.iter().map(|pair| &pair.0).collect(),
             ..Places::default()
         }
     }
 }
 
+// PATH_MAX includes the trailing NUL. macOS and Linux count bytes.
+const PATH_MAX: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    4096
+};
+
 impl Places<'_> {
+    // The CLI previews these paths, but library callers can also apply
+    // a plan directly. Neither path may write before checking all targets.
+    fn check_targets(&self, dir: &Path) -> Result<(), Refusal> {
+        let mut longest = if self.report {
+            dir.join(REPORT)
+        } else if self.manifest.is_some() {
+            dir.join(MANIFEST)
+        } else {
+            PathBuf::new()
+        };
+        for path in &self.moves {
+            let target = quarantine_target(&self.root, path, dir)
+                .map_err(|why| Refusal { why, step: None })?;
+            if target.as_os_str().len() > longest.as_os_str().len() {
+                longest = target;
+            }
+        }
+        let bytes = longest.as_os_str().len();
+        if bytes >= PATH_MAX {
+            return Err(Refusal {
+                why: format!(
+                    "quarantine path is too long ({bytes} bytes, maximum {}): {}",
+                    PATH_MAX - 1,
+                    shown(&longest)
+                ),
+                step: Some("Choose a shorter --quarantine folder and dry-run again".into()),
+            });
+        }
+        Ok(())
+    }
+
     /// Everything that is known to fail, before the first write. `dir` is the
     /// new quarantine folder and `named` whether the user chose it. A move to
     /// another volume would be a copy and a removal, and a file written in
@@ -741,6 +791,11 @@ impl Places<'_> {
         named: bool,
         device: impl Fn(&Path) -> Option<u64>,
     ) -> Result<(), Refusal> {
+        self.check_targets(dir)?;
+        new_quarantine(dir).map_err(|why| Refusal {
+            why,
+            step: (!named).then(|| "Give --quarantine a new folder".into()),
+        })?;
         let folders: BTreeSet<&Path> = self.moves.iter().filter_map(|path| path.parent()).collect();
         if let Some(first) = folders.first() {
             let volume = device(first);
@@ -984,6 +1039,9 @@ pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
 /// since `plan_senders` read it aborts the whole run before anything is written.
 /// With nothing to quarantine, nothing is touched.
 pub fn apply_senders(plan: &SenderRepairPlan, quarantine_dir: &Path) -> Result<(), Failure> {
+    plan.places()
+        .check_targets(quarantine_dir)
+        .map_err(|refusal| refusal.why)?;
     let moves: Vec<PathBuf> = plan
         .envelopes
         .iter()
@@ -1197,6 +1255,9 @@ fn sent_at_parts(sent_at: &str) -> Option<(chrono::NaiveDate, u32)> {
 /// path relative to the sync root. The native copies stay; nothing is
 /// deleted. With no pairs, nothing is touched.
 pub fn apply_engines(plan: &EngineRepairPlan, quarantine_dir: &Path) -> Result<(), Failure> {
+    plan.places()
+        .check_targets(quarantine_dir)
+        .map_err(|refusal| refusal.why)?;
     let listed = plan.pairs.iter().flat_map(|pair| [&pair.0, &pair.1]);
     plan.digests.check_all(listed)?;
     let moves: Vec<PathBuf> = plan.pairs.iter().map(|pair| pair.0.clone()).collect();
@@ -2257,10 +2318,66 @@ mod tests {
     }
 
     #[test]
+    fn longest_quarantine_target_is_checked_in_bytes_before_any_write() {
+        let (tmp, fixed, _) = senders_fixture();
+        let long = fixed.with_file_name(format!("{}.json", "가".repeat(28)));
+        std::fs::rename(fixed, &long).unwrap();
+        let before = snapshot(tmp.path());
+        let plan = plan_senders(tmp.path()).unwrap();
+        let listed = plan.envelopes.iter().find(|row| row.2).unwrap();
+        let relative = listed.0.strip_prefix(tmp.path()).unwrap();
+        let dir = padded_dir(tmp.path(), PATH_MAX - 1 - relative.as_os_str().len());
+        let target = dir.join(relative);
+        assert_eq!(target.as_os_str().len(), PATH_MAX);
+        assert!(target.to_str().unwrap().chars().count() < PATH_MAX);
+        for named in [false, true] {
+            let refused = plan.places().check(&dir, named, device).unwrap_err();
+            assert!(refused.why.contains(target.to_str().unwrap()));
+            assert!(refused.step.unwrap().contains("shorter --quarantine"));
+        }
+        let failure = apply_senders(&plan, &dir).unwrap_err();
+        assert_eq!(failure.moved, 0);
+        assert!(failure.why.contains(target.to_str().unwrap()));
+        assert_eq!(snapshot(tmp.path()), before);
+        assert!(!dir.exists());
+        let short = tmp.path().join("q");
+        plan.places().check(&short, true, device).unwrap();
+        apply_senders(&plan, &short).unwrap();
+        assert!(short.join(relative).exists() && short.join(MANIFEST).exists());
+    }
+
+    // Pad with short components so only the full path reaches the limit.
+    fn padded_dir(root: &Path, bytes: usize) -> PathBuf {
+        let mut dir = root.to_owned();
+        while bytes - dir.as_os_str().len() > 200 {
+            dir.push("x".repeat(179));
+        }
+        dir.push("x".repeat(bytes - dir.as_os_str().len() - 1));
+        dir
+    }
+
+    #[test]
+    fn saved_manifest_and_report_also_need_room_for_the_terminator() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in [MANIFEST, REPORT] {
+            let places = Places {
+                manifest: (name == MANIFEST).then(|| tmp.path().to_owned()),
+                report: name == REPORT,
+                ..Places::default()
+            };
+            let dir = |length| padded_dir(tmp.path(), length - 1 - name.len());
+            places.check(&dir(PATH_MAX - 1), true, device).unwrap();
+            let refused = places.check(&dir(PATH_MAX), true, device).unwrap_err();
+            assert!(refused.why.contains(name));
+        }
+    }
+
+    #[test]
     fn records_on_two_volumes_fit_no_folder() {
         let (one, two) = (PathBuf::from("/a/x.json"), PathBuf::from("/b/x.json"));
         let volume = |path: &Path| Some(if path.starts_with("/b") { 2 } else { 1 });
         let places = Places {
+            root: PathBuf::from("/"),
             moves: vec![&one, &two],
             ..Places::default()
         };
@@ -2283,7 +2400,12 @@ mod tests {
         std::fs::create_dir(&day).unwrap();
         let file = day.join("a.json");
         let check = |moves, manifest| {
-            let places = Places { moves, manifest };
+            let places = Places {
+                root: tmp.path().to_path_buf(),
+                moves,
+                manifest,
+                report: false,
+            };
             places.check(&tmp.path().join("q"), false, device)
         };
         assert!(check(vec![&file], None).is_ok());
