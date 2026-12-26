@@ -227,6 +227,8 @@ Nothing is sent unless `send.enabled` is `true` **and** the room has `send_allow
 
 The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": true, "error": null, "sent_at": "..."}`. The title must match exactly one room. A failed or unverified send is never repeated, because the first try may have arrived. Look at the chat before you send again with a new `id`.
 
+Leave `result` out of requests. The relay rejects it even when it is `null`. If the relay records a refusal locally but cannot write to `done/`, it restores the refusal on a later pass without sending. If both locations are unwritable, no refusal can be saved. Pause the relay and inspect the pending request before restoring access. A later pass can evaluate it again.
+
 Anyone who can write to that folder can send in your name to the allowed rooms. Keep it off if you do not need it.
 
 ## Troubleshooting

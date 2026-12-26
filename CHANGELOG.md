@@ -7,3 +7,4 @@
 - Restrict new and rewritten configuration files to the owner. Explain that manual collection can mark messages as read even while scheduled collection is paused.
 - Refuse incomplete repair scans, escape launch paths and limit signing-key access to the imported item.
 - Check private values across history, escaped JSON strings, Git addresses and symlink text without exposing matching paths in reports.
+- Preserve send refusals across an outbox write failure and reject requests that already contain a result.
