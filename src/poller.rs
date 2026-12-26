@@ -843,7 +843,7 @@ fn poll_once_with_guard(
             }
         }
         match read {
-            Ok(output) if output.chat != chat.name => {
+            Ok(output) if crate::rooms::nfc(&output.chat) != crate::rooms::nfc(&chat.name) => {
                 // KakaoTalk's search matches participants as well as titles, so a
                 // room that was unambiguous when added can resolve to a different
                 // room once a same-named group appears. Never file a room's
@@ -2994,6 +2994,54 @@ esac
                 downloads: dir.to_path_buf(),
             })),
         )
+    }
+
+    #[test]
+    fn nfd_config_collects_only_the_equivalent_driver_title() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let nfc = "가든 모임";
+        let nfd: String = nfc.nfd().collect();
+        assert_ne!(nfc, nfd);
+        for opened in [nfc, "다른 모임"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, driver) = native_rig(dir, &[&nfd]);
+            set_chats(&driver, &[(nfc, "Sep 15")]);
+            let dump = read_dump(opened, &[("Robin", "Green", "09:00", Some("2026-09-01"))]);
+            std::fs::write(format!("{}.read.{nfd}", driver.display()), dump).unwrap();
+            let report = native_cycle(dir, &config, &client, &[]);
+
+            let room = &report.rooms[0];
+            assert_eq!(room.chat, nfd);
+            if opened == nfc {
+                assert!(room.error.is_none(), "{:?}", room.error);
+                assert_eq!(report.new_messages, 1);
+                assert_eq!(filed(&config, "chat"), [nfd.as_str()]);
+            } else {
+                assert!(room.error.as_deref().unwrap().contains("instead of"));
+                assert_eq!(report.new_messages, 0);
+                assert!(filed(&config, "chat").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn normalization_only_scan_collision_is_not_read() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let nfc = "가든 모임";
+        let nfd: String = nfc.nfd().collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, client, driver) = native_rig(tmp.path(), &[nfc]);
+        set_chats(&driver, &[(&nfd, "Sep 15"), (nfc, "Sep 14")]);
+        let report = native_cycle(tmp.path(), &config, &client, &[]);
+        assert!(report.rooms[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("ambiguous"));
+        assert!(opens_and_reads(&driver).is_empty());
     }
 
     #[test]

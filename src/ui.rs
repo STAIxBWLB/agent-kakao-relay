@@ -1657,9 +1657,10 @@ fn validate_send_test_target(
 ) -> Result<(), String> {
     validate_send_test_config(config)?;
     let self_chat = self_chat(config).unwrap_or_default();
+    let wanted = crate::rooms::nfc(self_chat);
     match crate::rooms::by_title(scan, config)
         .into_iter()
-        .find(|(row, _)| row.title == self_chat)
+        .find(|(row, _)| crate::rooms::nfc(&row.title) == wanted)
     {
         Some((_, false)) => Ok(()),
         Some((_, true)) => Err(format!(
@@ -1984,6 +1985,48 @@ chats:
         assert!(validate_send_test_target(&config, &twins)
             .unwrap_err()
             .contains("ambiguous"));
+    }
+
+    #[test]
+    fn self_send_test_requires_one_canonical_title_match() {
+        use unicode_normalization::UnicodeNormalization;
+
+        let nfc = "가든 모임";
+        let nfd: String = nfc.nfd().collect();
+        assert_ne!(nfc, nfd);
+        for (configured, scanned) in [(nfc, nfd.as_str()), (nfd.as_str(), nfc)] {
+            let mut config = Config::default();
+            config.send.enabled = true;
+            config.kakao.self_chat = Some(configured.to_string());
+            set_room_config(&mut config, configured, true, Priority::Medium, true);
+            let mut scan = crate::rooms::JoinedScan {
+                rooms: vec![crate::rooms::ScanRow {
+                    title: scanned.into(),
+                    chat_id: "first".into(),
+                    last_message: None,
+                    last_activity: None,
+                    row: 0,
+                    kind: None,
+                }],
+                unnamed_rows: 0,
+                passes: 1,
+            };
+            validate_send_test_target(&config, &scan).unwrap();
+            assert_eq!(self_chat(&config), Some(configured));
+            let file = crate::rooms::rooms_file(crate::rooms::merge(&scan, &config, None), 0, 1);
+            let response = rooms_response(&config, Some(&file), &RuntimeInfo::default());
+            assert_eq!(response["rooms"][0]["name"], configured);
+
+            scan.rooms.push(crate::rooms::ScanRow {
+                title: configured.into(),
+                chat_id: "second".into(),
+                row: 1,
+                ..scan.rooms[0].clone()
+            });
+            assert!(validate_send_test_target(&config, &scan)
+                .unwrap_err()
+                .contains("ambiguous"));
+        }
     }
 
     #[test]
