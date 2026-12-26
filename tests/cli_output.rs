@@ -962,6 +962,98 @@ fn a_repair_needs_a_folder_it_can_read() {
 }
 
 #[test]
+fn empty_message_repair_creates_no_folder_or_report() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [None, Some(0o755), Some(0o555)] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("bus");
+        let at = "2026-08-16T10:15:00+09:00";
+        envelope(&bus, "2026-08-16/a.json", "Robin", at, at, "native");
+        let dir = bus.join("quarantine");
+        if let Some(mode) = mode {
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let before = contents(&bus);
+        let out = cli(
+            home.path(),
+            &["repair-messages", "--root", "bus/messages", "--apply"],
+        )
+        .output()
+        .unwrap();
+        if mode.is_some() {
+            fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        } else {
+            assert!(!dir.exists());
+        }
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Nothing to move."));
+        assert_eq!(contents(&bus), before);
+    }
+}
+
+#[test]
+fn repairs_refuse_a_busy_store_before_scanning_and_leave_other_stores_free() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = home.path().join("bus");
+    store(&bus);
+    store(&home.path().join("other"));
+    std::os::unix::fs::symlink(&bus, home.path().join("alias")).unwrap();
+    // Hold the manifest so the first repair stops between its scan and
+    // the writes. Bound the wait even if a competing repair blocks by mistake.
+    use std::io::{BufRead, BufReader};
+    let manifest = agent_kakao_relay::files::lock_manifest(&bus).unwrap();
+    let before = contents(&bus);
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(15));
+        drop(manifest);
+    });
+    let mut first = cli(home.path(), &["repair-senders", "--root", "bus", "--apply"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The CLI prints the plan only after the scan.
+    let mut line = String::new();
+    BufReader::new(first.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(!line.is_empty());
+    for (command, root) in [
+        ("repair-messages", "alias/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "alias"),
+    ] {
+        for apply in [None, Some("--apply")] {
+            let out = cli(home.path(), &[command, "--root", root])
+                .args(apply)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{command}");
+            assert!(out.stdout.is_empty());
+            let err = unwrapped(&String::from_utf8(out.stderr).unwrap());
+            assert!(
+                err.contains("another repair") && err.contains("nothing was moved"),
+                "{err}"
+            );
+        }
+    }
+    assert_eq!(contents(&bus), before);
+    run(&mut cli(
+        home.path(),
+        &["repair-engines", "--root", "other"],
+    ));
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let out = first.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    run(&mut cli(home.path(), &["repair-engines", "--root", "bus"]));
+}
+
+#[test]
 fn all_repairs_name_unreadable_room_and_date_folders_before_moving_anything() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
@@ -1102,6 +1194,30 @@ fn the_printed_command_refuses_a_record_edited_since() {
         write(sender);
         let done = String::from_utf8(run_next(home.path(), &text).stdout).unwrap();
         assert!(done.contains("Moved 1 record to"), "{kind}: {done}");
+    }
+}
+
+/// The same move list can depend on a different surviving file.
+#[test]
+fn the_printed_command_refuses_a_kept_copy_edited_since_the_dry_run() {
+    for (command, root) in [
+        ("repair-messages", "bus/messages"),
+        ("repair-senders", "bus"),
+        ("repair-engines", "bus"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let bus = home.path().join("bus");
+        store(&bus);
+        let args = [command, "--root", root];
+        let dry = run(&mut cli(home.path(), &args));
+        let kept = bus.join("messages/room-a/2026-08-16/a.json");
+        let listed = fs::read_to_string(&kept).unwrap();
+        fs::write(&kept, format!("{listed} ")).unwrap();
+        let before = contents(&bus);
+        let result = run_next(home.path(), &dry);
+        assert_eq!(result.status.code(), Some(1), "{command}");
+        assert_eq!(contents(&bus), before);
+        assert!(!bus.join("quarantine").exists());
     }
 }
 

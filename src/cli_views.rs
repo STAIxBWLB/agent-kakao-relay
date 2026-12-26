@@ -1094,7 +1094,7 @@ pub fn repair_moved(report: &mut Report, moves: usize, dir: &Path) {
     bullet(report, MarkerName::Ok, &text, false);
 }
 
-fn nothing_to_move(report: &mut Report) {
+pub fn nothing_to_move(report: &mut Report) {
     report.section("Result", None);
     bullet(report, MarkerName::Ok, "Nothing to move.", false);
 }
