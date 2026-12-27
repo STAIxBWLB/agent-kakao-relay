@@ -6717,11 +6717,12 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_kst_string();
+        // Keep the press clear of the filesystem's mtime rounding boundary.
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().seconds(2)));
         // The pending entry's name is NFC, as read from the accessibility
         // tree; the file KakaoTalk actually wrote to disk is NFD, as macOS
         // stores Korean filenames.
-        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &pressed));
         let nfd_name: String = "보고서.hwp".nfd().collect();
         fs::write(downloads.path().join(&nfd_name), vec![b'x'; 1024]).unwrap();
 
