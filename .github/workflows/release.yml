@@ -1,0 +1,153 @@
+name: Release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Reviewed commit SHA on main, matching the selected protected version tag
+        type: string
+        required: true
+      reviewed:
+        description: Private history scan and human review passed for this exact commit
+        type: boolean
+        required: true
+        default: false
+      driver:
+        description: Owner decision on packaging the driver in another project
+        type: choice
+        options: [pending, installed-only, may-package]
+        default: pending
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Candidate checks
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Require explicit review of a protected tag
+        env:
+          APPROVED: ${{ inputs.reviewed }}
+          COMMIT: ${{ inputs.commit }}
+          DRIVER: ${{ inputs.driver }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_PROTECTED" == true && "$APPROVED" == true ]]
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          [[ "$COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_REF" == *-rc.* || "$DRIVER" == installed-only || "$DRIVER" == may-package ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag, commit, ancestry and package version
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [[ "v$version" == "${GITHUB_REF_NAME%-rc.*}" || "v$version" == "$GITHUB_REF_NAME" ]]
+      - run: rustup component add rustfmt clippy
+      - run: bash scripts/check.sh
+      - run: scripts/build-candidate.sh unsigned
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  audit:
+    name: Candidate dependency audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked
+
+  sign:
+    name: Sign and notarize
+    needs: [checks, audit]
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected && inputs.reviewed && inputs.commit == github.sha
+    environment: release-signing
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned
+          path: unsigned
+      - name: Sign both builds and notarize the first pair
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/sign-macos-release.sh unsigned
+      - name: Verify both programs from the packaged archive
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: deploy/build-bundle.sh unsigned candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-${{ github.ref_name }}-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+      - name: Record results against the exact candidate
+        run: |
+          echo "Reviewed commit $GITHUB_SHA. Synthetic checks, dependency audit, two builds, signature comparison, notarization and archive checks passed." >> "$GITHUB_STEP_SUMMARY"
+          cat candidate/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+  draft:
+    name: Create unpublished final draft
+    needs: sign
+    if: "!contains(github.ref_name, '-rc.')"
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-${{ github.ref_name }}-${{ github.sha }}
+          path: candidate
+      - name: Check downloaded bytes and prepare notes
+        working-directory: candidate
+        env:
+          DRIVER: ${{ inputs.driver }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' candidate.json >/dev/null
+          case "$DRIVER" in
+            may-package) echo "Other projects may package this driver with the accompanying licenses." ;;
+            installed-only) echo "Other projects must use the installed driver." ;;
+            *) exit 1 ;;
+          esac > ../notes.md
+          echo "Moving from a local signature requires fresh Accessibility and Automation approvals." >> ../notes.md
+      - name: Create draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [[ "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --target "$GITHUB_SHA" \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md candidate/*

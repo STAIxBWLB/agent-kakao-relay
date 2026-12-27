@@ -60,40 +60,38 @@ trap 'rm -rf "$stage"' EXIT
 BIN_DIR="$stage/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
 mkdir "$BIN_DIR"
-if [[ -x "$BUNDLE_DIR/bin/agent-kakao-relay-$ARCH" ]]; then
-  log "Bundle / 번들 ($ARCH)"
-  cp "$BUNDLE_DIR/bin/agent-kakao-relay-$ARCH" "$BIN"
-  chmod +x "$BIN"
-elif command -v cargo >/dev/null 2>&1 && [[ -f "$BUNDLE_DIR/../Cargo.toml" ]]; then
-  log "Building from source / 소스 빌드 (cargo)"
-  (cd "$BUNDLE_DIR/.." && cargo build --release)
-  cp "$BUNDLE_DIR/../target/release/agent-kakao-relay" "$BIN"
+if [[ -e "$BUNDLE_DIR/bin" || -L "$BUNDLE_DIR/bin" || -e "$BUNDLE_DIR/team-id" || ! -f "$BUNDLE_DIR/sign.sh" ]]; then
+  # A missing member or damaged signature must never trigger a source build.
+  [[ "$ARCH" == arm64 ]] || die "Apple silicon required / Apple silicon Mac에서만 설치할 수 있습니다."
+  team="$(cat "$BUNDLE_DIR/team-id")"
+  verify="$BUNDLE_DIR/verify-release.sh"
+  for program in agent-kakao-relay agent-kakao-driver; do
+    identifier="$SERVICE_ID"
+    if [[ "$program" == agent-kakao-driver ]]; then identifier="$SERVICE_ID.driver"; fi
+    input="$BUNDLE_DIR/bin/$program-$ARCH"
+    [[ -f "$input" && ! -L "$input" ]] || die "Missing release program / 배포 파일 누락: $program"
+    # Copy quarantine and signatures intact. Verify the actual install bytes
+    # before executing anything or moving either file into the profile.
+    cp "$input" "$BIN_DIR/$program"
+    cmp "$input" "$BIN_DIR/$program"
+    "$verify" "$BIN_DIR/$program" "$identifier" "$team" >/dev/null
+  done
 else
-  die "Install Rust first. 설치할 바이너리가 없습니다. bin/agent-kakao-relay-$ARCH 가 번들에 없고 cargo도 없습니다.
-  Clone this repository and run cargo build --release from its root."
-fi
-# Use the same local signing identity for both executables.
-"$BUNDLE_DIR/sign.sh" "$BIN"
-
-"$BIN" --help >/dev/null 2>&1 || die "바이너리 실행 실패. Gatekeeper에 막혔다면: 시스템 설정 > 개인정보 보호 및 보안에서 허용"
-log "Relay ready / 릴레이 준비 완료"
-
-# 3b. agent-kakao-driver (유일한 리더: 상태/채팅 목록/읽기/보내기가 전부 이 드라이버
-# 경유. 드라이버가 없으면 모든 수집이 막히므로 설치 실패는 치명적이다).
-# Swift 패키지(helpers/agent-kakao-driver/Package.swift)
-# 이며 그 안의 build.sh로 빌드한다. tarball 설치는 패키지 소스를 번들 안
-# helpers/agent-kakao-driver/에 담아 오고(build-bundle.sh), cargo 소스 빌드는 repo
-# 트리를 그대로 쓰므로 번들 경로를 먼저 찾고 없으면 repo 경로로 폴백한다.
-DRIVER_DIR="$BUNDLE_DIR/helpers/agent-kakao-driver"
-[[ -f "$DRIVER_DIR/Package.swift" ]] || DRIVER_DIR="$BUNDLE_DIR/../helpers/agent-kakao-driver"
-if command -v swift >/dev/null 2>&1 && [[ -f "$DRIVER_DIR/Package.swift" ]]; then
+  DRIVER_DIR="$BUNDLE_DIR/../helpers/agent-kakao-driver"
+  command -v cargo >/dev/null 2>&1 && [[ -f "$BUNDLE_DIR/../Cargo.toml" ]] ||
+    die "Install Rust and use a source checkout. Rust를 설치하고 소스 폴더에서 실행하세요."
+  command -v swift >/dev/null 2>&1 && [[ -f "$DRIVER_DIR/Package.swift" ]] ||
+    die "Install Swift and Xcode command line tools. Xcode 명령줄 도구를 설치하세요."
+  log "Building from source / 소스 빌드"
+  (cd "$BUNDLE_DIR/.." && cargo build --locked --release)
+  cp "$BUNDLE_DIR/../target/release/agent-kakao-relay" "$BIN"
   "$DRIVER_DIR/build.sh" --no-install
   cp "$DRIVER_DIR/target/agent-kakao-driver" "$BIN_DIR/agent-kakao-driver"
+  "$BUNDLE_DIR/sign.sh" "$BIN"
   "$BUNDLE_DIR/sign.sh" "$BIN_DIR/agent-kakao-driver" "$SERVICE_ID.driver"
-  log "Driver ready / 드라이버 준비 완료"
-else
-  die "Install Swift and Xcode command line tools. agent-kakao-driver를 빌드할 수 없습니다. 드라이버는 유일한 리더라 없으면 수집이 전부 멈춥니다. xcode-select --install 로 Xcode command line tools를 설치한 뒤 setup.sh를 다시 실행하세요."
 fi
+"$BIN" --help >/dev/null 2>&1 || die "Check archive and signatures / 원본 파일과 서명을 확인하세요."
+log "Relay and driver ready / 릴레이와 드라이버 준비 완료"
 
 (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver > installed.sha256)
 # Refuse a profile or link created by another process during the build.

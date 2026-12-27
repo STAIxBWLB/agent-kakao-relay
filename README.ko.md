@@ -115,6 +115,8 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 
    `예`를 입력하면 `~/.agent-kakao-relay/bin`에 두 실행 파일을 설치하고 `~/.local/bin/akakao` 링크를 만듭니다. 소스 빌드는 로그인 키체인에 보관하는 서명 인증서를 재사용합니다. 거절하면 설치하지 않고 다시 실행하면 기존 파일만 확인합니다. 서비스 시작과 카카오톡 설치는 자동으로 진행하지 않습니다. 새 터미널에서 명령을 찾지 못하면 `"$HOME/.local/bin/akakao"`로 실행하세요.
 
+   Apple silicon용 배포 후보에는 두 프로그램이 모두 들어 있습니다. `setup.sh`를 실행하기 전에 압축 파일의 SHA-256을 검토가 끝난 후보 기록과 대조하세요. 설치 스크립트가 Developer ID 팀, 식별자, 공증을 확인하고 서명과 격리 속성을 유지합니다. Cargo, Swift, Xcode는 필요 없습니다. 로컬 서명에서 전환하면 해당 Mac에서 손쉬운 사용과 자동화 권한을 다시 승인해야 합니다. [배포 후보 점검표](REVIEW.md#release-candidates)를 참고하세요.
+
 2. JSON의 권한 두 항목을 확인하세요. **손쉬운 사용**은 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 터미널 등 명령을 실행한 앱과 필요한 경우 설치한 `agent-kakao-driver`에 허용하세요. **자동화**는 개인정보 보호 및 보안 > 자동화에서 실행 앱의 System Events를 허용하세요. 항목이 없거나 상태가 불명확하면 아래 명령을 별도로 실행해 동의할 수 있습니다. System Events가 시작되거나 권한 요청 창이 뜰 수 있습니다.
 
    ```sh
@@ -148,7 +150,7 @@ macOS는 권한을 검사를 시작한 앱에 부여할 수 있습니다. 프로
 
 ## 설정
 
-설정 파일은 `~/.agent-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](config.example.yaml)에 있습니다.
+설정 파일은 `~/.agent-kakao-relay/config.yaml`입니다. 모든 항목의 설명은 [config.example.yaml](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/config.example.yaml)에 있습니다.
 기존 설정 파일은 `chmod 600 ~/.agent-kakao-relay/config.yaml`로 권한을 제한해 UI 토큰을 보호하세요. 파일을 읽을 때는 권한이 바뀌지 않습니다.
 
 | 항목 | 기본값 | 뜻 |
@@ -171,7 +173,7 @@ macOS는 권한을 검사를 시작한 앱에 부여할 수 있습니다. 프로
 | `ui.bind` | `127.0.0.1:8787` | 웹 화면 주소 |
 | `ui.token` | 파일 자동 생성 | 설정에 직접 지정한 값이 있으면 그 값을 사용합니다. 모든 API 요청에 인증 토큰이 필요합니다. |
 
-항목을 생략하면 [기본값](src/config.rs)을 적용합니다. 안내 단계를 거치지 않고 설정 파일 없이 데몬을 시작하면 `Config::load_or_create`가 매일 03:00 일정과 빈 방 목록을 저장합니다. 미디어 캐시 폴더도 비어 있고 파일 다운로드와 보내기는 꺼져 있습니다. 소스와 번들 모두 같은 초기 설정을 사용합니다.
+항목을 생략하면 [기본값](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/src/config.rs)을 적용합니다. 안내 단계를 거치지 않고 설정 파일 없이 데몬을 시작하면 `Config::load_or_create`가 매일 03:00 일정과 빈 방 목록을 저장합니다. 미디어 캐시 폴더도 비어 있고 파일 다운로드와 보내기는 꺼져 있습니다. 소스와 번들 모두 같은 초기 설정을 사용합니다.
 
 ## 로컬 접근
 
@@ -192,7 +194,7 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
   curl -q --noproxy '*' -fsS -H @- http://127.0.0.1:8787/api/status
 ```
 
-쓰기 요청에는 `-H 'Origin: http://127.0.0.1:8787'`도 추가하세요. 주소나 포트를 바꿨다면 요청 URL과 Origin을 함께 바꾸세요.
+쓰기 요청에는 `-H 'Origin: http://127.0.0.1:8787'`도 추가하세요. 주소나 포트를 바꿨다면 요청 URL과 Origin을 함께 바꾸세요. `ui.bind` 포트가 80이면 `-H 'Origin: http://127.0.0.1'`처럼 Origin에서 포트를 생략하세요.
 
 릴레이는 새 폴더(0700)와 파일(0600)을 사용자만 접근할 수 있게 만들고 토큰 파일을 만들거나 읽을 때 프로필 폴더의 권한을 제한합니다. 이전 파일과 동기화된 사본은 따로 확인하세요. 첨부 파일은 카카오톡이 직접 쓰므로 비공개 다운로드 폴더를 사용하세요. 릴레이는 새 다운로드를 확인하면 권한을 제한합니다. 이미 있던 파일을 메시지에 연결할 때는 권한을 바꾸지 않습니다.
 

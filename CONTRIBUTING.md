@@ -12,17 +12,15 @@ For a bug report, include the commit, macOS version, interface language and a mi
 
 ## Build and test
 
-You need macOS 13 or later, a Rust toolchain with `rustfmt` and `clippy`, Swift 5.9 or later (Xcode or its command line tools) and Node.js. CI runs these commands on an Apple silicon runner with macOS 15:
+You need macOS 13 or later, a Rust toolchain with `rustfmt` and `clippy`, Swift 5.9 or later (Xcode or its command line tools), Python 3, jq and Node.js. Run the same credential-free checks as CI from a source checkout.
 
 ```bash
-node --test tests/room-state.test.cjs tests/dashboard.test.cjs
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-bash tests/driver-isolation.sh
-swift test --package-path helpers/agent-kakao-driver --jobs 2
+bash scripts/check.sh
 ```
 
-The Rust test script runs all Cargo targets with one test thread, a temporary home and a separate build directory. It fails if any test invokes the recording driver in the relay's install directory or on PATH. Tests that need a driver supply their own fake.
+The `--policy` subset checks privacy detection and exercises installation, signing and notarization with mock commands. The `--code` subset runs UI state tests, formatting, Clippy, Rust tests and driver tests on macOS 15 in CI. The Rust test script runs all Cargo targets with one test thread, a temporary home and a separate build directory. It fails if any test invokes the recording driver in the relay's install directory or on PATH. Tests that need a driver supply their own fake.
+
+The required check is `ci-ok`. A [release candidate](REVIEW.md#release-candidates) additionally requires the locked dependency audit, private review, verified signatures and a separate installation rehearsal.
 
 None of these checks needs KakaoTalk. With the command line tools only, `swift test` may not find the testing plugin. Add its folder:
 

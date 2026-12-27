@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# No real credentials, keychain, build tools, launchd or network are reachable
+# through the command allowlist used for all release and installer invocations.
+set -euo pipefail
+root="$(mktemp -d)"
+trap 'rm -rf "$root"' EXIT
+mock="$root/mock"
+repo="$root/repo"
+mkdir -p "$mock" "$root/home" "$repo"/{docs,scripts,deploy,vendor/cli-output}
+for cmd in bash awk cat chmod cmp cp dirname grep head id install jq ln mkdir mktemp mv \
+           python3 readlink rm sed shasum tar tr; do
+  ln -s "$(command -v "$cmd")" "$mock/$cmd"
+done
+# Keep the policy gate out of every credential-bearing workflow path.
+if grep -E 'APPLE_|KEYCHAIN_PASSWORD|secrets[.[]|pull_request_target' .github/workflows/ci.yml; then
+  echo "PR checks must be credential-free" >&2; exit 1
+fi
+workflow=.github/workflows/release.yml
+grep -Fq 'workflow_dispatch:' "$workflow"
+grep -Fq "github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected" "$workflow"
+grep -Fq 'environment: release-signing' "$workflow"
+grep -Fq 'needs: [checks, audit]' "$workflow"
+grep -Fq 'run: bash scripts/check.sh' "$workflow"
+grep -Fq "if: \"!contains(github.ref_name, '-rc.')\"" "$workflow"
+grep -Fq "gh release create \"\$GITHUB_REF_NAME\" --draft --verify-tag" "$workflow"
+if grep -E 'pull_request|^  push:|--draft=false|gh release (edit|publish)' "$workflow"; then exit 1; fi
+awk '/^  [a-z]+:$/ {job=$1} /secrets[.[]/ {if (job != "sign:") exit 1; n++} END {if (n!=6) exit 1}' "$workflow"
+# A synthetic failure in the privacy check must reach the caller before
+# the remaining tests or builds. The stub cannot reach Python or Git.
+mkdir "$root/fail"
+printf '#!/bin/bash\nexit 37\n' > "$root/fail/python3"
+chmod +x "$root/fail/python3"
+result=0
+env -i PATH="$root/fail:$mock" bash scripts/check.sh || result=$?
+[[ "$result" == 37 ]]
+
+cp deploy/{service-id,setup.sh,verify-release.sh,build-bundle.sh} "$repo/deploy/"
+cp scripts/{build-candidate.sh,sign-macos-release.sh,bundle_links.py} "$repo/scripts/"
+cp README*.md LICENSE SECURITY.md REVIEW.md CHANGELOG.md CONTRIBUTING.md THIRD_PARTY_NOTICES.md Cargo.lock "$repo/"
+cp docs/native-reader.md "$repo/docs/"
+cp vendor/cli-output/LICENSE "$repo/vendor/cli-output/"
+printf 'synthetic\n' > "$repo/docs/migration.md"
+cat > "$repo/scripts/release_notices.py" <<'PY'
+import pathlib, sys
+pathlib.Path(sys.argv[2]).write_text("synthetic")
+PY
+cat > "$root/home/fake-relay" <<'RELAY'
+#!/bin/bash
+set -eu
+if [[ "$1" == install && "${AGENT_KAKAO_RELAY_NO_LAUNCHD:-}" == 1 ]]; then
+  [[ "$HOME" == */sample ]]
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$HOME/Library/LaunchAgents/com.staix.agent-kakao-relay.plist" <<EOF
+<plist version="1.0"><dict>
+<key>Label</key><string>com.staix.agent-kakao-relay</string>
+<key>ProgramArguments</key><array><string>$0</string></array>
+<key>StandardOutPath</key><string>$HOME/.agent-kakao-relay/state/out.log</string>
+<key>StandardErrorPath</key><string>$HOME/.agent-kakao-relay/state/err.log</string>
+</dict></plist>
+EOF
+fi
+RELAY
+chmod +x "$root/home/fake-relay"
+
+cat > "$mock/tool" <<'STUB'
+#!/bin/bash
+set -eu
+tool="${0##*/}"
+last="${!#}"
+[[ -z "${APPLE_CERTIFICATE:-}${APPLE_CERTIFICATE_PASSWORD:-}${KEYCHAIN_PASSWORD:-}${APPLE_API_KEY:-}${APPLE_API_KEY_ID:-}${APPLE_API_ISSUER_ID:-}" ]]
+case "$tool" in
+  uname) if [[ "$1" == -m ]]; then echo arm64; else echo Darwin; fi ;;
+  cargo)
+    [[ "$*" == 'build --locked --release --jobs 2 --target-dir '* ]]
+    mkdir -p "$last/release"
+    cp "$HOME/fake-relay" "$last/release/agent-kakao-relay" ;;
+  swift)
+    [[ "$4" == --scratch-path && "$6" == --jobs && "$7" == 2 ]]
+    if [[ "$last" == --show-bin-path ]]; then echo "$5"; exit 0; fi
+    mkdir "$5"
+    echo 'mock driver' > "$5/agent-kakao-driver" ;;
+  security)
+    case "$1" in
+      create-keychain|unlock-keychain|set-keychain-settings|import|set-key-partition-list|delete-keychain) ;;
+      find-identity) printf '1) %040d "Developer ID Application: Test"\n' 1 ;;
+      *) exit 40 ;;
+    esac ;;
+  base64) cat >/dev/null; echo synthetic ;;
+  codesign)
+    service=com.staix.agent-kakao-relay
+    if [[ "$last" == *agent-kakao-driver* ]]; then service="$service.driver"; fi
+    case "$1" in
+      --keychain)
+        [[ "$*" == *" --options runtime --timestamp --identifier $service --sign "* ]]
+        echo sign >> "$HOME/events" ;;
+      --verify)
+        [[ "$*" == *" --strict -R "* && "$*" == *"identifier \"$service\""* && "$*" == *'OU] = "TEAMSAMPLE"'* ]]
+        if grep -q damaged "$last"; then exit 1; fi ;;
+      -dv)
+        echo "Identifier=$service"
+        echo "TeamIdentifier=${TEAM:-TEAMSAMPLE}"
+        echo 'CodeDirectory v=1 flags=0x10000(runtime)'
+        echo 'Authority=Developer ID Application: Test'
+        echo "Timestamp=${STAMP:-today}" ;;
+      -d)
+        if [[ "${MODE:-}" == mismatch && "$last" == */second/* ]]; then service=other; fi
+        echo "designated => identifier \"$service\"" ;;
+      *) exit 41 ;;
+    esac ;;
+  ditto)
+    [[ -f "$4/agent-kakao-relay" && -f "$4/agent-kakao-driver" ]]
+    [[ ! -e "$4/unrelated" ]] ;;
+  xcrun)
+    [[ "$*" == 'notarytool submit '* && "$*" == *' --wait --output-format json' ]]
+    if [[ "${MODE:-}" == refused ]]; then echo '{"status":"Invalid"}'; exit 0; fi
+    echo accepted >> "$HOME/events"
+    echo '{"status":"Accepted"}' ;;
+  spctl)
+    grep -Fxq accepted "$HOME/events"
+    [[ "$*" == '--assess --type install --verbose=4 '* ]]
+    echo "assess $last" >> "$HOME/events"
+    echo "source=${SOURCE:-Notarized Developer ID}" ;;
+  launchctl|open) ;;
+  *) exit 42 ;;
+esac
+STUB
+chmod +x "$mock/tool"
+for cmd in cargo swift security base64 codesign ditto xcrun spctl uname launchctl open; do ln -s tool "$mock/$cmd"; done
+cd "$repo"
+isolated() {
+  env -i PATH="$mock" HOME="$root/home" TMPDIR="$root" RUNNER_TEMP="$root" \
+    GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF_PROTECTED=true \
+    GITHUB_REF=refs/tags/v0.3.0-rc.1 GITHUB_REF_NAME=v0.3.0-rc.1 GITHUB_SHA="$(printf '%040d' 1)" \
+    APPLE_TEAM_ID=TEAMSAMPLE "$@"
+}
+sign_pair() {
+  isolated APPLE_CERTIFICATE=mock APPLE_CERTIFICATE_PASSWORD=mock KEYCHAIN_PASSWORD=mock \
+    APPLE_API_KEY='-----BEGIN PRIVATE KEY-----' APPLE_API_KEY_ID=mock APPLE_API_ISSUER_ID=mock \
+    "$@" scripts/sign-macos-release.sh unsigned
+}
+refused() {
+  if "$@" > "$root/log" 2>&1; then echo "Expected release refusal for $1" >&2; exit 1; fi
+}
+isolated scripts/build-candidate.sh unsigned
+isolated scripts/build-candidate.sh comparison
+cmp unsigned/service.sha256 comparison/service.sha256
+echo excluded > unsigned/first/unrelated
+refused isolated scripts/sign-macos-release.sh unsigned
+refused sign_pair GITHUB_EVENT_NAME=pull_request
+refused sign_pair GITHUB_REF=refs/heads/main
+refused sign_pair GITHUB_REF_PROTECTED=false
+refused sign_pair APPLE_API_KEY=
+[[ ! -e "$root/home/events" ]]
+refused sign_pair MODE=mismatch
+refused sign_pair STAMP=none
+refused sign_pair TEAM=OTHER
+refused sign_pair MODE=refused
+if grep -Eq 'accepted|assess' "$root/home/events"; then exit 1; fi
+[[ ! -e output ]]
+: > "$root/home/events"
+sign_pair MODE=accepted
+[[ "$(grep -c '^sign$' "$root/home/events")" == 4 ]]
+refused isolated SOURCE='Unnotarized Developer ID' deploy/build-bundle.sh unsigned output
+[[ ! -e output ]]
+: > "$root/home/events"
+echo accepted >> "$root/home/events"
+isolated deploy/build-bundle.sh unsigned output
+[[ "$(grep -c '^assess .*/extracted/agent-kakao-relay-setup/bin/' "$root/home/events")" == 2 ]]
+(cd output && shasum -a 256 -c SHA256SUMS)
+jq -e '.version == "0.3.0-rc.1" and .driver.identifier == (.relay.identifier + ".driver") and
+  .driver.sha256 != .relay.sha256 and (.service_sample_sha256 | length) == 64' output/candidate.json >/dev/null
+tar -xzf output/*.tar.gz
+bundle=agent-kakao-relay-setup
+[[ ! -e "$bundle/sign.sh" && ! -e "$bundle/config.example.yaml" && ! -e "$bundle/helpers" ]]
+echo '[broken](missing.md)' >> README.md
+refused isolated deploy/build-bundle.sh unsigned failed-links
+[[ ! -e failed-links ]]
+driver="$bundle/bin/agent-kakao-driver-arm64"
+echo damaged >> "$driver"
+refused isolated "$bundle/setup.sh" <<< yes
+[[ ! -e "$root/home/.agent-kakao-relay" ]]
+cp unsigned/first/agent-kakao-driver "$driver"
+refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+for program in agent-kakao-relay agent-kakao-driver; do
+  cmp "unsigned/first/$program" "$root/home/.agent-kakao-relay/bin/$program"
+done
+[[ "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
+echo "release: synthetic signing, archive, policy and setup checks passed"

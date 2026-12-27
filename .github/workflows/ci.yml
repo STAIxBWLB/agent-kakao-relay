@@ -36,10 +36,8 @@ jobs:
           fetch-depth: 2 # the pull request's merge commit and its base
       - name: Test the gate rules
         run: .github/scripts/ci-gate.sh self-test
-      - name: Test the privacy check
-        run: python3 -I scripts/privacy_check.py --self-test
-      - name: Test signing decisions with mock commands
-        run: bash tests/sign.sh
+      - name: Privacy and mock release checks
+        run: bash scripts/check.sh --policy
       # Reads the merge commit of this event, not the pull request's current state, so a
       # re-run of an older revision is classified by that revision's files.
       - name: Classify the changed files
@@ -123,22 +121,9 @@ jobs:
       - name: Install Rust toolchain components
         run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: UI state tests
+      - name: UI, Rust and Swift checks
         if: needs.decision.outputs.run_full == 'true'
-        run: node --test tests/room-state.test.cjs tests/dashboard.test.cjs
-      - name: Formatting
-        if: needs.decision.outputs.run_full == 'true'
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        if: needs.decision.outputs.run_full == 'true'
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Tests
-        if: needs.decision.outputs.run_full == 'true'
-        run: bash tests/driver-isolation.sh
-      # agent-kakao-driver's pure decisions (DriverCore); KakaoTalk is not involved.
-      - name: Driver tests
-        if: needs.decision.outputs.run_full == 'true'
-        run: swift test --package-path helpers/agent-kakao-driver --jobs 2
+        run: bash scripts/check.sh --code
 
   # The only check that branch protection requires. It fails on every result that the
   # decision job did not plan, a skip included.
