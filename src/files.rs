@@ -64,6 +64,9 @@ const DOWNLOAD_POLL: Duration = Duration::from_millis(300);
 /// A pending entry whose file never showed up is dropped after this many
 /// days: the press did not take and the row is long gone.
 const PENDING_MAX_AGE_DAYS: i64 = 3;
+/// Older entries recorded when the driver returned. Keep their original
+/// allowance for files that landed during the call.
+const LEGACY_PRESS_WINDOW: Duration = Duration::from_secs(60);
 /// Pre-press adoption (see `adopt_existing_file`) refuses a candidate file
 /// older than this: a much older same-name file is a leftover, not today's
 /// attachment.
@@ -475,9 +478,13 @@ pub struct PendingFile {
     pub size_label: String,
     /// `YYYY-MM-DD`, as in the manifest.
     pub expiry: Option<String>,
-    /// Start of the Save request in RFC3339 KST, to the second.
+    /// Save request time in RFC3339 KST, to the second.
     /// Ordinary entries age out after [`PENDING_MAX_AGE_DAYS`].
     pub pressed_at: String,
+    /// True for a timestamp taken before calling the driver. Older entries
+    /// lack this field and were timed after the call returned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pressed_at_is_start: bool,
     /// The envelope id resolved at press time, written to the manifest
     /// line on promotion. Absent in entries parked before the link existed.
     #[serde(default)]
@@ -2633,6 +2640,7 @@ pub fn capture_room(
                                     size_label: file.size_label.clone(),
                                     expiry: expiry.clone(),
                                     pressed_at,
+                                    pressed_at_is_start: true,
                                     message_id: message_id.clone(),
                                     awaiting: if cut_off {
                                         Some(AWAITING_PRESS_UNKNOWN.to_string())
@@ -2896,7 +2904,8 @@ pub(crate) fn reconcile_pending_with_folders(
 /// `capture_room`, with that room's adoption pass too), so one physical file
 /// is never promoted twice.
 ///
-/// A file must have been modified at or after the recorded press time.
+/// A file must have been modified at or after the start of Save.
+/// For legacy records only the return time is known.
 /// An unparseable `pressed_at` cannot establish that a file is new enough,
 /// so the entry follows the normal expiry path without promotion.
 fn reconcile_room(
@@ -2923,10 +2932,20 @@ fn reconcile_room(
             }
         };
         let promotable = pressed.and_then(|time| {
-            let cutoff = SystemTime::from(time);
-            let find =
-                |dir: &Path| settled_file(dir, &entry.name, entry.size_bytes, claimed, cutoff);
-            find(downloads.root).or_else(|| folder.as_deref().and_then(find))
+            let recorded = SystemTime::from(time);
+            let find = |cutoff| {
+                let in_dir =
+                    |dir: &Path| settled_file(dir, &entry.name, entry.size_bytes, claimed, cutoff);
+                in_dir(downloads.root).or_else(|| folder.as_deref().and_then(in_dir))
+            };
+            // Check both folders first so an older exact name in the legacy
+            // window cannot hide a numbered copy that arrived after the call.
+            find(recorded).or_else(|| {
+                if entry.pressed_at_is_start {
+                    return None;
+                }
+                find(recorded.checked_sub(LEGACY_PRESS_WINDOW)?)
+            })
         });
         if let Some(saved) = promotable {
             let recovered = folder.is_some() && folder.as_deref() == saved.parent();
@@ -5118,6 +5137,7 @@ pub(crate) mod tests {
             size_label: "1.0KB".to_string(),
             expiry: Some("2027-06-03".to_string()),
             pressed_at: pressed_at.to_string(),
+            pressed_at_is_start: true,
             message_id: None,
             awaiting: None,
             dialog: None,
@@ -5168,6 +5188,7 @@ pub(crate) mod tests {
         let reloaded = FileRing::load(state_dir.path());
         assert_eq!(reloaded.pending_for("방").len(), 1);
         assert_eq!(reloaded.pending_for("방")[0].key, key);
+        assert!(reloaded.pending_for("방")[0].pressed_at_is_start);
         // Pending counts as handled: the next pass must not press it again.
         assert!(ring.contains("방", &key));
         assert_eq!(ring.ring_len("방"), 0);
@@ -6264,6 +6285,103 @@ pub(crate) mod tests {
     #[test]
     fn a_confirmed_download_finds_a_late_suffix() {
         check_late_suffix(true);
+    }
+
+    fn legacy_pending_ring(state_dir: &Path, awaiting: Option<&str>) -> (FileRing, SystemTime) {
+        // The old writer stamped the entry after Save returned, even on timeout.
+        let recorded = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let file = serde_json::json!({
+            "rings": {}, "seeded": true,
+            "pending": {"Orchard": [{
+                "key": "old", "slug": "orchard", "name": "garden.pdf",
+                "size_bytes": 1024, "size_label": "1.0KB",
+                "pressed_at": recorded, "awaiting": awaiting
+            }]}
+        });
+        fs::write(state_dir.join("files.json"), file.to_string()).unwrap();
+        let time = chrono::DateTime::parse_from_rfc3339(&recorded).unwrap();
+        (FileRing::load(state_dir), time.into())
+    }
+
+    #[test]
+    fn legacy_pending_recovers_arrivals_during_save_after_an_upgrade() {
+        for awaiting in [
+            None,
+            Some(AWAITING_CONFIRMATION),
+            Some(AWAITING_PRESS_UNKNOWN),
+        ] {
+            let root = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let state_dir = TempDir::new().unwrap();
+            let (mut ring, recorded) = legacy_pending_ring(state_dir.path(), awaiting);
+            let (dir, seconds) = if awaiting == Some(AWAITING_PRESS_UNKNOWN) {
+                (root.path().join("orchard"), 60)
+            } else {
+                (root.path().to_owned(), 10)
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let (exact, suffix) = late_pair(&dir);
+            fs::File::open(&suffix)
+                .unwrap()
+                .set_modified(recorded - Duration::from_secs(seconds))
+                .unwrap();
+
+            // Adding a new press and restarting must preserve each entry's cutoff.
+            let current = pending_entry("new", "seed.pdf", 1024, &now_kst_string());
+            let start = SystemTime::from(
+                chrono::DateTime::parse_from_rfc3339(&current.pressed_at).unwrap(),
+            );
+            let seed = root.path().join(&current.name);
+            fs::write(&seed, [0; 1024]).unwrap();
+            fs::File::open(&seed)
+                .unwrap()
+                .set_modified(start - Duration::from_secs(1))
+                .unwrap();
+            ring.add_pending("Orchard", current);
+            ring.persist().unwrap();
+            let mut ring = FileRing::load(state_dir.path());
+            assert_eq!(ring.pending_for("Orchard").len(), 2);
+            let result = reconcile_pending(&mut ring, root.path(), sync.path(), today());
+            assert_eq!(
+                (
+                    result.promoted,
+                    result.expired,
+                    result.declined,
+                    result.still_pending
+                ),
+                (1, 0, 0, 1),
+                "{awaiting:?}"
+            );
+            let restarted = FileRing::load(state_dir.path());
+            assert!(restarted.path_claimed(&suffix) && !restarted.path_claimed(&exact));
+            assert_eq!(restarted.pending_for("Orchard")[0].key, "new");
+            assert_eq!(manifest_lines(sync.path()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn legacy_pending_limits_the_allowance_and_prefers_a_more_recent_suffix() {
+        let root = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let (mut ring, recorded) =
+            legacy_pending_ring(state_dir.path(), Some(AWAITING_PRESS_UNKNOWN));
+        let run = |ring: &mut FileRing| reconcile_pending(ring, root.path(), sync.path(), today());
+        let exact = root.path().join("garden.pdf");
+        fs::write(&exact, [0; 1024]).unwrap();
+        let file = fs::File::open(&exact).unwrap();
+        file.set_modified(recorded - Duration::from_secs(61))
+            .unwrap();
+        assert_eq!(run(&mut ring).still_pending, 1);
+
+        file.set_modified(recorded - Duration::from_secs(10))
+            .unwrap();
+        let folder = root.path().join("orchard");
+        fs::create_dir(&folder).unwrap();
+        let suffix = folder.join("garden (1).pdf");
+        fs::write(&suffix, [1; 1024]).unwrap();
+        assert_eq!(run(&mut ring).promoted, 1);
+        assert!(ring.path_claimed(&suffix) && !ring.path_claimed(&exact));
     }
 
     #[test]

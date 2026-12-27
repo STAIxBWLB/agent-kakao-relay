@@ -5465,6 +5465,7 @@ esac
                 size_label: "1.0KB".to_string(),
                 expiry: None,
                 pressed_at: state::now_kst_string(),
+                pressed_at_is_start: true,
                 message_id: None,
                 awaiting: Some(files::AWAITING_CONFIRMATION.to_string()),
                 dialog: None,
@@ -8202,6 +8203,7 @@ esac
                 // These tests age the press itself, independent of the calendar.
                 expiry: None,
                 pressed_at: state::fmt_kst(&(state::now_kst() - chrono::Duration::days(days_ago))),
+                pressed_at_is_start: true,
                 message_id: None,
                 awaiting: None,
                 dialog: None,
