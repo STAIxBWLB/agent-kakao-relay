@@ -25,6 +25,12 @@ schedule:
 poll_interval_seconds: 300
 read_limit: 30
 
+collect:
+  # Experimental. Keep off pending maintainer approval. Requires seven
+  # quiet observations per room. Manual and Sunday reads always run.
+  # Always open rooms with files_allowed or both photo settings enabled.
+  skip_unchanged: false
+
 # Collected messages, file records and send requests go here as plain files.
 # A folder that a sync service copies shares them with every device and
 # person that has access to it.

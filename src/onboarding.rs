@@ -525,6 +525,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
                         | "rooms-failing.json"
                         | "files.json"
                         | "file-receipts.json"
+                        | "skip-unchanged.json"
                         | "paused"
                         | "relay.log"
                         | "relay.log.old"

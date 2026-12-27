@@ -90,6 +90,10 @@ pub struct Config {
     /// logs it once per process. Never serialized.
     #[serde(skip)]
     pub kmsg_note: Option<String>,
+    /// Freeze an instant, leaving the actual zone conversion under test.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_now: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,11 +261,16 @@ pub struct CollectConfig {
     /// preview: the driver opens and closes the message's own window once
     /// per new long message.
     pub expand_long: bool,
+    /// Only after seven clean shadow observations for that room.
+    pub skip_unchanged: bool,
 }
 
 impl Default for CollectConfig {
     fn default() -> Self {
-        Self { expand_long: true }
+        Self {
+            expand_long: true,
+            skip_unchanged: false,
+        }
     }
 }
 
@@ -306,6 +315,8 @@ impl Default for Config {
             ui: UiConfig::default(),
             extra: std::collections::BTreeMap::new(),
             kmsg_note: None,
+            #[cfg(test)]
+            test_now: None,
         }
     }
 }
@@ -533,7 +544,11 @@ impl Config {
     }
 
     pub fn now(&self) -> ZonedDateTime {
-        Timestamp::now().to_zoned_datetime(self.time_zone())
+        #[cfg(test)]
+        let now = self.test_now.unwrap_or_else(Timestamp::now);
+        #[cfg(not(test))]
+        let now = Timestamp::now();
+        now.to_zoned_datetime(self.time_zone())
     }
 
     pub fn now_string(&self) -> String {
@@ -1000,6 +1015,21 @@ mod tests {
         let off: Config = serde_yaml::from_str("collect:\n  expand_long: false\n").unwrap();
         assert!(!off.collect.expand_long);
         assert!(off.extra.is_empty());
+    }
+
+    #[test]
+    fn skip_unchanged_needs_explicit_opt_in() {
+        for yaml in [
+            DEFAULT_CONFIG_YAML,
+            "collect: {expand_long: false}",
+            include_str!("../config.example.yaml"),
+        ] {
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            assert!(!config.collect.skip_unchanged);
+        }
+        let config: Config = serde_yaml::from_str("collect: {skip_unchanged: true}").unwrap();
+        assert!(config.collect.skip_unchanged && config.collect.expand_long);
+        assert!(serde_yaml::from_str::<Config>("collect: {skip_unchanged: 1}").is_err());
     }
 
     #[test]
