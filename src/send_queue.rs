@@ -391,7 +391,9 @@ fn run_queue(
 // The scheduler's snapshot lock is process-local. Another relay can
 // publish a rename journal while a queue pass is still running.
 pub(crate) fn dispatch_held(state_dir: &Path) -> bool {
-    state::is_paused(state_dir) || crate::room_rename::pending(state_dir)
+    state::is_paused(state_dir)
+        || crate::room_rename::pending(state_dir)
+        || crate::files::photos::pending(state_dir)
 }
 
 fn run_queue_with_current_config(
