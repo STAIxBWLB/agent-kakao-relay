@@ -229,9 +229,10 @@ fn recorded_result(result: &serde_json::Value, path: &Path) -> Result<Settled, S
         (false, Some(serde_json::Value::String(s))) if !s.trim().is_empty() => Some(s.clone()),
         _ => return Err(invalid()),
     };
-    if !result["sent_at"]
+    if result["sent_at"]
         .as_str()
-        .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+        .and_then(state::parse_rfc3339)
+        .is_none()
     {
         return Err(invalid());
     }
@@ -774,13 +775,15 @@ fn check_request_age(
     };
     let requested = value
         .as_str()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(state::parse_rfc3339)
         .ok_or("invalid requested_at: use RFC 3339 with an offset")?;
-    let age = chrono::DateTime::<chrono::Utc>::from(now).signed_duration_since(requested);
-    if age < chrono::TimeDelta::zero() {
+    let age = jiff::Timestamp::try_from(now)
+        .map_err(|_| "relay clock is outside the supported date range")?
+        .duration_since(requested);
+    if age < jiff::SignedDuration::ZERO {
         return Err("requested_at is in the future: check the producer and relay clocks".into());
     }
-    if age.num_seconds() as u64 >= limit {
+    if age.as_secs() as u64 >= limit {
         return Err(format!("request expired at send.max_age_seconds={limit}. Check whether a new request is still needed"));
     }
     Ok(())
@@ -2317,9 +2320,10 @@ esac
     }
 
     fn age_clock() -> SystemTime {
-        chrono::DateTime::parse_from_rfc3339("2099-01-01T00:01:00Z")
+        state::parse_rfc3339("2099-01-01T00:01:00Z")
             .unwrap()
-            .into()
+            .try_into()
+            .unwrap()
     }
 
     #[test]
@@ -2335,6 +2339,21 @@ esac
             ("future", Some("2099-01-01T00:01:00.001Z"), Some("future")),
             ("missing", None, Some("missing requested_at")),
             ("bad", Some("bad"), Some("invalid requested_at")),
+            (
+                "compact",
+                Some("20990101T000001Z"),
+                Some("invalid requested_at"),
+            ),
+            (
+                "short",
+                Some("2099-01-01T00:01Z"),
+                Some("invalid requested_at"),
+            ),
+            (
+                "zone",
+                Some("2099-01-01T00:00:01Z[UTC]"),
+                Some("invalid requested_at"),
+            ),
             (
                 "local",
                 Some("2099-01-01T00:00:01"),

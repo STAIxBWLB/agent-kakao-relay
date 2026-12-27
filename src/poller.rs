@@ -634,12 +634,9 @@ fn poll_once_with_guard(
     // Daily mode retries a blocked run the same day: one cycle per KST date.
     // Otherwise each call is its own cycle.
     let cycle_id = if config.schedule.is_some() {
-        state::now_kst().date_naive().to_string()
+        state::now_kst().date().to_string()
     } else {
-        chrono::Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_default()
-            .to_string()
+        jiff::Timestamp::now().as_nanosecond().to_string()
     };
     // A room that is no longer managed would otherwise alert forever.
     let managed_slugs: std::collections::HashSet<&String> = config
@@ -1482,8 +1479,8 @@ fn save_dump_pool(
     }
     let now = state::now_kst();
     let name = match slug {
-        Some(slug) => format!("{}-{slug}.json", now.format("%Y%m%d-%H%M%S-%3f")),
-        None => format!("{}.json", now.format("%Y%m%d-%H%M%S-%9f")),
+        Some(slug) => format!("{}-{slug}.json", now.strftime("%Y%m%d-%H%M%S-%3f")),
+        None => format!("{}.json", now.strftime("%Y%m%d-%H%M%S-%9f")),
     };
     let body = serde_json::to_vec_pretty(&serde_json::json!({ "dumps": dumps }))
         .map_err(|err| err.to_string())?;
@@ -1641,7 +1638,7 @@ fn read_complete(
 
 /// The weekday a scheduled cycle opens every room whatever its chat-list
 /// row says.
-const FULL_SWEEP_DAY: chrono::Weekday = chrono::Weekday::Sun;
+const FULL_SWEEP_DAY: jiff::civil::Weekday = jiff::civil::Weekday::Sunday;
 
 /// The skip-unchanged rule: a room may go unopened only when its one
 /// chat-list row's date (`row_date`) is strictly earlier than the KST date
@@ -1650,14 +1647,13 @@ const FULL_SWEEP_DAY: chrono::Weekday = chrono::Weekday::Sun;
 /// it is not in `rooms-failing`, and the cycle is scheduled on a day other than
 /// the full sweep's. Never read, or no usable row, never skips.
 fn would_skip(
-    row_date: Option<chrono::NaiveDate>,
-    last_read: Option<chrono::NaiveDate>,
+    row_date: Option<jiff::civil::Date>,
+    last_read: Option<jiff::civil::Date>,
     files_owed: bool,
     failing: bool,
     scheduled: bool,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
 ) -> bool {
-    use chrono::Datelike;
     scheduled
         && today.weekday() != FULL_SWEEP_DAY
         && !files_owed
@@ -1673,7 +1669,7 @@ fn row_date(
     scan: &crate::rooms::JoinedScan,
     ambiguous: &std::collections::HashSet<String>,
     chat: &ChatConfig,
-) -> Option<chrono::NaiveDate> {
+) -> Option<jiff::civil::Date> {
     let title = crate::rooms::nfc(&chat.name);
     if ambiguous.contains(&title) {
         return None;
@@ -1688,18 +1684,18 @@ fn row_date(
 }
 
 #[cfg(test)]
-type ReadClock = Box<dyn Fn() -> chrono::DateTime<chrono::FixedOffset>>;
+type ReadClock = Box<dyn Fn() -> jiff::ZonedDateTime>;
 
 #[cfg(test)]
 thread_local! {
     static TEST_READ_CLOCK: std::cell::RefCell<Option<ReadClock>> = const { std::cell::RefCell::new(None) };
     /// Stands in for today's KST date in the skip decision and read dates
     /// (tests only).
-    static TEST_TODAY: std::cell::Cell<Option<chrono::NaiveDate>> =
+    static TEST_TODAY: std::cell::Cell<Option<jiff::civil::Date>> =
         const { std::cell::Cell::new(None) };
 }
 
-fn message_reference() -> chrono::DateTime<chrono::FixedOffset> {
+fn message_reference() -> jiff::ZonedDateTime {
     #[cfg(test)]
     if let Some(now) = TEST_READ_CLOCK.with_borrow(|clock| clock.as_ref().map(|now| now())) {
         return now;
@@ -1708,7 +1704,7 @@ fn message_reference() -> chrono::DateTime<chrono::FixedOffset> {
 }
 
 /// Today's KST date for the skip decision and last-read dates.
-fn kst_today() -> chrono::NaiveDate {
+fn kst_today() -> jiff::civil::Date {
     #[cfg(test)]
     if let Some(day) = TEST_TODAY.with(std::cell::Cell::get) {
         return day;
@@ -1898,8 +1894,8 @@ fn send_queue_due(
 /// while one persists (every retry re-claims the day).
 fn claim_line_due(
     runtime: &RuntimeInfo,
-    last_logged: &mut Option<chrono::NaiveDate>,
-    today: chrono::NaiveDate,
+    last_logged: &mut Option<jiff::civil::Date>,
+    today: jiff::civil::Date,
 ) -> bool {
     let due = (runtime.block_logged.is_none() && runtime.collection_error.is_none())
         || *last_logged != Some(today);
@@ -2019,14 +2015,14 @@ fn assigned_slugs(
 pub fn collection_due(
     config: &Config,
     state_dir: &Path,
-    now: &chrono::DateTime<chrono::FixedOffset>,
+    now: &jiff::ZonedDateTime,
     legacy_elapsed: Option<std::time::Duration>,
 ) -> bool {
     if state::is_paused(state_dir) {
         return false;
     }
     if let Some(minutes) = config.schedule_minutes() {
-        let today = now.date_naive();
+        let today = now.date();
         !state::is_daily_claimed(state_dir, today) && *now >= state::schedule_at(today, minutes)
     } else {
         legacy_elapsed.is_none_or(|elapsed| {
@@ -2064,7 +2060,7 @@ pub fn run_loop(
     runtime: std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
 ) {
     runtime.write().unwrap().started_at = Some(state::now_kst_string());
-    match state::prune_daily_claims(&state_dir, state::now_kst().date_naive()) {
+    match state::prune_daily_claims(&state_dir, state::now_kst().date()) {
         Ok(0) => {}
         Ok(removed) => state::log_line(
             &state_dir,
@@ -2094,7 +2090,7 @@ pub fn run_loop(
     let mut last_send_attempt: Option<std::time::Instant> = None;
     let mut backoff = BlockBackoff::default();
     let mut config_backoff = BlockBackoff::default();
-    let mut claim_logged: Option<chrono::NaiveDate> = None;
+    let mut claim_logged: Option<jiff::civil::Date> = None;
     let mut kmsg_note_logged = false;
     loop {
         // Hold from config snapshot through collection and queue processing.
@@ -2154,7 +2150,7 @@ pub fn run_loop(
             mark_cycle_started(&config, &runtime, "scheduled");
             match KakaoClient::resolve(&config) {
                 Ok(client) if !state::is_paused(&state_dir) => {
-                    let today = now.date_naive();
+                    let today = now.date();
                     match state::claim_daily_run(&state_dir, today) {
                         Ok(true) => {
                             if claim_line_due(&runtime.read().unwrap(), &mut claim_logged, today) {
@@ -2236,7 +2232,7 @@ pub fn run_loop(
             };
             next_legacy_attempt = Some(std::time::Instant::now() + delay);
             runtime.write().unwrap().next_poll_at = Some(state::fmt_kst(
-                &(state::now_kst() + chrono::Duration::seconds(delay.as_secs() as i64)),
+                &(state::now_kst() + jiff::SignedDuration::from_secs(delay.as_secs() as i64)),
             ));
         }
 
@@ -2565,7 +2561,7 @@ fn refresh_schedule_runtime(config: &Config, state_dir: &Path, runtime: &mut Run
         .is_none()
         .then_some(config.poll_interval_seconds);
     if let Some(minutes) = config.schedule_minutes() {
-        let today = now.date_naive();
+        let today = now.date();
         let claimed = state::claimed_kst_date(state_dir);
         runtime.schedule_time = config.schedule.as_ref().map(|s| s.time.clone());
         runtime.schedule_timezone = Some("Asia/Seoul".to_string());
@@ -2631,7 +2627,6 @@ fn heartbeat_once(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     /// `status` on the normal chat UI.
     const READY_STATUS: &str = r#"{"ok":true,"granted":true,"running":true,"launched":false,"main_window":true,"chat_ui":true,"logged_in":true,"locked":false,"snapshot":null}"#;
@@ -2641,7 +2636,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, driver) = native_rig(dir, &["Work"]);
-        let today = state::now_kst().date_naive();
+        let today = state::now_kst().date();
         assert!(state::claim_daily_run(dir, today).unwrap());
         let mut runtime = RuntimeInfo {
             files_captured_last_cycle: 4,
@@ -3243,14 +3238,15 @@ esac
         let reply = format!("{}.read.{PAL}", driver.display());
         let once = format!("{reply}.once");
         std::fs::copy(reply, &once).unwrap();
-        let before = start.parse().unwrap();
-        let after = end.parse().unwrap();
+        let before = state::parse_rfc3339(start).unwrap();
+        let after = state::parse_rfc3339(end).unwrap();
         TEST_READ_CLOCK.set(Some(Box::new(move || {
             if Path::new(&once).exists() {
                 before
             } else {
                 after
             }
+            .to_zoned_datetime(state::kst())
         })));
         let report = native_cycle(dir, config, client, &[]);
         TEST_READ_CLOCK.set(None);
@@ -3295,7 +3291,9 @@ esac
                 &room.chat,
                 &room.slug,
                 &read.messages[0],
-                &reference.parse().unwrap(),
+                &state::parse_rfc3339(reference)
+                    .unwrap()
+                    .to_zoned_datetime(state::kst()),
                 1,
                 kakao::ENGINE_NATIVE,
             );
@@ -4500,14 +4498,14 @@ esac
 
         // Retries in a block re-claim the day without repeating the line; a
         // new day's claim is logged.
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 3).unwrap();
+        let today = jiff::civil::Date::new(2026, 10, 3).unwrap();
         let mut claim_logged = None;
         assert!(claim_line_due(&runtime, &mut claim_logged, today));
         assert!(!claim_line_due(&runtime, &mut claim_logged, today));
         assert!(claim_line_due(
             &runtime,
             &mut claim_logged,
-            today.succ_opt().unwrap()
+            today.tomorrow().unwrap()
         ));
 
         // A manual run (pause ignored, its own rooms) that ends unblocked
@@ -4559,7 +4557,7 @@ esac
     fn a_missing_driver_blocks_before_the_claim_with_backoff_and_once_per_state_logging() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let today = state::now_kst().date_naive();
+        let today = state::now_kst().date();
         let error =
             kakao::KakaoError::MissingBinary(format!("{} not installed", kakao::ENGINE_NATIVE))
                 .to_string();
@@ -4691,7 +4689,7 @@ esac
             let (mut config, client, driver) = native_rig(dir, &[BUDDY]);
             config.schedule = Some(crate::config::ScheduleConfig::default());
             set_status_reply(&driver, reply);
-            let today = state::now_kst().date_naive();
+            let today = state::now_kst().date();
             assert!(state::claim_daily_run(dir, today).unwrap());
             let mut runtime = RuntimeInfo::default();
 
@@ -4861,11 +4859,11 @@ esac
         config: &Config,
         client: &KakaoClient,
         runtime: &mut RuntimeInfo,
-        date: u32,
+        date: i8,
         kind: &'static str,
         blocked: bool,
     ) -> CycleReport {
-        TEST_TODAY.with(|today| today.set(chrono::NaiveDate::from_ymd_opt(2026, 12, date)));
+        TEST_TODAY.with(|today| today.set(jiff::civil::Date::new(2026, 12, date).ok()));
         runtime.cycle_kind = Some(kind);
         let report = guarded_cycle(dir, config, client, runtime, &mut |_| {
             if blocked {
@@ -5060,7 +5058,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, _driver) = native_rig(dir, &[BUDDY]);
-        let today = state::now_kst().date_naive();
+        let today = state::now_kst().date();
         assert!(state::claim_daily_run(dir, today).unwrap());
         // A directory in the record's place fails the replace.
         std::fs::create_dir(cycle_record::record_path(&config.sync_root())).unwrap();
@@ -6414,7 +6412,7 @@ esac
                 .collect::<std::collections::HashSet<_>>()
         };
         let now = crate::state::now_kst();
-        let before = ids(&window, now);
+        let before = ids(&window, now.clone());
         assert_eq!(before.len(), window.len());
         assert_eq!(&occurrence_counts(&window)[..3], &[1, 1, 2]);
         window.remove(0);
@@ -6422,7 +6420,7 @@ esac
             time_raw: "09:31".into(),
             ..photo
         });
-        let after = ids(&window, now + chrono::Duration::days(1));
+        let after = ids(&window, now + jiff::Span::new().days(1));
         assert_eq!(after.difference(&before).count(), 1);
     }
 
@@ -6620,7 +6618,10 @@ esac
                     date: date.map(str::to_owned),
                     ..Default::default()
                 },
-                &chrono::DateTime::parse_from_rfc3339("2001-01-01T12:00:00+09:00").unwrap(),
+                &"2001-01-01T12:00:00+09:00"
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .to_zoned_datetime(crate::state::kst()),
                 1,
                 kakao::ENGINE_NATIVE,
             );
@@ -6700,7 +6701,7 @@ esac
             assert_storage_failure(dir, &config, &runtime, "cannot create");
             let failed = RoomsFailing::load(dir);
             let room = &failed.rooms[&report.rooms[0].slug];
-            assert_eq!(room.nights, Some(date));
+            assert_eq!(room.nights, Some(date as u32));
             assert_eq!(room.escalated_at.is_some(), date >= 3);
             if date == 2 {
                 // An incomplete retry between failed nights must neither
@@ -7493,7 +7494,9 @@ esac
         let occurrences = occurrence_counts(&messages);
         assert_eq!(occurrences, vec![1, 2]);
 
-        let reference = "2026-09-02T00:00:00+09:00".parse().unwrap();
+        let reference = state::parse_rfc3339("2026-09-02T00:00:00+09:00")
+            .unwrap()
+            .to_zoned_datetime(state::kst());
         let env1 = kakao::build_envelope(
             "room",
             "slug",
@@ -7617,9 +7620,9 @@ esac
     #[test]
     fn scheduler_wiring_covers_daily_catchup_legacy_and_pause() {
         let tmp = tempfile::tempdir().unwrap();
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 23).unwrap();
-        let before = state::kst().with_ymd_and_hms(2026, 8, 23, 2, 0, 0).unwrap();
-        let after = state::kst().with_ymd_and_hms(2026, 8, 23, 4, 0, 0).unwrap();
+        let date = jiff::civil::Date::new(2026, 8, 23).unwrap();
+        let before = date.at(2, 0, 0, 0).to_zoned_datetime(state::kst()).unwrap();
+        let after = date.at(4, 0, 0, 0).to_zoned_datetime(state::kst()).unwrap();
         let daily = Config {
             schedule: Some(crate::config::ScheduleConfig::default()),
             ..Config::default()
@@ -7987,12 +7990,12 @@ esac
 
     use crate::config::RoomKind;
 
-    fn day(month: u32, date: u32) -> chrono::NaiveDate {
-        chrono::NaiveDate::from_ymd_opt(2026, month, date).unwrap()
+    fn day(month: i8, date: i8) -> jiff::civil::Date {
+        jiff::civil::Date::new(2026, month, date).unwrap()
     }
 
     /// 2026-11-23 is a Monday, 2026-11-22 the full-sweep Sunday.
-    const MONDAY: (u32, u32) = (11, 23);
+    const MONDAY: (i8, i8) = (11, 23);
 
     #[test]
     fn the_skip_decision_table() {
@@ -8104,7 +8107,7 @@ esac
     fn scan_row(
         title: &str,
         kind: RoomKind,
-        date: Option<chrono::NaiveDate>,
+        date: Option<jiff::civil::Date>,
     ) -> crate::rooms::ScanRow {
         crate::rooms::ScanRow {
             title: title.to_string(),
@@ -8199,7 +8202,7 @@ esac
         let scan =
             crate::native::extract_chats(&crate::native::parse_chats_dump(&dump).unwrap(), monday)
                 .unwrap();
-        let dates: Vec<Option<chrono::NaiveDate>> =
+        let dates: Vec<Option<jiff::civil::Date>> =
             scan.rooms.iter().map(|row| row.last_activity).collect();
         assert_eq!(
             dates,
@@ -8207,7 +8210,7 @@ esac
                 Some(monday),
                 Some(day(11, 22)),
                 Some(day(11, 19)),
-                chrono::NaiveDate::from_ymd_opt(2025, 3, 26),
+                jiff::civil::Date::new(2025, 3, 26).ok(),
                 None
             ]
         );
@@ -8347,7 +8350,7 @@ esac
         assert!(!copies.exists(), "first reads do not qualify");
         let read_on = day(MONDAY.0, MONDAY.1);
         let last_read = state::LastRead::load(dir);
-        let dated: Vec<(&str, &str, chrono::NaiveDate)> = last_read
+        let dated: Vec<(&str, &str, jiff::civil::Date)> = last_read
             .rooms
             .iter()
             .map(|(slug, room)| (slug.as_str(), room.name.as_str(), room.date))
@@ -8827,7 +8830,7 @@ esac
                 size_label: "1.0KB".to_string(),
                 // These tests age the press itself, independent of the calendar.
                 expiry: None,
-                pressed_at: state::fmt_kst(&(state::now_kst() - chrono::Duration::days(days_ago))),
+                pressed_at: state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(days_ago))),
                 pressed_at_is_start: true,
                 message_id: None,
                 awaiting: None,
@@ -8844,7 +8847,7 @@ esac
         let (config, _, downloads) = dialog_rig(dir, &["Quiet"]);
         seed_pending(dir, "late.pdf", 0);
         let mut ring = files::FileRing::load(dir);
-        let later = chrono::NaiveDate::from_ymd_opt(2028, 6, 5).unwrap();
+        let later = jiff::civil::Date::new(2028, 6, 5).unwrap();
         let report = files::reconcile_pending(&mut ring, &downloads, &config.sync_root(), later);
         assert_eq!((report.still_pending, report.expired), (1, 0));
     }

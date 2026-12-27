@@ -1133,7 +1133,7 @@ pub fn apply_senders(plan: &SenderRepairPlan, quarantine_dir: &Path) -> Result<(
 struct EngineEnvelope {
     path: PathBuf,
     /// YYYY-MM-DD of `sent_at`.
-    date: chrono::NaiveDate,
+    date: jiff::civil::Date,
     /// Hour*60+minute of `sent_at`'s time of day.
     minutes: u32,
     estimated: bool,
@@ -1210,7 +1210,7 @@ pub fn plan_engines(sync_root: &Path) -> Result<EngineRepairPlan, Refusal> {
                 if anchored[i] {
                     continue;
                 }
-                let day_apart = (kmsg.date - native.date).num_days().abs() <= 1;
+                let day_apart = kmsg.date.duration_since(native.date).as_secs().abs() <= 86_400;
                 if !day_apart {
                     continue;
                 }
@@ -1240,8 +1240,8 @@ pub fn plan_engines(sync_root: &Path) -> Result<EngineRepairPlan, Refusal> {
 
 /// (date, minutes of day) of an RFC-3339 `sent_at`, or `None` when it has no
 /// YYYY-MM-DD and HH:MM to take.
-fn sent_at_parts(sent_at: &str) -> Option<(chrono::NaiveDate, u32)> {
-    let date = chrono::NaiveDate::parse_from_str(sent_at.get(..10)?, "%Y-%m-%d").ok()?;
+fn sent_at_parts(sent_at: &str) -> Option<(jiff::civil::Date, u32)> {
+    let date = jiff::civil::Date::strptime("%Y-%m-%d", sent_at.get(..10)?).ok()?;
     let hhmm = sent_at.get(11..16)?;
     let hour: u32 = hhmm.get(..2)?.parse().ok()?;
     let minute: u32 = hhmm.get(3..5)?.parse().ok()?;

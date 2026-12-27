@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{Datelike, NaiveDate, Weekday};
+use jiff::civil::{Date, Weekday};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -132,7 +132,7 @@ pub struct ScanRow {
     pub title: String,
     pub chat_id: String,
     pub last_message: Option<String>,
-    pub last_activity: Option<NaiveDate>,
+    pub last_activity: Option<Date>,
     /// Sidebar index, 0 = most recent.
     pub row: u32,
     /// 1:1 or group, read from the row's labels.
@@ -149,20 +149,20 @@ pub struct JoinedScan {
 }
 
 /// Today's date in KST, the reference point for relative sidebar labels.
-pub fn today_kst() -> NaiveDate {
-    crate::state::now_kst().date_naive()
+pub fn today_kst() -> Date {
+    crate::state::now_kst().date()
 }
 
 /// Parse a KakaoTalk sidebar date label relative to `today` (KST). Clock
 /// labels mean today; weekday names mean the most recent such weekday before
 /// today; a month/day without a year means this year, or last year when that
 /// would be in the future. Anything unrecognized is `None`.
-pub fn parse_sidebar_date(label: &str, today: NaiveDate) -> Option<NaiveDate> {
+pub fn parse_sidebar_date(label: &str, today: Date) -> Option<Date> {
     let trimmed = label.trim();
     let value = trimmed.to_ascii_lowercase();
     match value.as_str() {
         "today" | "오늘" => return Some(today),
-        "yesterday" | "어제" => return today.pred_opt(),
+        "yesterday" | "어제" => return today.yesterday().ok(),
         _ => {}
     }
     if let Some(weekday) = sidebar_weekday(&value) {
@@ -176,9 +176,9 @@ pub fn parse_sidebar_date(label: &str, today: NaiveDate) -> Option<NaiveDate> {
     // "8월 14일"
     if let Some((month, rest)) = value.split_once('월') {
         if let (Ok(month), Some(Ok(day))) = (
-            month.trim().parse::<u32>(),
+            month.trim().parse::<i8>(),
             rest.split_once('일')
-                .map(|(day, _)| day.trim().parse::<u32>()),
+                .map(|(day, _)| day.trim().parse::<i8>()),
         ) {
             return this_or_last_year(today, month, day);
         }
@@ -189,68 +189,58 @@ pub fn parse_sidebar_date(label: &str, today: NaiveDate) -> Option<NaiveDate> {
         if let Some(month) = MONTHS.iter().position(|month| word.starts_with(month)) {
             if let Ok(day) = day
                 .trim_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u32>()
+                .parse::<i8>()
             {
-                return this_or_last_year(today, month as u32 + 1, day);
+                return this_or_last_year(today, month as i8 + 1, day);
             }
         }
     }
     // "2026-08-14", "2026.08.14" (year first) and "11/4/25" (M/D/YY).
     for separator in ['-', '.', '/'] {
-        let parts: Vec<&str> = trimmed.split(separator).collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let Some(numbers) = parts
-            .iter()
-            .map(|part| part.trim().parse::<u32>().ok())
-            .collect::<Option<Vec<u32>>>()
-        else {
+        let parts: Vec<_> = trimmed.split(separator).map(str::trim).collect();
+        let [first, second, third] = parts.as_slice() else {
             continue;
         };
-        let (year, month, day) = if parts[0].trim().len() == 4 {
-            (numbers[0] as i32, numbers[1], numbers[2])
+        let year_first = first.len() == 4;
+        let (year, month, day) = if year_first {
+            (first, second, third)
         } else {
-            (normalize_year(numbers[2]), numbers[0], numbers[1])
+            (third, first, second)
         };
-        return NaiveDate::from_ymd_opt(year, month, day);
+        let mut year: i16 = year.parse().ok()?;
+        if !year_first && year < 100 {
+            year += 2000;
+        }
+        return Date::new(year, month.parse().ok()?, day.parse().ok()?).ok();
     }
     None
 }
 
-fn normalize_year(year: u32) -> i32 {
-    if year < 100 {
-        2000 + year as i32
-    } else {
-        year as i32
-    }
-}
-
-fn this_or_last_year(today: NaiveDate, month: u32, day: u32) -> Option<NaiveDate> {
-    let candidate = NaiveDate::from_ymd_opt(today.year(), month, day)?;
+fn this_or_last_year(today: Date, month: i8, day: i8) -> Option<Date> {
+    let candidate = Date::new(today.year(), month, day).ok()?;
     if candidate > today {
-        return NaiveDate::from_ymd_opt(today.year() - 1, month, day);
+        return Date::new(today.year() - 1, month, day).ok();
     }
     Some(candidate)
 }
 
 fn sidebar_weekday(value: &str) -> Option<Weekday> {
     Some(match value {
-        "월요일" | "monday" => Weekday::Mon,
-        "화요일" | "tuesday" => Weekday::Tue,
-        "수요일" | "wednesday" => Weekday::Wed,
-        "목요일" | "thursday" => Weekday::Thu,
-        "금요일" | "friday" => Weekday::Fri,
-        "토요일" | "saturday" => Weekday::Sat,
-        "일요일" | "sunday" => Weekday::Sun,
+        "월요일" | "monday" => Weekday::Monday,
+        "화요일" | "tuesday" => Weekday::Tuesday,
+        "수요일" | "wednesday" => Weekday::Wednesday,
+        "목요일" | "thursday" => Weekday::Thursday,
+        "금요일" | "friday" => Weekday::Friday,
+        "토요일" | "saturday" => Weekday::Saturday,
+        "일요일" | "sunday" => Weekday::Sunday,
         _ => return None,
     })
 }
 
-fn most_recent_weekday(today: NaiveDate, weekday: Weekday) -> Option<NaiveDate> {
-    let mut date = today.pred_opt()?;
+fn most_recent_weekday(today: Date, weekday: Weekday) -> Option<Date> {
+    let mut date = today.yesterday().ok()?;
     while date.weekday() != weekday {
-        date = date.pred_opt()?;
+        date = date.yesterday().ok()?;
     }
     Some(date)
 }
@@ -382,9 +372,7 @@ pub fn merge(scan: &JoinedScan, config: &Config, previous: Option<&RoomsFile>) -
                 managed: flags.is_some_and(|c| c.enabled),
                 send_allowed: !ambiguous && flags.is_some_and(|c| c.send_allowed),
                 priority: flags.map_or("medium", |c| c.priority.as_str()).to_string(),
-                last_activity: own(room
-                    .last_activity
-                    .map(|date| date.format("%Y-%m-%d").to_string())),
+                last_activity: own(room.last_activity.map(|date| date.to_string())),
                 scan_row: Some(room.row),
                 ambiguous,
                 kind: flags
@@ -651,12 +639,12 @@ mod tests {
     use super::*;
 
     /// A Wednesday, so the weekday cases have a known answer.
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 9, 2).unwrap()
+    fn today() -> Date {
+        Date::new(2026, 9, 2).unwrap()
     }
 
-    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    fn date(year: i16, month: i8, day: i8) -> Date {
+        Date::new(year, month, day).unwrap()
     }
 
     fn scan_row(title: &str, row: u32, kind: Option<RoomKind>) -> ScanRow {

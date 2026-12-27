@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveTime};
+use jiff::{civil::Date, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -680,26 +680,24 @@ pub fn strip_unread_prefix(text: &str) -> &str {
 /// day. THIS IS APPROXIMATE — messages older than ~24h, or read around
 /// midnight, can be dated incorrectly. When the read carries a per-message
 /// date, `sent_at_with_date` is exact instead.
-pub fn derive_sent_at(time_raw: &str, reference: &DateTime<FixedOffset>) -> DateTime<FixedOffset> {
-    let Some((hour, minute)) = parse_time_raw(time_raw) else {
-        return *reference;
-    };
-    let Some(time) = NaiveTime::from_hms_opt(hour, minute, 0) else {
-        return *reference;
-    };
-    let date = reference.date_naive();
-    let Some(candidate) = date
-        .and_time(time)
-        .and_local_timezone(kst_offset(reference))
-        .single()
-    else {
-        return *reference;
+pub fn derive_sent_at(time_raw: &str, reference: &ZonedDateTime) -> ZonedDateTime {
+    let Some(candidate) = on_date(reference.date(), time_raw, reference) else {
+        return reference.clone();
     };
     if candidate > *reference {
-        candidate - chrono::Duration::days(1)
+        candidate.yesterday().unwrap_or_else(|_| reference.clone())
     } else {
         candidate
     }
+}
+
+fn on_date(date: Date, time_raw: &str, reference: &ZonedDateTime) -> Option<ZonedDateTime> {
+    // parse_time_raw already checks the hour and minute ranges.
+    let (hour, minute) = parse_time_raw(time_raw)?;
+    reference
+        .time_zone()
+        .to_zoned_datetime(date.at(hour as i8, minute as i8, 0, 0))
+        .ok()
 }
 
 /// Derive sent_at from a per-message date and time_raw, when available.
@@ -708,37 +706,19 @@ pub fn derive_sent_at(time_raw: &str, reference: &DateTime<FixedOffset>) -> Date
 pub fn sent_at_with_date(
     date: &Option<String>,
     time_raw: &str,
-    reference: &DateTime<FixedOffset>,
-) -> DateTime<FixedOffset> {
-    let Some(date_str) = date else {
-        return derive_sent_at(time_raw, reference);
-    };
-
-    let Ok(naive_date) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
-        return derive_sent_at(time_raw, reference);
-    };
-
-    let Some((hour, minute)) = parse_time_raw(time_raw) else {
-        return derive_sent_at(time_raw, reference);
-    };
-
-    let Some(time) = NaiveTime::from_hms_opt(hour, minute, 0) else {
-        return derive_sent_at(time_raw, reference);
-    };
-
-    match naive_date
-        .and_time(time)
-        .and_local_timezone(kst_offset(reference))
-        .single()
-    {
-        Some(dt) => dt,
-        None => derive_sent_at(time_raw, reference),
-    }
+    reference: &ZonedDateTime,
+) -> ZonedDateTime {
+    dated_time(date.as_deref(), time_raw, reference)
+        .unwrap_or_else(|| derive_sent_at(time_raw, reference))
 }
 
-fn kst_offset(reference: &DateTime<FixedOffset>) -> FixedOffset {
-    // Keep the reference's own offset (tests may use +09:00 explicitly).
-    *reference.offset()
+fn dated_time(
+    date: Option<&str>,
+    time_raw: &str,
+    reference: &ZonedDateTime,
+) -> Option<ZonedDateTime> {
+    let date = Date::strptime("%Y-%m-%d", date?).ok()?;
+    on_date(date, time_raw, reference)
 }
 
 // ---------------------------------------------------------------------------
@@ -923,17 +903,13 @@ pub fn build_envelope(
     chat: &str,
     room_slug: &str,
     raw: &RawMessage,
-    reference: &DateTime<FixedOffset>,
+    reference: &ZonedDateTime,
     occurrence: u32,
     engine: &str,
 ) -> Envelope {
-    let sent_at = fmt_kst(&sent_at_with_date(&raw.date, &raw.time_raw, reference));
-    let sent_at_estimated = !matches!(
-        raw.date
-            .as_deref()
-            .map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")),
-        Some(Ok(_))
-    ) || parse_time_raw(&raw.time_raw).is_none();
+    let dated = dated_time(raw.date.as_deref(), &raw.time_raw, reference);
+    let sent_at_estimated = dated.is_none();
+    let sent_at = fmt_kst(&dated.unwrap_or_else(|| derive_sent_at(&raw.time_raw, reference)));
     let captured_at = fmt_kst(&now_kst());
     let time_key = identity_time_key(raw, (!sent_at_estimated).then_some(&sent_at));
     let hash = identity_hash(chat, raw, time_key, occurrence);
@@ -1314,12 +1290,14 @@ impl KakaoClient {
 mod tests {
     use super::*;
     use crate::state::kst;
-    use chrono::{Datelike, TimeZone, Timelike};
 
     const NATIVE_DUMP: &str = include_str!("../fixtures/native/one-to-one-en.json");
 
-    fn kst_datetime(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<FixedOffset> {
-        kst().with_ymd_and_hms(y, mo, d, h, mi, 0).single().unwrap()
+    fn kst_datetime(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> ZonedDateTime {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, 0, 0)
+            .to_zoned_datetime(kst())
+            .unwrap()
     }
 
     #[test]
@@ -1810,16 +1788,20 @@ mod tests {
             ENGINE_NATIVE,
         );
 
-        assert_ne!(envelope1.message.id, envelope2.message.id);
+        // Freeze both bus identities independently of the time parser and
+        // hash helper. Only an observed date enters the identity.
+        assert_eq!(
+            envelope1.message.id,
+            "sha256:e0745934af9625a7ba191be0368e8d4fd79bd6fa2c836308efca5eca8a755a30"
+        );
         assert_eq!(
             envelope2.message.id,
-            format!(
-                "sha256:{}",
-                message_hash("Garden Club", "2026-08-13T14:05", "Alice", "hello")
-            )
+            "sha256:8a1a262f64c49647bcd280f7e5e9196de5fa1708c773f44d7e5b3a5789897cae"
         );
-        // But sent_at should differ (one uses derived date, one uses provided date)
-        assert_ne!(envelope1.message.sent_at, envelope2.message.sent_at);
+        assert!(envelope1.message.sent_at_estimated);
+        assert!(!envelope2.message.sent_at_estimated);
+        assert_eq!(envelope1.message.sent_at, "2026-09-01T14:05:00+09:00");
+        assert_eq!(envelope2.message.sent_at, "2026-08-13T14:05:00+09:00");
     }
 
     #[test]

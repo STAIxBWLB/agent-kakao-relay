@@ -50,8 +50,7 @@ impl CycleEntry {
     }
 
     fn duration_seconds(&self) -> i64 {
-        let seconds =
-            |at: &str| chrono::DateTime::parse_from_rfc3339(at).map_or(0, |at| at.timestamp());
+        let seconds = |at: &str| state::parse_rfc3339(at).map_or(0, |at| at.as_second());
         (seconds(&self.finished_at) - seconds(&self.started_at)).max(0)
     }
 }
@@ -129,7 +128,9 @@ pub fn record_path(sync_root: &Path) -> PathBuf {
 /// A new cycle id: the current UTC time to the nanosecond. Cycles never
 /// overlap, so it is unique without a counter, across restarts too.
 pub fn new_cycle_id() -> String {
-    chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ").to_string()
+    jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%S%.9fZ")
+        .to_string()
 }
 
 /// Publish `entry` as the last ended cycle. `known` is updated before the
@@ -326,6 +327,13 @@ mod tests {
     }
 
     #[test]
+    fn cycle_ids_keep_nine_fractional_digits_and_utc_suffix() {
+        let id = new_cycle_id();
+        assert_eq!(id.len(), "20261222T193000.000000000Z".len());
+        assert!(jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S%.9fZ", &id).is_ok());
+    }
+
+    #[test]
     fn the_published_fields_are_the_contract() {
         let tmp = tempfile::tempdir().unwrap();
         publish(tmp.path(), tmp.path(), entry("a", 3, 1), &mut None).unwrap();
@@ -433,9 +441,9 @@ mod tests {
     fn the_history_keeps_sixty_nights_and_starts_empty_when_corrupt() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let first = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let first = jiff::civil::Date::new(2026, 1, 1).unwrap();
         for day in 0..63 {
-            let date = (first + chrono::Days::new(day)).to_string();
+            let date = (first + jiff::Span::new().days(day)).to_string();
             record_night(dir, &night(&date, CycleOutcome::Completed, (1, 0), 0), 0).unwrap();
         }
         let kept = nights(dir).unwrap();

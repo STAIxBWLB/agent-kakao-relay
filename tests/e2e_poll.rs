@@ -493,7 +493,7 @@ fn manual_cycle_ignores_pause_never_claims_and_reports_selected_rooms() {
     // The daily schedule is untouched, and the relay is still paused.
     assert!(!state::is_daily_claimed(
         &rig.state_dir,
-        state::now_kst().date_naive()
+        state::now_kst().date()
     ));
     assert!(state::is_paused(&rig.state_dir));
 }

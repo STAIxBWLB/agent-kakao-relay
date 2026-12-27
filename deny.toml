@@ -11,8 +11,7 @@ all-features = true
 unmaintained = "all"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained release; replacing it touches message times and the daily claim. Remove this entry once chrono is replaced." },
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml comes only through serde_yaml, which reads and writes the local config.yaml. Remove this entry once serde_yaml is replaced." },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained and used only through serde_yaml for local config.yaml. Alternatives change unknown values or reject accepted keys. Review by 2027-06-30, sooner if a vulnerability is reported or a compatible replacement is available." },
 ]
 
 [licenses]

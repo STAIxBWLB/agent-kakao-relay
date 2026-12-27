@@ -1067,9 +1067,7 @@ fn apply_registration_observation(
     if let Some((row, _)) = found {
         entry.scan_row = Some(row.row);
         entry.chat_id = Some(row.chat_id.clone());
-        entry.last_activity = row
-            .last_activity
-            .map(|date| date.format("%Y-%m-%d").to_string());
+        entry.last_activity = row.last_activity.map(|date| date.to_string());
         entry.kind = configured_kind.or(row.kind);
     } else {
         entry.scan_row = None;
@@ -2331,7 +2329,6 @@ esac
     #[tokio::test]
     async fn status_lists_room_blockers_and_resolutions() {
         use crate::kakao::BlockerCause;
-        use chrono::TimeZone;
         let tmp = tempfile::tempdir().unwrap();
         let config: Config = serde_yaml::from_str(&format!(
             "sync_root: {}\nchats:\n  - {{name: Garden Club, enabled: true, priority: medium, send_allowed: false}}\n  - {{name: Chess Circle, enabled: true, priority: medium, send_allowed: false}}\n",
@@ -2339,8 +2336,9 @@ esac
         ))
         .unwrap();
         let state_dir = tmp.path().join("state");
-        let now = state::kst()
-            .with_ymd_and_hms(2026, 10, 9, 3, 17, 10)
+        let now = jiff::civil::date(2026, 10, 9)
+            .at(3, 17, 10, 0)
+            .to_zoned_datetime(state::kst())
             .unwrap();
         let mut failing = state::RoomsFailing::default();
         let refusal = "driver refused: <garden> (2 rows titled; direct 1, group 1)";
@@ -4044,7 +4042,7 @@ chats:
                 chat_id: "fresh-row-id".into(),
                 row: 4,
                 kind: Some(RoomKind::Direct),
-                last_activity: chrono::NaiveDate::from_ymd_opt(2026, 10, 9),
+                last_activity: jiff::civil::Date::new(2026, 10, 9).ok(),
                 last_message: Some("private observed preview".into()),
             }],
             unnamed_rows: 0,
@@ -4114,7 +4112,7 @@ chats:
                     chat_id: "scanned-twin-id".into(),
                     row: 8,
                     kind: observed_kind,
-                    last_activity: chrono::NaiveDate::from_ymd_opt(2026, 10, 9),
+                    last_activity: jiff::civil::Date::new(2026, 10, 9).ok(),
                     last_message: Some("scanned twin private preview".into()),
                 }],
                 unnamed_rows: 0,

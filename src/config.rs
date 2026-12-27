@@ -884,7 +884,11 @@ mod tests {
         // section it doesn't know about just by loading and re-saving.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
-        fs::write(&path, "read_limit: 12\nfuture_section:\n  a: 1\n").unwrap();
+        fs::write(
+            &path,
+            "read_limit: 12\nfuture_section:\n  a: 1\n  flags: [yes, 0644, '~']\n  3: future\n",
+        )
+        .unwrap();
 
         let config = Config::load(&path).unwrap();
         assert_eq!(config.read_limit, 12);
@@ -896,6 +900,7 @@ mod tests {
         config.save(&path).unwrap();
         let reloaded = Config::load(&path).unwrap();
         assert_eq!(reloaded.read_limit, 12);
+        assert_eq!(reloaded.extra, config.extra);
         assert_eq!(
             reloaded
                 .extra

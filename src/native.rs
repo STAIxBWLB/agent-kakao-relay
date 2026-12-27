@@ -11,7 +11,7 @@
 //! label from below, where KakaoTalk prints it, rather than the last label
 //! seen above.
 
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -474,7 +474,7 @@ fn is_time_text(label: &str) -> bool {
 }
 
 /// `YYYY-M-D` / `YYYY.M.D` / `YYYY/M/D` at the start of `text`.
-fn parse_ymd_prefix(text: &str) -> Option<((i32, u32, u32), &str)> {
+fn parse_ymd_prefix(text: &str) -> Option<((i16, i8, i8), &str)> {
     let (year, rest) = take_digits(text);
     if year.len() != 4 {
         return None;
@@ -494,7 +494,7 @@ fn parse_ymd_prefix(text: &str) -> Option<((i32, u32, u32), &str)> {
 }
 
 /// `M월 D일` at the start of `text`.
-fn parse_korean_md_prefix(text: &str) -> Option<((u32, u32), &str)> {
+fn parse_korean_md_prefix(text: &str) -> Option<((i8, i8), &str)> {
     let (month, rest) = take_digits(text);
     if month.is_empty() || month.len() > 2 {
         return None;
@@ -524,19 +524,19 @@ fn trailing_token_ok(rest: &str) -> bool {
 /// A body that is really a date separator between bubbles, as `YYYY-MM-DD`.
 /// `M월 D일` carries no year: it is this year, or last year when that would
 /// put the separator in the future.
-fn parse_date_separator(text: &str, today: NaiveDate) -> Option<String> {
+fn parse_date_separator(text: &str, today: Date) -> Option<String> {
     if let Some(((year, month, day), rest)) = parse_ymd_prefix(text) {
         if trailing_token_ok(rest) {
-            return NaiveDate::from_ymd_opt(year, month, day).map(fmt_date);
+            return Date::new(year, month, day).ok().map(fmt_date);
         }
     }
     let ((month, day), rest) = parse_korean_md_prefix(text)?;
     if !trailing_token_ok(rest) {
         return None;
     }
-    let date = NaiveDate::from_ymd_opt(today.year(), month, day)?;
-    if date > today + chrono::Duration::days(2) {
-        return NaiveDate::from_ymd_opt(today.year() - 1, month, day).map(fmt_date);
+    let date = Date::new(today.year(), month, day).ok()?;
+    if date > today + jiff::Span::new().days(2) {
+        return Date::new(today.year() - 1, month, day).ok().map(fmt_date);
     }
     Some(fmt_date(date))
 }
@@ -558,7 +558,7 @@ fn parse_help_date(help: &str) -> Option<String> {
 }
 
 /// `2026. 9. 10.`
-fn parse_dotted_ymd(text: &str) -> Option<NaiveDate> {
+fn parse_dotted_ymd(text: &str) -> Option<Date> {
     let (year, rest) = take_digits(text);
     if year.len() != 4 {
         return None;
@@ -571,11 +571,11 @@ fn parse_dotted_ymd(text: &str) -> Option<NaiveDate> {
     if day.is_empty() || day.len() > 2 {
         return None;
     }
-    NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+    Date::new(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?).ok()
 }
 
 /// `8/31/26` or `8/31/2026`: month, day, then a two- or four-digit year.
-fn parse_us_short_date(text: &str) -> Option<NaiveDate> {
+fn parse_us_short_date(text: &str) -> Option<Date> {
     let (month, rest) = take_digits(text);
     if month.is_empty() || month.len() > 2 {
         return None;
@@ -585,16 +585,16 @@ fn parse_us_short_date(text: &str) -> Option<NaiveDate> {
         return None;
     }
     let (year, _) = take_digits(rest.strip_prefix('/')?);
-    let year: i32 = match year.len() {
-        2 => 2000 + year.parse::<i32>().ok()?,
+    let year: i16 = match year.len() {
+        2 => 2000 + year.parse::<i16>().ok()?,
         4 => year.parse().ok()?,
         _ => return None,
     };
-    NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
+    Date::new(year, month.parse().ok()?, day.parse().ok()?).ok()
 }
 
-fn fmt_date(date: NaiveDate) -> String {
-    date.format("%Y-%m-%d").to_string()
+fn fmt_date(date: Date) -> String {
+    date.to_string()
 }
 
 fn has_attachment_extension(text: &str) -> bool {
@@ -857,10 +857,7 @@ pub fn row_kind(items: &[DumpItem]) -> Option<RoomKind> {
 /// below it).
 /// Rows that share a title are all kept, each with its kind: telling them
 /// apart, or marking the title ambiguous, is `rooms::by_title`'s.
-pub fn extract_chats(
-    dump: &ChatsDump,
-    today: NaiveDate,
-) -> Result<crate::rooms::JoinedScan, String> {
+pub fn extract_chats(dump: &ChatsDump, today: Date) -> Result<crate::rooms::JoinedScan, String> {
     let mut rooms: Vec<crate::rooms::ScanRow> = Vec::new();
     let mut unnamed_rows = 0u32;
     for row in &dump.rows {
@@ -936,13 +933,13 @@ impl TimeMeta {
 
 /// `extract_messages` with the reference day pinned, so date separators
 /// without a year are testable.
-fn extract_at(dump: &ReadDump, limit: u32, today: NaiveDate) -> ReadOutput {
+fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput {
     extract_with_row_times(dump, limit, today, None).0
 }
 
 /// File capture uses the same time rule on its own flattened row snapshot.
 pub(crate) fn file_row_times(dump: &ReadDump) -> std::collections::HashMap<usize, String> {
-    extract_with_row_times(dump, u32::MAX, chrono::Local::now().date_naive(), None).1
+    extract_with_row_times(dump, u32::MAX, jiff::ZonedDateTime::now().date(), None).1
 }
 
 /// Trace only the successful read requested by the shadow poller. Source
@@ -1013,7 +1010,7 @@ fn is_notice(row: &DumpRow, transcript: Option<&Frame>) -> bool {
 fn extract_with_row_times(
     dump: &ReadDump,
     limit: u32,
-    today: NaiveDate,
+    today: Date,
     mut trace: Option<&mut serde_json::Value>,
 ) -> (ReadOutput, std::collections::HashMap<usize, String>) {
     let transcript = dump.transcript.as_ref();
@@ -1477,14 +1474,14 @@ mod tests {
     const PHOTO_ANCHOR: &str = include_str!("../fixtures/native/photo-anchor.json");
     const LONG_MESSAGE: &str = include_str!("../fixtures/native/long-message.json");
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 9, 11).unwrap()
+    fn today() -> Date {
+        Date::new(2026, 9, 11).unwrap()
     }
 
     /// A Sunday, so the "Yesterday" case lands on a Saturday and the
     /// weekday cases have known answers.
-    fn chats_today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 9, 20).unwrap()
+    fn chats_today() -> Date {
+        Date::new(2026, 9, 20).unwrap()
     }
 
     /// (author, body, time_raw, date) for every message, in order.
@@ -2147,7 +2144,10 @@ mod tests {
         // `existing_fixture_ids_are_unchanged` pins the ids of this fixture.
         assert_eq!(file.attachment_names, ["회의자료_초안.pdf"]);
         assert!(out.messages[1].attachment_names.is_empty());
-        let reference = chrono::DateTime::parse_from_rfc3339("2026-09-11T12:00:00+09:00").unwrap();
+        let reference = "2026-09-11T12:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let envelope = crate::kakao::build_envelope(
             &dump.chat,
             "room",
@@ -2284,7 +2284,10 @@ mod tests {
         let out = extract_at(&parse_dump(json).unwrap(), 30, today());
         let authors: Vec<&str> = out.messages.iter().map(|m| m.author.as_str()).collect();
         assert_eq!(authors, [UNKNOWN_AUTHOR, UNKNOWN_AUTHOR, SELF_AUTHOR]);
-        let reference = chrono::DateTime::parse_from_rfc3339("2026-09-11T12:00:00+09:00").unwrap();
+        let reference = "2026-09-11T12:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let is_me: Vec<bool> = out
             .messages
             .iter()
@@ -2318,7 +2321,10 @@ mod tests {
             ]
         );
         assert!(out.messages.iter().all(|m| m.attachment_count == 1));
-        let reference = chrono::DateTime::parse_from_rfc3339("2026-10-03T17:00:00+09:00").unwrap();
+        let reference = "2026-10-03T17:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let is_me: Vec<bool> = out
             .messages
             .iter()
@@ -3613,12 +3619,9 @@ mod tests {
         let shop = &scan.rooms[2];
         assert_eq!(shop.title, "마루상점");
         // Yesterday with a Sunday reference = Saturday 2026-09-19.
-        assert_eq!(shop.last_activity, NaiveDate::from_ymd_opt(2026, 9, 19));
+        assert_eq!(shop.last_activity, Date::new(2026, 9, 19).ok());
         // 김가온 row: count before the date label does not hide it.
-        assert_eq!(
-            scan.rooms[1].last_activity,
-            NaiveDate::from_ymd_opt(2026, 9, 19)
-        );
+        assert_eq!(scan.rooms[1].last_activity, Date::new(2026, 9, 19).ok());
     }
 
     /// "300+" is an unread overflow, not a date: the row keeps a real date
@@ -3627,23 +3630,14 @@ mod tests {
     fn unread_overflow_does_not_hide_the_date() {
         let scan = extract_chats(&chats_dump(), chats_today()).unwrap();
         assert_eq!(scan.rooms[3].title, "나래산악친구들");
-        assert_eq!(
-            scan.rooms[3].last_activity,
-            NaiveDate::from_ymd_opt(2026, 9, 19)
-        );
+        assert_eq!(scan.rooms[3].last_activity, Date::new(2026, 9, 19).ok());
     }
 
     #[test]
     fn parses_absolute_date_labels() {
         let scan = extract_chats(&chats_dump(), chats_today()).unwrap();
-        assert_eq!(
-            scan.rooms[0].last_activity,
-            NaiveDate::from_ymd_opt(2026, 9, 16)
-        );
-        assert_eq!(
-            scan.rooms[4].last_activity,
-            NaiveDate::from_ymd_opt(2026, 8, 30)
-        );
+        assert_eq!(scan.rooms[0].last_activity, Date::new(2026, 9, 16).ok());
+        assert_eq!(scan.rooms[4].last_activity, Date::new(2026, 8, 30).ok());
     }
 
     /// The pinned room at the top of the sidebar can be older than the rooms
