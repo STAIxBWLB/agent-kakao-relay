@@ -840,7 +840,7 @@ fn poll_once_with_guard(
         // leaves one behind on success, on a room-title mismatch and on a
         // read error alike, and an open window is what corrupts later scans.
         let room_files = chat.enabled && chat.files_allowed;
-        let photos_on = files_on && config.files.allows_photos(chat);
+        let photos_allowed = config.files.allows_photos(chat);
         let windows_kept = (files_on && room_files) || expand_on;
         let mut open_windows = windows_to_close(windows_kept, &chat.name, None);
         // Recheck between rooms: a previous read or a user action may have
@@ -870,7 +870,7 @@ fn poll_once_with_guard(
                 chat.kind,
                 would_skip.then_some(&mut structure),
                 day,
-                photos_on,
+                files_on && photos_allowed,
             )
         };
         // The day the transcript is read, taken before the read so it
@@ -1064,6 +1064,9 @@ fn poll_once_with_guard(
                     dedupe.resume.remove(&chat.name)
                 };
                 count.read = output.messages.len();
+                // Only the first read needs a cutoff for historical photos.
+                // Later batches already use the room mark in should_write.
+                let first_collection = !dedupe.high_water.contains_key(&chat.name);
                 let plan = filing::filing_plan(
                     &output.messages,
                     config.read_limit as usize,
@@ -1086,6 +1089,7 @@ fn poll_once_with_guard(
                 let mut files_news = 0;
                 let mut photo_started = None;
                 let mut photo_presses = 0;
+                let mut outside_first_day = 0u32;
                 let mut photo_skips = std::collections::BTreeMap::<String, u32>::new();
                 let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
@@ -1173,30 +1177,41 @@ fn poll_once_with_guard(
                                     report.new_messages += 1;
                                     // A new envelope supplies the actual occurrence ID.
                                     // Never reconstruct a photo link from time or filename.
-                                    if photos_on
-                                        && transcript_read
+                                    let single_photo = photos_allowed
                                         && raw.is_photo_only()
-                                        && raw.image_count == 1
-                                        && i >= count
-                                            .read
-                                            .saturating_sub(config.read_limit as usize)
+                                        && raw.image_count == 1;
+                                    if single_photo
+                                        && first_collection
                                         && raw
                                             .date
                                             .as_deref()
-                                            .is_none_or(|date| date == read_day.to_string())
+                                            .is_some_and(|date| date != read_day.to_string())
                                     {
+                                        outside_first_day += 1;
+                                    } else if single_photo {
                                         use files::photos::{CaptureError::*, PhotoWait};
-                                        let started = *photo_started
-                                            .get_or_insert_with(std::time::Instant::now);
-                                        let deadline = room_budget
-                                            .and_then(|budget| started.checked_add(budget));
-                                        let result = if dialog_left_open.is_some() {
+                                        let result = if report.files_deferred.is_some() {
+                                            Err(Skipped("file capture deferred".into()))
+                                        } else if !files_on {
+                                            Err(Skipped("file capture unavailable".into()))
+                                        } else if !transcript_read {
+                                            Err(Skipped("transcript not ready".into()))
+                                        } else if i < count
+                                            .read
+                                            .saturating_sub(config.read_limit as usize)
+                                        {
+                                            Err(Skipped("outside read_limit window".into()))
+                                        } else if dialog_left_open.is_some() {
                                             Err(Skipped("unresolved input".into()))
                                         } else if photo_presses >= config.files.per_cycle_limit {
                                             Err(Skipped("files.per_cycle_limit reached".into()))
                                         } else if honor_pause && state::is_paused(state_dir) {
                                             Err(Skipped("collection paused".into()))
                                         } else {
+                                            let started = *photo_started
+                                                .get_or_insert_with(std::time::Instant::now);
+                                            let deadline = room_budget
+                                                .and_then(|budget| started.checked_add(budget));
                                             files::photos::capture(
                                                 config,
                                                 state_dir,
@@ -1262,12 +1277,20 @@ fn poll_once_with_guard(
                         filed,
                     );
                 }
+                let skip_note = |skipped: u32, reason: &str| {
+                    let unit = if skipped == 1 { "photo" } else { "photos" };
+                    format!("{slug}: {skipped} {unit} skipped ({reason}). No automatic retry.")
+                };
+                if outside_first_day > 0 {
+                    state::log_line(
+                        state_dir,
+                        &skip_note(outside_first_day, "outside first collection day"),
+                    );
+                }
                 for (reason, skipped) in photo_skips {
                     count.files_failed += skipped;
                     report.files_failed += skipped;
-                    let unit = if skipped == 1 { "photo" } else { "photos" };
-                    let note =
-                        format!("{slug}: {skipped} {unit} skipped ({reason}). No automatic retry.");
+                    let note = skip_note(skipped, &reason);
                     state::log_line(state_dir, &note);
                     runtime.push_error(note);
                 }
@@ -3441,7 +3464,13 @@ case "$1" in
     n=$(( $(cat "$0.chats.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.chats.n"
     reply="$0.chats.$n"; [ -f "$reply" ] || reply="$0.chats"
     cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0 ;;
-  download-photo) cat "$0.photo"; exit 1 ;;
+  download-photo)
+    if [ -f "$0.png" ]; then
+      cat "$0.png" > "$(dirname "$0")/downloads/fixture.png" || exit 1
+      echo '{{"ok":true,"menu_closed":true}}'
+      exit 0
+    fi
+    cat "$0.photo"; exit 1 ;;
   expand)
     line=$(head -n 1 "$0.expand.seq" 2>/dev/null); tail -n +2 "$0.expand.seq" > "$0.expand.seq.t" 2>/dev/null; mv "$0.expand.seq.t" "$0.expand.seq" 2>/dev/null
     [ -n "$line" ] || line='{{"error":"no expand reply set"}}'
@@ -7089,6 +7118,165 @@ esac
             }
         }
         dump.to_string()
+    }
+
+    fn night_photo_rig(dir: &Path, marked: bool, ready: bool) -> (Config, KakaoClient) {
+        let (mut config, client, _) = dialog_rig(dir, &[BUDDY]);
+        config.timezone = Some(state::kst());
+        config.files.photos_enabled = true;
+        config.chats[0].photos_allowed = true;
+        if marked {
+            let mut store = DedupeStore::default();
+            store.observe_high_water(BUDDY, "2026-10-08T03:00:00+09:00");
+            store.save(dir).unwrap();
+        }
+        let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+            BUDDY,
+            &[
+                ("Ari", "photo", "21:00", Some("2026-10-08")),
+                ("Ari", "after", "21:01", None),
+            ],
+        )))
+        .unwrap();
+        dump["ready"] = ready.into();
+        dump["photo_sha256"] = "a".repeat(64).into();
+        let driver = client.driver();
+        std::fs::write(
+            format!("{}.read.{BUDDY}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            driver.with_extension("png"),
+            [137, 80, 78, 71, 13, 10, 26, 10, 1],
+        )
+        .unwrap();
+        (config, client)
+    }
+
+    fn night_photo_cycle(dir: &Path, config: &Config, client: &KakaoClient) -> CycleReport {
+        let clock = state::parse_rfc3339("2026-10-09T03:00:00+09:00")
+            .unwrap()
+            .to_zoned_datetime(config.time_zone());
+        let prior = TEST_TODAY.with(|day| day.replace(Some(clock.date())));
+        TEST_READ_CLOCK.set(Some(Box::new(move || clock.clone())));
+        let report = poll_once_with_guard(
+            config,
+            &config.managed_chats(),
+            client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            false,
+            &mut |_| {},
+            Some(Box::new(ClosingUi {
+                closed: Default::default(),
+            })),
+        );
+        TEST_READ_CLOCK.set(None);
+        TEST_TODAY.with(|day| day.set(prior));
+        report
+    }
+
+    #[test]
+    fn previous_evening_photo_is_linked_once_or_logged_as_first_collection_history() {
+        for marked in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = night_photo_rig(dir, marked, true);
+            let first = night_photo_cycle(dir, &config, &client);
+            assert_eq!(first.new_messages, 2);
+            assert_eq!(first.files_captured, u32::from(marked));
+            assert_eq!(first.files_failed, 0);
+            assert_eq!(first.rooms[0].files_failed, 0);
+            assert!(first.rooms[0].error.is_none());
+            assert!(!first.collection_blocked);
+            let second = night_photo_cycle(dir, &config, &client);
+            assert_eq!((second.new_messages, second.files_captured), (0, 0));
+            assert_eq!(
+                driver_args(client.driver())
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                usize::from(marked)
+            );
+            let log = std::fs::read_to_string(dir.join("relay.log")).unwrap();
+            assert_eq!(
+                log.matches("1 photo skipped (outside first collection day)")
+                    .count(),
+                usize::from(!marked)
+            );
+            let manifest = config.sync_root().join("media/captured.jsonl");
+            if marked {
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+                let slug = &first.rooms[0].slug;
+                let envelope = config
+                    .sync_root()
+                    .join("messages")
+                    .join(slug)
+                    .join("2026-10-08")
+                    .join(format!(
+                        "210000-{}.json",
+                        kakao::id_prefix(entry["message_id"].as_str().unwrap())
+                    ));
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(envelope).unwrap()).unwrap();
+                assert_eq!(saved["message"]["id"], entry["message_id"]);
+                assert_eq!(saved["message"]["attachments"][0]["type"], "photo");
+            } else {
+                assert!(!manifest.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn photo_skips_explain_unavailable_capture_only_for_consented_rooms() {
+        for (case, reason) in [
+            ("storage", Some("file capture deferred")),
+            ("unconfigured", Some("file capture unavailable")),
+            ("rendering", Some("transcript not ready")),
+            ("window", Some("outside read_limit window")),
+            ("global off", None),
+            ("room off", None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client) = night_photo_rig(dir, true, case != "rendering");
+            match case {
+                "window" => config.read_limit = 1,
+                "unconfigured" => config.files.download_dir = None,
+                "rendering" => (),
+                _ => {
+                    config.files.photos_enabled = case != "global off";
+                    config.chats[0].photos_allowed = case != "room off";
+                    std::fs::remove_dir(dir.join("downloads")).unwrap();
+                }
+            }
+            let report = night_photo_cycle(dir, &config, &client);
+            assert_eq!(report.new_messages, 2, "{case}");
+            assert_eq!(report.files_failed, u32::from(reason.is_some()), "{case}");
+            assert!(
+                !driver_args(client.driver())
+                    .iter()
+                    .any(|a| a.starts_with("download-photo ")),
+                "{case}"
+            );
+            let log = std::fs::read_to_string(dir.join("relay.log")).unwrap();
+            assert_eq!(
+                log.matches("photo skipped").count(),
+                usize::from(reason.is_some()),
+                "{case}"
+            );
+            if let Some(reason) = reason {
+                assert!(
+                    log.contains(&format!("1 photo skipped ({reason})")),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

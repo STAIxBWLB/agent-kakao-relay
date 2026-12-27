@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -181,7 +181,6 @@ impl PhotoWait {
         &self,
         dir: &Path,
         before: &HashSet<PathBuf>,
-        start: SystemTime,
         wait: impl FnMut(Duration) -> Instant,
     ) -> Result<(PathBuf, String), String> {
         self.poll_file(
@@ -189,9 +188,11 @@ impl PhotoWait {
             before,
             |path| {
                 let meta = path.symlink_metadata()?;
-                if !meta.is_file() || meta.modified()? < start {
+                // A new path can retain an old timestamp. Use the snapshot
+                // for arrival and the timestamp only to check stability.
+                if !meta.is_file() {
                     return Err(io::Error::other(
-                        "Unexpected or stale download. Check the photo folder.",
+                        "Unexpected download. Check the photo folder.",
                     ));
                 }
                 let identity = super::file_identity(path)?;
@@ -326,7 +327,6 @@ pub(crate) fn capture(
         return Err(Skipped(BUDGET_SPENT.into()));
     }
     save(state, &attempt).map_err(Skipped)?;
-    let start = SystemTime::now();
     let reply = run_driver(
         driver,
         &[
@@ -354,7 +354,7 @@ pub(crate) fn capture(
         return Err(Uncertain(UNCERTAIN.into()));
     }
     let (photo, identity) = wait
-        .arrival(&dir, &before, start, |delay| {
+        .arrival(&dir, &before, |delay| {
             std::thread::sleep(delay);
             Instant::now()
         })
@@ -672,6 +672,30 @@ echo '{"ok":true,"menu_closed":true}'
     }
 
     #[test]
+    fn a_new_photo_with_a_preserved_modification_time_still_has_to_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = snapshot(dir.path()).unwrap();
+        let path = dir.path().join("fixture.jpg");
+        fs::write(&path, [255, 216, 255]).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+
+        let wait = PhotoWait::new(None);
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let (saved, _) = wait
+            .arrival(dir.path(), &before, |step| {
+                elapsed += step;
+                start + elapsed
+            })
+            .unwrap();
+        assert_eq!(saved, path);
+        assert!(elapsed >= wait.quiet);
+    }
+
+    #[test]
     fn finder_metadata_is_ignored_but_another_download_is_ambiguous() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -681,7 +705,7 @@ echo '{"ok":true,"menu_closed":true}'
         let wait = PhotoWait::new(None);
         let mut now = Instant::now();
         let mut poll = || {
-            wait.arrival(root, &HashSet::new(), SystemTime::UNIX_EPOCH, |step| {
+            wait.arrival(root, &HashSet::new(), |step| {
                 now += step;
                 now
             })
@@ -744,22 +768,16 @@ echo '{"ok":true,"menu_closed":true}'
         let start = Instant::now();
         let mut elapsed = Duration::ZERO;
         let (saved, _) = wait
-            .arrival(
-                dir.path(),
-                &HashSet::new(),
-                SystemTime::UNIX_EPOCH,
-                |step| {
-                    elapsed += step;
-                    if elapsed >= Duration::from_secs(4) && !path.exists() {
-                        fs::write(&path, [255, 216, 255]).unwrap();
-                    }
-                    if elapsed >= Duration::from_secs(6) && fs::metadata(&path).unwrap().len() == 3
-                    {
-                        fs::write(&path, [255, 216, 255, 224]).unwrap();
-                    }
-                    start + elapsed
-                },
-            )
+            .arrival(dir.path(), &HashSet::new(), |step| {
+                elapsed += step;
+                if elapsed >= Duration::from_secs(4) && !path.exists() {
+                    fs::write(&path, [255, 216, 255]).unwrap();
+                }
+                if elapsed >= Duration::from_secs(6) && fs::metadata(&path).unwrap().len() == 3 {
+                    fs::write(&path, [255, 216, 255, 224]).unwrap();
+                }
+                start + elapsed
+            })
             .unwrap();
         assert_eq!(saved, path);
         assert_eq!(fs::metadata(saved).unwrap().len(), 4);
@@ -777,15 +795,10 @@ echo '{"ok":true,"menu_closed":true}'
                 ..PhotoWait::new(None)
             };
             let mut elapsed = Duration::ZERO;
-            let result = wait.arrival(
-                dir.path(),
-                &HashSet::new(),
-                SystemTime::UNIX_EPOCH,
-                |step| {
-                    elapsed += step;
-                    start + elapsed
-                },
-            );
+            let result = wait.arrival(dir.path(), &HashSet::new(), |step| {
+                elapsed += step;
+                start + elapsed
+            });
             assert!(result.is_err());
             assert_eq!(elapsed, wait.timeout);
         }

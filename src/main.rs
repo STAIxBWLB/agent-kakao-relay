@@ -527,11 +527,6 @@ fn print_health(lang: Option<&str>) -> ExitCode {
 fn print_status(json: bool) -> ExitCode {
     let config_path = config_path();
     let state_dir = state::default_state_dir();
-    if !json {
-        if let Some(reason) = files::photo_review(&state_dir) {
-            output::warning(reason);
-        }
-    }
     let rename_pending = !json && room_rename::pending(&state_dir);
     let edited = rename_pending && room_rename::pending_config_edited(&state_dir, &config_path);
     let config = match Config::load(&config_path) {
@@ -552,6 +547,11 @@ fn print_status(json: bool) -> ExitCode {
         output::warning(&format!("{RENAME_EDITED}. {}", room_rename::EDIT_STEP));
     } else if rename_pending {
         output::warning(room_rename::BLOCK);
+    }
+    if !json {
+        if let Some(reason) = files::photo_review(&state_dir) {
+            output::warning(reason);
+        }
     }
     let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
     let show = |data: Option<&serde_json::Value>| {
