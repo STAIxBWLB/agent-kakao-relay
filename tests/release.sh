@@ -262,4 +262,28 @@ for program in agent-kakao-relay agent-kakao-driver; do
   cmp "unsigned/first/$program" "$root/home/.agent-kakao-relay/bin/$program"
 done
 [[ "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
-echo "release: synthetic signing, archive, policy and setup checks passed"
+# Upgrade from another verified pair without signing either program locally.
+profile="$root/home/.agent-kakao-relay"
+mkdir "$profile/state"
+echo example > "$profile/config.yaml"
+echo fixture > "$profile/state/dedupe.json"
+echo sample > "$profile/ui.token"
+echo '# next version' >> "$bundle/bin/agent-kakao-relay-arm64"
+echo 'next version' >> "$driver"
+isolated "$bundle/setup.sh" > "$root/log" <<< no
+cmp unsigned/first/agent-kakao-relay "$profile/bin/agent-kakao-relay"
+refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
+for program in agent-kakao-relay agent-kakao-driver; do
+  cmp "unsigned/first/$program" "$profile/bin/$program"
+done
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+grep -q Upgraded "$root/log"
+for program in agent-kakao-relay agent-kakao-driver; do
+  cmp "$bundle/bin/$program-arm64" "$profile/bin/$program"
+done
+(cd "$profile/bin" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp - installed.sha256)
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+grep -q 'Already installed' "$root/log"
+[[ "$(cat "$profile/config.yaml")" == example && "$(cat "$profile/state/dedupe.json")" == fixture ]]
+[[ "$(cat "$profile/ui.token")" == sample && "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
+echo "release: synthetic signing, archive, policy, setup and upgrade checks passed"
