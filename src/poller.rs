@@ -1089,7 +1089,7 @@ fn poll_once_with_guard(
                             Ok(Some(sent)) => Ok((sent, false)),
                             Ok(None) => write_envelope(&sync_root, envelope)
                                 .map(|_| (envelope.message.sent_at.clone(), true)),
-                            Err(err) => Err(format!("cannot verify existing message: {err}; check the message store and retry")),
+                            Err(err) => Err(format!("cannot verify existing message: {err}")),
                         };
                         match result {
                             Ok((sent, new)) => {
@@ -1113,9 +1113,16 @@ fn poll_once_with_guard(
                                 true
                             }
                             Err(err) => {
-                                let msg = format!("cannot write envelope for {}: {err}", chat.name);
+                                // Set the failure here. A deferred transcript also leaves
+                                // envelopes_written false but has no storage error.
+                                let cause = kakao::BlockerCause::MessageStorageFailed;
+                                let detail = format!("{err}. {}", cause.step());
+                                let msg =
+                                    format!("cannot write envelope for {}: {detail}", chat.name);
                                 state::log_line(state_dir, &msg);
                                 runtime.push_error(msg);
+                                count.error = Some(detail);
+                                blocker = Some((cause, err));
                                 row.failed(&mut dedupe, &chat.name);
                                 envelopes_written = false;
                                 false
@@ -2759,7 +2766,6 @@ mod tests {
         );
 
         let room = report.rooms.remove(0);
-        assert!(room.error.is_none(), "{:?}", room.error);
         let manifest = std::fs::read_to_string(bus.join("media/captured.jsonl")).unwrap();
         let line: serde_json::Value = serde_json::from_str(manifest.trim()).unwrap();
         assert_eq!(line["name"], "회의자료_초안.pdf");
@@ -2773,6 +2779,7 @@ mod tests {
     fn a_file_links_to_the_envelope_written_in_the_same_pass() {
         let (room, line, id) = file_cycle(false, |_, _| {});
 
+        assert!(room.error.is_none(), "{:?}", room.error);
         assert_eq!((room.read, room.new, room.files), (3, 3, 1));
         assert_eq!(line["message_id"], id.as_str());
     }
@@ -2786,6 +2793,7 @@ mod tests {
             write_envelope(bus, envelope).unwrap();
         });
 
+        assert!(room.error.is_none(), "{:?}", room.error);
         // Three messages read, the file message skipped by the ring.
         assert_eq!((room.read, room.new, room.files), (3, 2, 1));
         assert_eq!(line["message_id"], id.as_str());
@@ -2797,6 +2805,7 @@ mod tests {
     fn a_ring_skipped_message_with_no_envelope_on_the_bus_does_not_link() {
         let (room, line, _) = file_cycle(true, |_, _| {});
 
+        assert!(room.error.is_none(), "{:?}", room.error);
         assert_eq!((room.read, room.new, room.files), (3, 2, 1));
         assert!(line.get("message_id").is_none(), "{line}");
     }
@@ -2865,6 +2874,7 @@ mod tests {
                     }
                 },
             );
+            assert!(room.error.is_none(), "{:?}", room.error);
             assert_eq!((room.read_not_ready, room.new, room.files), (1, 0, 1));
             if duplicate {
                 assert!(line.get("message_id").is_none());
@@ -2912,6 +2922,7 @@ mod tests {
                 )
                 .unwrap();
             });
+            assert!(room.error.as_deref().unwrap().contains("cannot create"));
             assert_eq!((room.read, room.new, room.files), (3, 0, 1));
             assert_eq!(line["message_id"], expected);
         }
@@ -2925,6 +2936,11 @@ mod tests {
             std::fs::write(bus.join("messages"), b"").unwrap();
         });
 
+        assert!(room
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("cannot verify existing message"));
         assert_eq!((room.read, room.new, room.files), (3, 0, 1));
         assert!(line.get("message_id").is_none(), "{line}");
     }
@@ -5877,6 +5893,32 @@ esac
         }
     }
 
+    fn assert_storage_failure(dir: &Path, config: &Config, runtime: &RuntimeInfo, detail: &str) {
+        let room = &runtime.room_counts[0];
+        let error = room
+            .error
+            .as_deref()
+            .expect("storage failure must fail the room");
+        assert!(error.contains(detail), "{error}");
+        let failing = RoomsFailing::load(dir);
+        let blocker = failing.rooms[&room.slug].blocker.as_ref().unwrap();
+        assert!(error.starts_with(&blocker.detail));
+        assert!(error.ends_with(blocker.cause.step()));
+        assert_eq!(
+            serde_json::to_value(blocker.cause).unwrap(),
+            "message_storage_failed"
+        );
+        let entry = cycle_record(config).last_ended;
+        assert_eq!(summary(&entry), (CycleOutcome::Completed, 0, 1, room.new));
+        let beat = heartbeat(config, dir, runtime);
+        assert_eq!(beat["rooms_failing"][0]["slug"], room.slug);
+        assert_eq!(beat["rooms"][0]["error"], error);
+        assert_eq!(
+            beat["last_cycle_summary"]["causes"],
+            serde_json::json!({"message_storage_failed": 1})
+        );
+    }
+
     #[test]
     fn a_conflicting_file_is_neither_counted_nor_overwritten() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5901,11 +5943,22 @@ esac
         let conflict = saved.to_string();
         std::fs::write(&path, &conflict).unwrap();
         std::fs::remove_file(dir.join("dedupe.json")).unwrap();
-        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        let mut runtime = RuntimeInfo::default();
+        let entry = recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+        assert_eq!(entry.new_messages, 0);
+        assert_storage_failure(
+            dir,
+            &config,
+            &runtime,
+            "another message occupies the same path",
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), conflict);
         assert_eq!(DedupeStore::load(dir).unwrap().ring_len(RETRY_ROOM), 0);
         std::fs::remove_file(path).unwrap();
-        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        let retry = recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+        assert_eq!(summary(&retry), (CycleOutcome::Completed, 1, 0, 1));
+        assert!(RoomsFailing::load(dir).rooms.is_empty());
+        assert!(runtime.last_cycle_summary.unwrap().causes.is_empty());
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
     }
 
@@ -5960,8 +6013,13 @@ esac
         let messages = config.sync_root().join("messages");
         std::fs::write(&messages, b"").unwrap();
 
-        let failed = retry_cycle(tmp.path(), &config, &client);
+        let mut runtime = RuntimeInfo::default();
+        recorded_cycle(tmp.path(), &config, &client, &mut runtime, &mut |_| {
+            Ok(false)
+        });
+        let failed = &runtime.room_counts[0];
         assert_eq!((failed.read, failed.new), (2, 0));
+        assert_storage_failure(tmp.path(), &config, &runtime, "cannot create");
         let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len(RETRY_ROOM), 0);
         assert!(!store.high_water.contains_key(RETRY_ROOM));
@@ -5969,6 +6027,9 @@ esac
         std::fs::remove_file(&messages).unwrap();
         let retried = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((retried.read, retried.new), (2, 2));
+        let cleared = RoomsFailing::load(tmp.path());
+        assert!(cleared.rooms.is_empty());
+        assert_eq!(cleared.resolved[&retried.slug].read, 2);
         assert_eq!(
             DedupeStore::load(tmp.path()).unwrap().ring_len(RETRY_ROOM),
             4
@@ -5976,6 +6037,43 @@ esac
 
         // Filed now, so a third cycle has nothing new.
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 0);
+    }
+
+    #[test]
+    fn repeated_storage_failures_escalate_once_and_keep_the_partial_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        let newer = block_day(&config, "2026-09-02");
+        let mut runtime = RuntimeInfo::default();
+        for date in 1..=4 {
+            let report = december_cycle(
+                dir,
+                &config,
+                &client,
+                &mut runtime,
+                date,
+                "scheduled",
+                false,
+            );
+            assert_eq!(report.new_messages, usize::from(date == 1));
+            assert_storage_failure(dir, &config, &runtime, "cannot create");
+            let failed = RoomsFailing::load(dir);
+            let room = &failed.rooms[&report.rooms[0].slug];
+            assert_eq!(room.nights, Some(date));
+            assert_eq!(room.escalated_at.is_some(), date >= 3);
+            assert!(DedupeStore::load(dir)
+                .unwrap()
+                .resume
+                .contains_key(RETRY_ROOM));
+        }
+        assert_eq!(log_count(dir, "escalated "), 1);
+        std::fs::remove_file(newer).unwrap();
+        let retry = recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+        assert_eq!(summary(&retry), (CycleOutcome::Completed, 1, 0, 1));
+        assert!(RoomsFailing::load(dir).rooms.is_empty());
+        assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
     }
 
     #[test]
@@ -6016,7 +6114,17 @@ esac
                 partial["ready"] = false.into();
             }
             std::fs::write(dir.join("read-dump.json"), partial.to_string()).unwrap();
-            let incomplete = retry_cycle(dir, &config, &client);
+            let mut runtime = RuntimeInfo::default();
+            let entry = recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+            assert_eq!(summary(&entry), (CycleOutcome::Completed, 1, 0, 0));
+            assert!(RoomsFailing::load(dir).rooms.is_empty());
+            assert!(runtime
+                .last_cycle_summary
+                .as_ref()
+                .unwrap()
+                .causes
+                .is_empty());
+            let incomplete = &runtime.room_counts[0];
             assert!(incomplete.error.is_none());
             assert_eq!(incomplete.read, usize::from(!empty));
             assert_eq!(incomplete.new, 0);

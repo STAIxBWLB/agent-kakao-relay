@@ -195,6 +195,8 @@ pub enum BlockerCause {
     SharedTitleAtCycleStart,
     /// A read error that is not a refusal.
     ReadFailed,
+    /// A new envelope could not be written or an existing one verified.
+    MessageStorageFailed,
     /// `[NOT_FRONTMOST]`. It blocks the cycle rather than failing
     /// the room, so it names the step in `kakao.block`, not in
     /// `rooms-failing.json`.
@@ -223,6 +225,9 @@ impl BlockerCause {
             }
             Self::NotFrontmost => {
                 "Another app held focus, so KakaoTalk could not be brought to the front before the chat-list scan; the cycle retries by itself. If this persists, quit or dismiss the app named after \"focused:\"."
+            }
+            Self::MessageStorageFailed => {
+                "Check message folder permissions, free space and any conflicting file. The next collection retries from the saved position."
             }
             Self::RefusedOther | Self::ReadFailed => "See the detail.",
         }
