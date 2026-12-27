@@ -142,6 +142,9 @@ async fn run_daemon() -> ExitCode {
         let edit_step = room_rename::EDIT_STEP;
         let (cause, next) = match error.strip_suffix(edit_step) {
             Some(cause) => (cause.trim_end(), edit_step),
+            None if error == state::COLLECTION_BUSY => {
+                ("collection lock is busy", state::COLLECTION_BUSY)
+            }
             None => (
                 error.as_str(),
                 "Restore state and bus access before restarting the relay",

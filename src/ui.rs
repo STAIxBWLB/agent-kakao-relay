@@ -913,13 +913,7 @@ struct PersistenceError {
 
 // Call with ROOM_COMMIT held, before replacing the complete configuration.
 fn check_disk_config(state: &AppState, previous: &Config) -> Result<(), String> {
-    let disk = Config::load(&state.config_path).map_err(|e| e.to_string())?;
-    if serde_yaml::to_string(&disk).map_err(|e| e.to_string())?
-        != serde_yaml::to_string(previous).map_err(|e| e.to_string())?
-    {
-        return Err("Config changed on disk. Reload the relay".into());
-    }
-    Ok(())
+    previous.check_disk(&state.config_path)
 }
 
 fn persist_room_state(
@@ -1255,6 +1249,13 @@ async fn api_rooms_rename(
                 op.result = "saved";
                 Ok(data)
             }
+            Err(error) if error == state::COLLECTION_BUSY => Err(op.fail(
+                "automation_busy",
+                StatusCode::CONFLICT,
+                "Collection is active",
+                "wait_for_active_operation",
+                Some(error),
+            )),
             Err(error) if crate::room_rename::pending(&state.state_dir) => {
                 crate::poller::note_block(
                     &state.state_dir,
@@ -2710,7 +2711,13 @@ chats:
         let reason = status["kakao"]["block"].as_str().unwrap();
         assert!(reason.contains("stop the extra relay"));
         assert!(status["last_error"].as_str().unwrap().contains(reason));
+        state::refresh_contention(dir, &app.runtime);
+        assert!(app.runtime.read().unwrap().collection_error.is_some());
         drop(held);
+        state::refresh_contention(dir, &app.runtime);
+        let Json(status) = api_status(State(app.clone())).await;
+        assert!(status["kakao"]["block"].is_null());
+        assert!(status["last_error"].as_str().unwrap().contains(reason));
         assert!(!run().collection_blocked);
         let Json(status) = api_status(State(app.clone())).await;
         assert!(status["kakao"]["block"].is_null());

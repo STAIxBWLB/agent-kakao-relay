@@ -2093,6 +2093,7 @@ pub fn run_loop(
     let mut claim_logged: Option<jiff::civil::Date> = None;
     let mut kmsg_note_logged = false;
     loop {
+        state::refresh_contention(&state_dir, &runtime);
         // Hold from config snapshot through collection and queue processing.
         // A rename must not let an old snapshot recreate the old room.
         let snapshot = crate::room_rename::SNAPSHOT
@@ -2130,7 +2131,13 @@ pub fn run_loop(
         // releases the daily run.
         run_pending_manual(&config, &state_dir, &runtime, |rooms| {
             let client = KakaoClient::resolve(&config).map_err(|err| err.to_string())?;
-            run_manual_cycle(&config, rooms, &client, &state_dir, &runtime);
+            run_cycle(
+                &config,
+                &client,
+                &state_dir,
+                &runtime,
+                Cycle::Manual(rooms, Some(&config_path)),
+            );
             Ok(())
         });
 
@@ -2318,11 +2325,17 @@ pub fn run_manual_cycle(
     state_dir: &Path,
     runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
 ) -> CycleReport {
-    run_cycle(config, client, state_dir, runtime, Cycle::Manual(rooms))
+    run_cycle(
+        config,
+        client,
+        state_dir,
+        runtime,
+        Cycle::Manual(rooms, None),
+    )
 }
 
 enum Cycle<'a> {
-    Manual(&'a [&'a ChatConfig]),
+    Manual(&'a [&'a ChatConfig], Option<&'a Path>),
     Scheduled(&'a Path),
 }
 
@@ -2335,7 +2348,7 @@ fn run_cycle(
 ) -> CycleReport {
     // Keep the store exclusive through publication of the cycle record.
     // A competing process must not publish a blocked record over ours.
-    let manual = matches!(cycle, Cycle::Manual(_));
+    let manual = matches!(cycle, Cycle::Manual(..));
     let kind = if manual { "manual" } else { "scheduled" };
     let collector = match state::collection_lock(state_dir) {
         Ok(lock) => lock,
@@ -2345,6 +2358,24 @@ fn run_cycle(
             return state_blocked(state_dir, &mut rt, &reason);
         }
     };
+    // A second relay can have committed a rename since our snapshot.
+    // Revalidate under the cross-process lock, before any UI or store work.
+    if rename_blocks_collection(state_dir, runtime) {
+        return state_blocked(
+            state_dir,
+            &mut runtime.write().unwrap(),
+            crate::room_rename::BLOCK,
+        );
+    }
+    let config_path = match cycle {
+        Cycle::Scheduled(path) => Some(path),
+        Cycle::Manual(_, path) => path,
+    };
+    if let Some(path) = config_path {
+        if let Err(reason) = config.check_disk(path) {
+            return state_blocked(state_dir, &mut runtime.write().unwrap(), &reason);
+        }
+    }
     // Held for the whole cycle, including the trailing process_queue below,
     // so no UI-driven scan/add/send-test can interleave with a running cycle.
     let _workflow = crate::kakao::WORKFLOW
@@ -2354,7 +2385,7 @@ fn run_cycle(
     runtime.write().unwrap().room_counts.clear();
     let managed = config.managed_chats();
     let (rooms, honor_pause): (&[&ChatConfig], bool) = match cycle {
-        Cycle::Manual(rooms) => (rooms, false),
+        Cycle::Manual(rooms, _) => (rooms, false),
         Cycle::Scheduled(_) => (&managed, true),
     };
     let names = rooms
@@ -5395,6 +5426,40 @@ esac
             Some("missing main KakaoTalk window")
         );
         assert!(!send_queue_due(&config, &runtime, false, false, None));
+    }
+
+    #[test]
+    fn lock_rechecks_rename_and_config_before_manual_and_scheduled_collection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &["Previous"]);
+        let path = dir.join("config.yaml");
+        config.save(&path).unwrap();
+        let snapshot = Config::load(&path).unwrap();
+        let mut renamed = snapshot.clone();
+        renamed.chats[0].name = "Current".into();
+        renamed.save(&path).unwrap();
+        for pending in [false, true] {
+            if pending {
+                std::fs::write(dir.join(crate::room_rename::JOURNAL), "{}").unwrap();
+            }
+            let rooms = snapshot.managed_chats();
+            for cycle in [Cycle::Manual(&rooms, Some(&path)), Cycle::Scheduled(&path)] {
+                let rt = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+                let report = run_cycle(&snapshot, &client, dir, &rt, cycle);
+                assert!(report.collection_blocked && report.rooms.is_empty());
+                let rt = rt.read().unwrap();
+                let why = rt.collection_error.as_deref().unwrap();
+                if pending {
+                    assert_eq!(why, crate::room_rename::BLOCK);
+                    assert_eq!(rt.block_logged.as_deref(), Some(why));
+                } else {
+                    assert!(why.contains("Config changed"));
+                }
+                assert!(driver_args(&driver).is_empty());
+                assert!(!dir.join("dedupe.json").exists());
+            }
+        }
     }
 
     /// A driver block keeps requests pending until a cycle ends it.

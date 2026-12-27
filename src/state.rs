@@ -270,10 +270,23 @@ impl Drop for StateLock {
     }
 }
 
+pub const COLLECTION_BUSY: &str = "another collector or room rename is using this state folder. Wait for it to finish or stop the extra relay, then retry.";
+
+pub(crate) fn refresh_contention(state_dir: &Path, runtime: &std::sync::RwLock<RuntimeInfo>) {
+    if runtime.read().unwrap().collection_error.as_deref() == Some(COLLECTION_BUSY)
+        && collection_lock(state_dir).is_ok()
+    {
+        let mut rt = runtime.write().unwrap();
+        if rt.collection_error.as_deref() == Some(COLLECTION_BUSY) {
+            rt.collection_error = None;
+        }
+    }
+}
+
 /// A rename and its recovery replace the same files as a collection.
 pub(crate) fn collection_lock(state_dir: &Path) -> Result<StateLock, String> {
     try_state_lock(state_dir, "collection.lock", "collection")?
-        .ok_or_else(|| "another collector or room rename is using this state folder. Wait for it to finish or stop the extra relay, then retry.".to_owned())
+        .ok_or_else(|| COLLECTION_BUSY.to_owned())
 }
 
 /// The lock file is stable and intentionally never removed: unlinking it

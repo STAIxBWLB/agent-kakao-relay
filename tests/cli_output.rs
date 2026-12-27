@@ -1465,6 +1465,21 @@ fn pending_rename_diagnostics_follow_the_config_without_installing_or_logging() 
 /// `status` and the daemon start name the step for the kind of failure.
 /// The daemon exits on each, before it touches anything.
 #[test]
+fn startup_recovery_distinguishes_contention_from_storage_failure() {
+    let home = setup();
+    let dir = home.path().join(".agent-kakao-relay/state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("room-rename.json"), "{}").unwrap();
+    let held = fs::File::create(dir.join("collection.lock")).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let out = cli(home.path(), &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = unwrapped(&String::from_utf8(out.stderr).unwrap());
+    assert!(err.contains("stop the extra relay"), "{err}");
+    assert!(!err.contains("Restore state and bus access"), "{err}");
+}
+
+#[test]
 fn a_config_failure_keeps_its_kind_up_to_the_step() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path, bits| {
