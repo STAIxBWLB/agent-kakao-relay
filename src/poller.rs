@@ -2445,7 +2445,11 @@ fn publish_cycle_record(
             op.attempted = report.rooms.len();
             op.failed = rooms_failed;
             op.state = if report.collection_blocked {
-                op.error = runtime.kakao_detail.clone();
+                // A state failure stops before the probe updates driver detail.
+                op.error = runtime
+                    .collection_error
+                    .clone()
+                    .or_else(|| runtime.kakao_detail.clone());
                 ManualState::Blocked
             } else if op.failed > 0 || op.attempted != op.selected || report.paused {
                 op.error = report.rooms.iter().find_map(|room| room.error.clone());
@@ -5009,6 +5013,59 @@ esac
     }
 
     #[test]
+    fn manual_block_reports_the_current_dedupe_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[BUDDY]);
+        std::fs::create_dir(dir.join("dedupe.json")).unwrap();
+        let mut rt = RuntimeInfo {
+            kakao_detail: Some("previous driver block".into()),
+            ..Default::default()
+        };
+        assert!(rt.queue_manual("blocked".into(), vec![BUDDY.into()]));
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(rt));
+        run_pending_manual(&config, dir, &runtime, |rooms| {
+            run_manual_cycle(&config, rooms, &client, dir, &runtime);
+            Ok(())
+        });
+        let rt = runtime.read().unwrap();
+        let op = rt.last_manual.as_ref().unwrap();
+        assert_eq!(op.state, ManualState::Blocked);
+        assert!(rt.manual_active.is_none() && !rt.cycle_in_progress);
+        assert!(driver_args(&driver).is_empty());
+        assert!(rt
+            .collection_error
+            .as_deref()
+            .unwrap()
+            .contains("dedupe.json"));
+        assert_eq!(op.error, rt.collection_error);
+    }
+
+    #[test]
+    fn manual_collection_lock_refusal_ends_the_operation_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[BUDDY]);
+        let _held = state::collection_lock(dir).unwrap();
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+        assert!(runtime
+            .write()
+            .unwrap()
+            .queue_manual("busy".into(), vec![BUDDY.into()]));
+        run_pending_manual(&config, dir, &runtime, |rooms| {
+            run_manual_cycle(&config, rooms, &client, dir, &runtime);
+            Ok(())
+        });
+        let rt = runtime.read().unwrap();
+        let op = rt.last_manual.as_ref().unwrap();
+        assert_eq!(op.id, "busy");
+        assert_eq!(op.state, ManualState::FailedToStart);
+        assert!(rt.manual_active.is_none() && !rt.cycle_in_progress);
+        assert!(op.cycle_id.is_none() && !cycle_record::record_path(&config.sync_root()).exists());
+        assert!(driver_args(&driver).is_empty());
+    }
+
+    #[test]
     fn manual_result_links_the_actual_cycle_even_when_blocked_before_any_room() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -5037,6 +5094,9 @@ esac
             let op = rt.last_manual.as_ref().unwrap();
             assert_eq!(op.id, id);
             assert_eq!(op.state, outcome);
+            if outcome == ManualState::Blocked {
+                assert_eq!(op.error.as_deref(), Some("driver locked"));
+            }
             assert_eq!(
                 (op.selected, op.attempted, op.failed),
                 (2, attempted, failed)
@@ -5160,7 +5220,10 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let config = Config {
-            send: crate::config::SendConfig { enabled: true },
+            send: crate::config::SendConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut runtime = RuntimeInfo {

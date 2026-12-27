@@ -168,6 +168,17 @@ fn final_record(path: &Path) -> Result<Option<serde_json::Value>, String> {
     Ok(Some(record))
 }
 
+/// Keep existing malformed-text receipts comparable. Invalid UTF-8 needs
+/// a fingerprint of the bytes because replacement characters lose information.
+fn malformed_request(raw: &[u8]) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+
+    match std::str::from_utf8(raw) {
+        Ok(text) => serde_json::json!({"unparsed": text}),
+        Err(_) => serde_json::json!({"unparsed_sha256": format!("{:x}", Sha256::digest(raw))}),
+    }
+}
+
 /// A synced copy may be replaced even while its sender is running. Never
 /// consume an unrelated request just because it has the same filename.
 fn remove_pending_copy(
@@ -189,13 +200,7 @@ fn remove_pending_copy(
     let matches = match serde_json::from_slice::<serde_json::Value>(&raw) {
         Ok(value) if value.is_object() => value == record,
         Ok(value) => record == serde_json::json!({"request": value}),
-        Err(_) => {
-            record
-                .get("unparsed")
-                .and_then(|s| s.as_str())
-                .map(str::as_bytes)
-                == Some(raw.as_slice())
-        }
+        Err(_) => record == malformed_request(&raw),
     };
     if !matches {
         return Err("request ID conflict: pending copy differs from the recorded request. Review both before removing either".into());
@@ -676,7 +681,7 @@ fn screen_one(
         Ok(value) => value,
         Err(err) => {
             return Err(fail(
-                serde_json::json!({"unparsed": String::from_utf8_lossy(&raw)}),
+                malformed_request(&raw),
                 format!("malformed request json: {err}"),
             ));
         }
@@ -806,11 +811,9 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, QueueReadError> {
 }
 
 /// The dashboard can inspect a pending request before the queue screens it.
-pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
-    read_bounded(path, MAX_REQUEST_BYTES)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| serde_json::json!({"unparsed": true}))
+pub(crate) fn pending_preview(path: &Path) -> Option<serde_json::Value> {
+    let bytes = read_bounded(path, MAX_REQUEST_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Rail 2 against the fresh scan, then the send.
@@ -1291,16 +1294,42 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_is_archived_once_without_consuming_a_changed_copy() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("invalid", "");
+        let original = [b'{', u8::MAX];
+        let pass = || assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        fs::write(&path, original).unwrap();
+        pass();
+        let receipt = fx.done("invalid").unwrap();
+        assert_eq!(receipt["result"]["ok"], false);
+        assert!(!path.exists());
+
+        // These bytes produce the same replacement character under lossy decoding.
+        let changed = [b'{', u8::MAX - 1];
+        fs::write(&path, changed).unwrap();
+        pass();
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        // A restart can leave the receipt in the private marker alone.
+        let marker = marker_path(&fx.state_dir, "invalid");
+        fs::rename(fx.sync_root.join("outbox/done/invalid.json"), &marker).unwrap();
+        fs::write(&path, original).unwrap();
+        pass();
+        assert!(!path.exists());
+        assert!(!marker.exists());
+        assert_eq!(fx.done("invalid").unwrap(), receipt);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn oversized_request_is_rejected_without_archiving_its_body() {
         const EXPECTED_MAX_REQUEST_BYTES: usize = 1024 * 1024;
         let fx = Fixture::new(true);
         let sender = MockSender::new();
         let oversized = format!("\"{}\"", "x".repeat(EXPECTED_MAX_REQUEST_BYTES + 1));
         let path = fx.write_pending("req-large", &oversized);
-        assert_eq!(
-            pending_preview(&path),
-            serde_json::json!({"unparsed": true})
-        );
+        assert!(pending_preview(&path).is_none());
 
         let outcome = process_one(
             &fx.config,
@@ -1338,10 +1367,7 @@ mod tests {
         fs::write(&target, valid_request("req-link", "Lantern Society")).unwrap();
         let path = fx.sync_root.join("outbox/pending/req-link.json");
         symlink(&target, &path).unwrap();
-        assert_eq!(
-            pending_preview(&path),
-            serde_json::json!({"unparsed": true})
-        );
+        assert!(pending_preview(&path).is_none());
 
         let outcome = process_one(
             &fx.config,

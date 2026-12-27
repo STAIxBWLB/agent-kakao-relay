@@ -1825,7 +1825,8 @@ fn outbox_rows(dir: &Path, done: bool) -> (Vec<serde_json::Value>, &'static str)
             );
         } else {
             let request = crate::send_queue::pending_preview(&path);
-            let unreadable = !request.is_object() || request["unparsed"] == true;
+            let unreadable = !request.as_ref().is_some_and(serde_json::Value::is_object);
+            let request = request.unwrap_or_else(|| serde_json::json!({"unparsed": true}));
             partial |= unreadable;
             rows.push(serde_json::json!({"file":file, "request":request, "unreadable":unreadable}));
         }
@@ -3673,6 +3674,26 @@ chats:
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
         assert_eq!(std::fs::read(&state.config_path).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_preview_accepts_a_request_with_its_own_unparsed_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = serde_json::json!({
+            "schema": "kakao-send/v1", "id": "note", "chat": "Orchard", "text": "fixture",
+            "unparsed": true
+        });
+        let file = tmp.path().join("note.json");
+        std::fs::write(&file, request.to_string()).unwrap();
+        let (rows, status) = outbox_rows(tmp.path(), false);
+        assert_eq!(status, "ok");
+        assert_eq!(rows[0]["unreadable"], false);
+        assert_eq!(rows[0]["request"], request);
+
+        std::fs::write(file, "{").unwrap();
+        let (rows, status) = outbox_rows(tmp.path(), false);
+        assert_eq!(status, "partial");
+        assert_eq!(rows[0]["unreadable"], true);
     }
 
     #[tokio::test]
