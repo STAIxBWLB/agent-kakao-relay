@@ -384,6 +384,12 @@ fn run_queue(
     );
 }
 
+// The scheduler's snapshot lock is process-local. Another relay can
+// publish a rename journal while a queue pass is still running.
+fn dispatch_held(state_dir: &Path) -> bool {
+    state::is_paused(state_dir) || crate::room_rename::pending(state_dir)
+}
+
 fn run_queue_with_current_config(
     config: &Config,
     sender: &dyn Sender,
@@ -399,7 +405,7 @@ fn run_queue_with_current_config(
     let Some(_lock) = queue_lock_or_log(state_dir) else {
         return;
     };
-    if state::is_paused(state_dir) {
+    if dispatch_held(state_dir) {
         return;
     }
     let sync_root = config.sync_root();
@@ -426,15 +432,15 @@ fn run_queue_with_current_config(
             return;
         }
     }
-    if state::is_paused(state_dir) {
+    if dispatch_held(state_dir) {
         return;
     }
     // One fresh scan serves the re-resolution check for the whole pass.
     let fresh = fresh();
     for (path, screened) in ready {
-        // A pause can arrive while the Chats scan is running or between
-        // requests. Leave the remaining pending files for the next pass.
-        if state::is_paused(state_dir) {
+        // A pause or rename can arrive during the scan or between sends.
+        // Leave the remaining requests pending.
+        if dispatch_held(state_dir) {
             break;
         }
         let current_config = match load_current_config() {
@@ -450,7 +456,7 @@ fn run_queue_with_current_config(
                 break;
             }
         };
-        if !current_config.send.enabled {
+        if !current_config.send.enabled || dispatch_held(state_dir) {
             break;
         }
         if current_config.sync_root() != sync_root {
@@ -907,6 +913,11 @@ fn send_one(
         );
     }
 
+    if dispatch_held(state_dir) {
+        return QueueOutcome::Deferred(
+            "Queue paused or room rename pending. Resume or finish the rename to continue.".into(),
+        );
+    }
     // Never retried: the in-flight marker goes down before the
     // driver runs, so a relay that stops mid-send settles it on its next
     // pass and never sends this id again. Without it, no send.
@@ -2815,6 +2826,50 @@ esac
         assert_eq!(sender.texts.lock().unwrap().len(), 1);
         assert_eq!(fx.done("scan-race").unwrap()["result"]["ok"], true);
         assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pending_rename_during_the_fresh_scan_holds_the_request() {
+        for during_scan in [true, false] {
+            let fx = Fixture::new(true);
+            let sender = MockSender::new();
+            let id = "rename-hold";
+            let request = valid_request(id, "Lantern Society");
+            let path = fx.write_pending(id, &request);
+            let journal = fx.state_dir.join(crate::room_rename::JOURNAL);
+            // Another relay can start a rename while this pass scans or
+            // reloads the configuration, after the scheduler's last check.
+            run_queue_with_current_config(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                future_now,
+                || Ok(false),
+                || {
+                    if during_scan {
+                        fs::write(&journal, "{}").unwrap();
+                    }
+                    fresh_chats()
+                },
+                || {
+                    if !during_scan {
+                        fs::write(&journal, "{}").unwrap();
+                    }
+                    Ok(fx.config.clone())
+                },
+            );
+            assert!(sender.texts.lock().unwrap().is_empty());
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(fs::read_to_string(path).unwrap(), request);
+            assert!(fx.done(id).is_none());
+            assert!(!marker_path(&fx.state_dir, id).exists());
+
+            fs::remove_file(journal).unwrap();
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (1, 1));
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(sender.texts.lock().unwrap().len(), 1);
+            assert_eq!(fx.done(id).unwrap()["result"]["ok"], true);
+        }
     }
 
     #[test]
