@@ -212,6 +212,10 @@
     outboundDenied: '이 방에 전송할 권한이 없습니다. 대화방 탭에서 전송 허용 여부를 확인하세요.',
     invalidSend: '전송 요청의 형식과 필수 항목을 확인하세요. 텍스트만 전송할 수 있습니다.',
     filesCorrupt: '파일 수집 기록을 읽을 수 없습니다. 상태 폴더를 확인하세요. 다음 수집부터 새로 기록합니다.',
+    tabReadFailed: '드라이버 설치 상태와 손쉬운 사용 권한을 확인한 뒤 다시 시도하세요.',
+    tabReplyInvalid: '릴레이와 드라이버를 함께 업데이트하세요.',
+    selectChats: '카카오톡에서 채팅(Chats)을 선택하세요.',
+    get unknownTab() { return this.selectChats + ' 현재 카카오톡 버전은 아직 지원되지 않을 수 있습니다.'; },
     storage: '저장소에 접근하지 못했습니다. 폴더 권한과 남은 공간을 확인하세요.',
     signIn: '카카오톡에 로그인한 뒤 채팅 탭을 여세요.', unlock: '카카오톡 잠금을 해제하세요.',
     selfChat: '나와의 채팅 이름과 전송 권한을 설정에서 확인하세요.',
@@ -351,6 +355,11 @@
     if (/^(no managed rooms|room ".*" is not a managed room)$/.test(text)) return ko.managedRequired;
     if (/^(registration|rename|scan|save) operation \S+ is in progress/.test(text)) return ko.causes.automation_busy;
     if (text.startsWith('files.json in the state folder is not usable')) return ko.filesCorrupt;
+    if (/^Cannot read the KakaoTalk tab[.](?: |$)/.test(text)) return ko.tabReadFailed;
+    if (text.startsWith('Unrecognized tab reply.')) return ko.tabReplyInvalid;
+    if (text.startsWith('Cannot identify the regular chat list.')) return ko.unknownTab;
+    if (text.startsWith('OpenChat is selected.') || text.startsWith('Could not switch tabs.') ||
+        /^KakaoTalk is still not on the Chats tab\b/.test(text)) return ko.selectChats;
     if (/^Cannot (read|load) rooms\/rooms[.]json/.test(text)) return ko.causes.registry_unavailable;
     if (/^(cannot (read|persist|open|write)|permission denied|no space left)/i.test(text)) return ko.storage;
     if (/^chat '.*' is (?:not|no longer) in the (?:enabled )?send_allowed allowlist(?:; not sent)?$/.test(text)) return ko.outboundDenied;
