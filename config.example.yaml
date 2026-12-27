@@ -26,6 +26,10 @@ poll_interval_seconds: 300
 read_limit: 30
 
 collect:
+  # By default the driver opens and closes each new long message's window
+  # once to read the full text beyond its 500-character preview.
+  expand_long: true
+
   # Experimental. Keep off pending maintainer approval. Requires seven
   # quiet observations per room. Manual and Sunday reads always run.
   # Always open rooms with files_allowed or both photo settings enabled.
@@ -48,6 +52,9 @@ chats:
     send_allowed: false
     files_allowed: false
     photos_allowed: false
+    # Optional. Use direct (one-to-one) or group to distinguish rooms with
+    # the same title. By default this is unset and the title must be unique.
+    # kind: group
   - name: "Garden Club"
     enabled: true
     priority: medium
@@ -144,3 +151,4 @@ ui:
   bind: 127.0.0.1:8787
   # All API requests require a bearer token. Omit token to use the private
   # generated file ~/.agent-kakao-relay/ui.token. Never share either secret.
+  # token: null
