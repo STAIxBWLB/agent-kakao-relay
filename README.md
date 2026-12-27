@@ -270,9 +270,11 @@ Three limits are fixed across runs, including after a configuration reload.
 
 - Before appending to a log over 1 MiB, the relay rotates it to `relay.log.old`. Keeping one previous log limits diagnostic storage while preserving recent context.
 - The relay prunes daily run markers older than 30 days. This bounds the number of files while retaining a month of evidence for missed or repeated runs.
-- Three failed scheduled nights in a row trigger one alert per room until a cycle without a room error. Manual retries do not advance the night count.
+- Three failed scheduled nights in a row trigger one alert per room until the room recovers. Manual retries do not advance the night count.
 
-If the relay cannot write a message or verify an existing file, `status/last-cycle.json` counts the room in `last_ended.rooms_failed` even if earlier messages were saved. Look for `message_storage_failed` in `status/relay.json` under `last_cycle_summary.causes` and in the dashboard's room details. Check the permissions and free space under `<sync_root>/messages/` and inspect any conflicting file before making changes. The next collection retries from the saved position. A successful retry clears the failure. Waiting for a complete transcript alone does not count as a failure.
+If the relay cannot write a message or verify an existing file, `status/last-cycle.json` counts the room in `last_ended.rooms_failed` even if earlier messages were saved. Look for `message_storage_failed` in `status/relay.json` under `last_cycle_summary.causes` and in the dashboard's room details. Check the permissions and free space under `<sync_root>/messages/` and inspect any conflicting file before making changes. The next collection retries from the saved position. A successful retry clears the failure.
+
+While the relay waits for a complete transcript, that room adds nothing to the current cycle's `rooms_failed`. A previous storage failure stays in `rooms_failing` with its night count unchanged.
 
 | Symptom | What to do |
 | --- | --- |

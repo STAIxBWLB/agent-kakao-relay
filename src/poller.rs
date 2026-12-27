@@ -868,6 +868,7 @@ fn poll_once_with_guard(
         count.native_failures = u32::from(read.is_err());
         // Why the room failed this cycle, for its blocker.
         let mut blocker = None;
+        let mut storage_retry_deferred = false;
         // An expansion that may have left its dialog open: no more
         // expansions and no files pass in this room, and the cycle blocks.
         let mut dialog_left_open: Option<String> = None;
@@ -986,6 +987,14 @@ fn poll_once_with_guard(
                     );
                 }
                 let transcript_read = !output.messages.is_empty() && final_dump_ready;
+                // An incomplete transcript cannot confirm recovery, even
+                // for an estimated timestamp with no dated resume point.
+                storage_retry_deferred = !transcript_read
+                    && rooms_failing
+                        .rooms
+                        .get(&slug)
+                        .and_then(|room| room.blocker.as_ref())
+                        .is_some_and(|b| b.cause == kakao::BlockerCause::MessageStorageFailed);
                 // A partial dump can omit the failed row. Filing a later row
                 // would anchor the next read past it, even if we kept the point.
                 // Keep a pending resume out of the planner until the next
@@ -1290,14 +1299,18 @@ fn poll_once_with_guard(
         if let Some((cause, _)) = &blocker {
             *report.causes.entry(*cause).or_default() += 1;
         }
-        record_failing(
-            &mut rooms_failing,
-            &slug,
-            blocker.map_or(Ok(count.read), Err),
-            &cycle_id,
-            night.as_deref(),
-            state_dir,
-        );
+        // Keep the previous storage failure and its night count unchanged
+        // while waiting. Any actual failure still counts in this cycle.
+        if blocker.is_some() || !storage_retry_deferred {
+            record_failing(
+                &mut rooms_failing,
+                &slug,
+                blocker.map_or(Ok(count.read), Err),
+                &cycle_id,
+                night.as_deref(),
+                state_dir,
+            );
+        }
         on_room(&count);
         report.rooms.push(count);
         // Blocked like an open menu: the files pass's dialog guards
@@ -2863,6 +2876,7 @@ mod tests {
                         .unwrap()
                     };
                     assert_eq!(state("before.json"), state("dedupe.json"));
+                    assert_eq!(RoomsFailing::load(dir), RoomsFailing::default());
                     if !duplicate {
                         let mut full = state("dump.json");
                         full["ready"] = true.into();
@@ -6062,6 +6076,20 @@ esac
             let room = &failed.rooms[&report.rooms[0].slug];
             assert_eq!(room.nights, Some(date));
             assert_eq!(room.escalated_at.is_some(), date >= 3);
+            if date == 2 {
+                // An incomplete retry between failed nights must neither
+                // advance the alert nor reset progress towards it.
+                let path = dir.join("read-dump.json");
+                let original = std::fs::read(&path).unwrap();
+                let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
+                partial["ready"] = false.into();
+                std::fs::write(&path, partial.to_string()).unwrap();
+                let deferred =
+                    recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+                assert_eq!(summary(&deferred), (CycleOutcome::Completed, 1, 0, 0));
+                assert_eq!(RoomsFailing::load(dir), failed);
+                std::fs::write(path, original).unwrap();
+            }
             assert!(DedupeStore::load(dir)
                 .unwrap()
                 .resume
@@ -6074,6 +6102,41 @@ esac
         assert!(RoomsFailing::load(dir).rooms.is_empty());
         assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+    }
+
+    #[test]
+    fn an_empty_read_cannot_resolve_an_undated_storage_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        let path = dir.join("read-dump.json");
+        let undated = read_dump(RETRY_ROOM, &[("Ari", "estimated", "09:00", None)]);
+        std::fs::write(&path, &undated).unwrap();
+        let messages = config.sync_root().join("messages");
+        std::fs::write(&messages, b"").unwrap();
+        let failed = retry_cycle(dir, &config, &client);
+        assert!(failed.error.is_some());
+        assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
+        let before = RoomsFailing::load(dir);
+        assert!(before.rooms.contains_key(&failed.slug));
+        std::fs::remove_file(messages).unwrap();
+
+        // Leave only the two date separators in the transcript.
+        let mut empty: serde_json::Value = serde_json::from_str(&read_dump(
+            RETRY_ROOM,
+            &[("Ari", "first", "09:00", Some("2026-09-01"))],
+        ))
+        .unwrap();
+        empty["rows"].as_array_mut().unwrap().remove(1);
+        empty["rows"][1]["index"] = 1.into();
+        std::fs::write(&path, empty.to_string()).unwrap();
+        let waiting = retry_cycle(dir, &config, &client);
+        assert!(waiting.error.is_none() && waiting.read == 0);
+        assert_eq!(RoomsFailing::load(dir), before);
+
+        std::fs::write(path, undated).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        assert!(RoomsFailing::load(dir).rooms.is_empty());
     }
 
     #[test]
@@ -6104,6 +6167,10 @@ esac
             assert_eq!(retry_cycle(dir, &config, &client).new, 1);
             std::fs::remove_dir(blocked).unwrap();
             let point = DedupeStore::load(dir).unwrap().resume[RETRY_ROOM].clone();
+            let before = RoomsFailing::load(dir);
+            let slug = &envelope.message.room_slug;
+            let pending = before.rooms[slug].blocker.as_ref().unwrap();
+            assert_eq!(pending.cause, kakao::BlockerCause::MessageStorageFailed);
 
             let mut partial: serde_json::Value =
                 serde_json::from_str(&dump_of(&view[2..])).unwrap();
@@ -6117,7 +6184,10 @@ esac
             let mut runtime = RuntimeInfo::default();
             let entry = recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
             assert_eq!(summary(&entry), (CycleOutcome::Completed, 1, 0, 0));
-            assert!(RoomsFailing::load(dir).rooms.is_empty());
+            assert_eq!(RoomsFailing::load(dir), before);
+            let beat = heartbeat(&config, dir, &runtime);
+            assert_eq!(beat["rooms_failing"][0]["slug"], slug.as_str());
+            assert_eq!(beat["last_cycle_summary"]["rooms_failed"], 0);
             assert!(runtime
                 .last_cycle_summary
                 .as_ref()
@@ -6135,6 +6205,10 @@ esac
 
             show_rows(dir, &view);
             assert_eq!(retry_cycle(dir, &config, &client).new, 2);
+            let after = RoomsFailing::load(dir);
+            assert!(after.rooms.is_empty());
+            assert_eq!(after.resolved[slug].blocked_since, pending.first_seen);
+            assert_eq!(after.resolved[slug].read, view.len());
             assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
             assert_eq!(retry_cycle(dir, &config, &client).new, 0);
         }

@@ -451,7 +451,8 @@ pub const ESCALATE_AFTER_NIGHTS: u32 = 3;
 /// Consecutive failed cycles per room slug, persisted in
 /// `state/rooms-failing.json` and published in the heartbeat as
 /// `rooms_failing`. A skipped open, a failed read or an error storing a
-/// message fails the room. A cycle without an error resets the count.
+/// message fails the room. Waiting for a complete transcript leaves a
+/// previous storage failure unchanged until the relay can retry.
 /// A room counts once per cycle id, even on a retry of a blocked cycle.
 /// A failed room also carries why (`blocker`), and the read that
 /// clears it is kept in `resolved` for 14 days. Both fields are
