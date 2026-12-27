@@ -88,6 +88,7 @@ pub const AWAITING_PRESS_UNKNOWN: &str = "press-result-unknown";
 /// The driver's refusal while the room's window has a dialog on it.
 const DIALOG_OPEN: &str = "a dialog is open on the room's window";
 const SAVE_ROW_CHANGED: &str = "[SAVE_ROW_CHANGED] file row no longer matches";
+const OUTDATED_DRIVER: &str = "[OUTDATED_DRIVER]";
 const MAX_ROW_RELISTS: usize = 2;
 /// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
@@ -2506,7 +2507,7 @@ impl RoomFileUi for AxHelperUi {
         .map_err(|error| {
             if error.ends_with("press-save needs a window title and a row index") {
                 format!(
-                    "[REFUSED] outdated {DRIVER_NAME}. Update the driver for checked file saves"
+                    "{OUTDATED_DRIVER} outdated {DRIVER_NAME}. Update the driver for checked file saves"
                 )
             } else if error == format!("{DRIVER_NAME} press-save: {SAVE_ROW_CHANGED}") {
                 SAVE_ROW_CHANGED.to_string()
@@ -3065,6 +3066,14 @@ pub fn capture_room(
                                         "press Save for {:?} in {room}: {err}",
                                         file.name
                                     ));
+                                    break 'pass;
+                                }
+                                // The old driver rejected the argument before
+                                // touching the window. Stop this pass, but let
+                                // normal room cleanup close the window.
+                                Err(err) if err.starts_with(OUTDATED_DRIVER) => {
+                                    report.failed += 1;
+                                    report.errors.push(err);
                                     break 'pass;
                                 }
                                 // Refused before any input (not exactly one
@@ -8504,9 +8513,18 @@ esac
             temp.path(),
             "legacy-driver",
             r#"#!/bin/sh
-case "$3" in
-  *[!0-9]*) echo '{"error":"press-save needs a window title and a row index"}'; exit 1 ;;
-  *) touch "$0.pressed"; echo '{"ok":true}' ;;
+case "$1" in
+  scroll-bottom) echo '{"ok":true}' ;;
+  rows)
+    echo '{"index":4,"texts":["one.pdf","Size: 4 B"],"has_save":true}'
+    echo '{"index":5,"texts":["two.pdf","Size: 4 B"],"has_save":true}' ;;
+  press-save)
+    cat > /dev/null
+    echo "$3" >> "$0.attempts"
+    case "$3" in
+      *[!0-9]*) echo '{"error":"press-save needs a window title and a row index"}'; exit 1 ;;
+      *) touch "$0.pressed"; echo '{"ok":true}' ;;
+    esac ;;
 esac
 "#,
         );
@@ -8515,9 +8533,35 @@ esac
             snapshot_dir: None,
             accept_nonfriend_warning: false,
         };
-        let error = ui.press_save("Garden", &save_target(4)).unwrap_err();
-        assert!(error.contains("outdated") && error.contains("Update the driver"));
+        let mut ring = FileRing::default();
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(temp.path()),
+            "Garden",
+            "garden",
+            temp.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(report.failed, 1);
+        assert!(!report.keep_windows && !report.complete());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.starts_with(OUTDATED_DRIVER)
+                    && error.contains("Update the driver"))
+        );
+        assert_eq!(
+            fs::read_to_string(binary.with_extension("attempts")).unwrap(),
+            "v2:4\n"
+        );
         assert!(!binary.with_extension("pressed").exists());
+        assert!(ring.pending_for("Garden").is_empty());
+        assert!(ring.receipts.is_empty() && ring.claimed_paths.is_empty());
     }
 
     #[cfg(unix)]
