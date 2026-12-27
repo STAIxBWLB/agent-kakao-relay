@@ -133,17 +133,47 @@ impl DedupeStore {
         store
     }
 
-    pub fn load(state_dir: &Path) -> Self {
+    pub fn load(state_dir: &Path) -> Result<Self, String> {
+        use std::io::Read;
+
         let path = state_dir.join("dedupe.json");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let read_error = |action: &str, err: std::io::Error| {
+            format!("cannot {action} dedupe.json: {err}. Check that it is a regular file and restore read access, then retry collection from the saved marks.")
         };
-        let Ok(file) = serde_json::from_str::<DedupeFile>(&raw) else {
+        let mut input = match crate::atomic_file::open_regular(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(read_error("open", err)),
+        };
+        let mut raw = Vec::new();
+        input
+            .read_to_end(&mut raw)
+            .map_err(|err| read_error("read", err))?;
+        let Ok(file) = serde_json::from_slice::<DedupeFile>(&raw) else {
+            // Only a complete read can diagnose corruption. Preserve the
+            // original without replacing an earlier backup, even on retry.
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            let stamp = state::now_kst_string().replace(':', "");
+            let mut n = 0;
+            let backup = loop {
+                let name = format!("dedupe.json.corrupt-{stamp}-{n}");
+                match renameat_with(
+                    CWD,
+                    &path,
+                    CWD,
+                    state_dir.join(&name),
+                    RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => break name,
+                    Err(rustix::io::Errno::EXIST) => n += 1,
+                    Err(err) => return Err(format!("cannot preserve corrupt dedupe.json: {err}. Check write access and free space in the state folder, then retry collection.")),
+                }
+            };
             state::log_line(
                 state_dir,
-                "dedupe.json is corrupt; checking existing messages before filing",
+                &format!("dedupe.json is corrupt, kept as {backup}. Checking existing messages before filing"),
             );
-            return Self::default();
+            return Ok(Self::default());
         };
         // Preserve historical retry evidence moved by a rename. Live retry
         // decisions still use the dated resume point exclusively.
@@ -160,13 +190,13 @@ impl DedupeStore {
                 &format!("dedupe: dropped {dropped} legacy retry entries"),
             );
         }
-        Self {
+        Ok(Self {
             origins: file.origins,
             retry,
             rings: bounded_lists(file.rings),
             high_water: file.high_water,
             resume: file.resume,
-        }
+        })
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), String> {
@@ -250,7 +280,7 @@ pub fn write_envelope(
 
 #[derive(Default)]
 pub struct CycleReport {
-    /// The UI could not be made safe to read; leave the daily run retryable.
+    /// Collection could not proceed safely. Leave the daily run retryable.
     pub collection_blocked: bool,
     /// A pause stopped the cycle before it had done all its work. Recorded
     /// where it stopped: the flag may be gone by the end of the cycle.
@@ -358,12 +388,32 @@ pub fn select_rooms<'a>(
         .collect())
 }
 
+fn state_blocked(state_dir: &Path, runtime: &mut RuntimeInfo, reason: &str) -> CycleReport {
+    runtime.cycle_in_progress = false;
+    runtime.last_cycle_finished = Some(state::now_kst_string());
+    // A state failure ends this attempt, without changing an existing
+    // driver or config block that also controls the send queue.
+    if runtime.cycle_kind == Some("manual") || runtime.collection_error.as_deref() != Some(reason) {
+        state::log_line(state_dir, &format!("collection blocked: {reason}"));
+        runtime.push_error(reason.to_owned());
+        runtime.collection_error = Some(reason.to_owned());
+    }
+    CycleReport {
+        collection_blocked: true,
+        ..CycleReport::default()
+    }
+}
+
 pub fn poll_once(
     config: &Config,
     client: &KakaoClient,
     state_dir: &Path,
     runtime: &mut RuntimeInfo,
 ) -> CycleReport {
+    let _collector = match state::collection_lock(state_dir) {
+        Ok(lock) => lock,
+        Err(reason) => return state_blocked(state_dir, runtime, &reason),
+    };
     poll_rooms(
         config,
         &config.managed_chats(),
@@ -438,12 +488,20 @@ fn poll_once_with_guard(
     let mut report = CycleReport::default();
     if rooms.is_empty() {
         runtime.kakao_ready = None;
+        runtime.collection_error = None;
         runtime.kakao_detail = Some("No managed rooms; KakaoTalk was not checked".into());
         runtime.last_cycle_finished = Some(state::now_kst_string());
         note_unblocked(state_dir, runtime);
         return report;
     }
 
+    // Stop before probing the driver or refreshing any room data if the
+    // previous marks cannot be read.
+    let mut dedupe = match DedupeStore::load(state_dir) {
+        Ok(store) => store,
+        Err(reason) => return state_blocked(state_dir, runtime, &reason),
+    };
+    runtime.collection_error = None;
     let files_enabled = config.files.enabled && rooms.iter().any(|c| c.enabled && c.files_allowed);
     let files_requested = files_enabled && config.files_download_dir().is_some() && !ui_disabled();
     let mut files_on = files_requested;
@@ -540,7 +598,6 @@ fn poll_once_with_guard(
         }
     }
 
-    let mut dedupe = DedupeStore::load(state_dir);
     let reference = state::now_kst();
     let slug_map = build_slug_map(config, &sync_root);
 
@@ -1756,8 +1813,8 @@ fn log_kmsg_note_once(config: &Config, logged: &mut bool, state_dir: &Path) {
 
 /// Whether the send queue runs on this loop pass: `send.enabled`, a
 /// heartbeat interval since the last attempt, no cycle in this pass, not
-/// paused, and no collection block logged (requests stay pending while
-/// KakaoTalk is blocked).
+/// paused, and no driver, config or rename block. A collection state
+/// failure alone does not disable the send queue.
 fn send_queue_due(
     config: &Config,
     runtime: &RuntimeInfo,
@@ -1780,7 +1837,8 @@ fn claim_line_due(
     last_logged: &mut Option<chrono::NaiveDate>,
     today: chrono::NaiveDate,
 ) -> bool {
-    let due = runtime.block_logged.is_none() || *last_logged != Some(today);
+    let due = (runtime.block_logged.is_none() && runtime.collection_error.is_none())
+        || *last_logged != Some(today);
     if due {
         *last_logged = Some(today);
     }
@@ -2170,13 +2228,23 @@ fn run_cycle(
     runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
     cycle: Cycle<'_>,
 ) -> CycleReport {
+    // Keep the store exclusive through publication of the cycle record.
+    // A competing process must not publish a blocked record over ours.
+    let manual = matches!(cycle, Cycle::Manual(_));
+    let kind = if manual { "manual" } else { "scheduled" };
+    let collector = match state::collection_lock(state_dir) {
+        Ok(lock) => lock,
+        Err(reason) => {
+            let mut rt = runtime.write().unwrap();
+            rt.cycle_kind = Some(kind);
+            return state_blocked(state_dir, &mut rt, &reason);
+        }
+    };
     // Held for the whole cycle, including the trailing process_queue below,
     // so no UI-driven scan/add/send-test can interleave with a running cycle.
     let _workflow = crate::kakao::WORKFLOW
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let manual = matches!(cycle, Cycle::Manual(_));
-    let kind = if manual { "manual" } else { "scheduled" };
     mark_cycle_started(config, runtime, kind);
     runtime.write().unwrap().room_counts.clear();
     let managed = config.managed_chats();
@@ -2206,6 +2274,7 @@ fn run_cycle(
     // Every envelope and manifest line of the cycle is on disk; the send
     // queue has not run yet.
     publish_cycle_record(config, state_dir, &mut cycle_runtime, manual, &report);
+    drop(collector);
     cycle_runtime.cycle_in_progress = false;
     refresh_schedule_runtime(config, state_dir, &mut cycle_runtime);
     *runtime.write().unwrap() = cycle_runtime;
@@ -2756,7 +2825,7 @@ mod tests {
                     let mut legacy = envelope.clone();
                     legacy.message.sent_at = "2026-09-11T15:13:00+09:00".into();
                     write_envelope(bus, &legacy).unwrap();
-                    let mut store = DedupeStore::load(dir);
+                    let mut store = DedupeStore::load(dir).unwrap();
                     let chat = &envelope.message.chat;
                     store.observe_high_water(chat, &legacy.message.sent_at);
                     let read = crate::native::extract_messages(
@@ -2791,7 +2860,7 @@ mod tests {
                         std::fs::write(dir.join("dump.json"), full.to_string()).unwrap();
                         config.files.enabled = false;
                         assert_eq!(retry_cycle(dir, &config, client).new, 2);
-                        assert!(DedupeStore::load(dir).resume.is_empty());
+                        assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
                         assert_eq!(retry_cycle(dir, &config, client).new, 0);
                     }
                 },
@@ -4553,10 +4622,10 @@ esac
         };
         assert_eq!(cycle(&config, 1).new_messages, 6);
         let slugs = build_slug_map(&config, &config.sync_root());
-        let store = DedupeStore::load(dir);
+        let store = DedupeStore::load(dir).unwrap();
         config.chats[0].enabled = false;
         assert_eq!(cycle(&config, 2).rooms.len(), 1);
-        let after = DedupeStore::load(dir);
+        let after = DedupeStore::load(dir).unwrap();
         assert_eq!(after.rings[BUDDY], store.rings[BUDDY]);
         assert_eq!(after.high_water[BUDDY], store.high_water[BUDDY]);
         config.chats[0].enabled = true;
@@ -4729,8 +4798,38 @@ esac
         );
     }
 
-    /// The send queue does not run while a collection block is
-    /// logged (requests stay pending), and runs again once a cycle ends it.
+    #[test]
+    fn manual_state_failures_neither_set_nor_clear_the_send_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = Config {
+            send: crate::config::SendConfig { enabled: true },
+            ..Default::default()
+        };
+        let mut runtime = RuntimeInfo {
+            cycle_kind: Some("manual"),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(state_blocked(dir, &mut runtime, "read failure").collection_blocked);
+            assert!(send_queue_due(&config, &runtime, false, false, None));
+        }
+        assert_eq!(log_count(dir, "collection blocked: read failure"), 2);
+        runtime.cycle_kind = Some("scheduled");
+        for _ in 0..2 {
+            state_blocked(dir, &mut runtime, "backup failure");
+        }
+        assert_eq!(log_count(dir, "collection blocked: backup failure"), 1);
+        note_block(dir, &mut runtime, "missing main KakaoTalk window");
+        state_blocked(dir, &mut runtime, "lock failure");
+        assert_eq!(
+            runtime.block_logged.as_deref(),
+            Some("missing main KakaoTalk window")
+        );
+        assert!(!send_queue_due(&config, &runtime, false, false, None));
+    }
+
+    /// A driver block keeps requests pending until a cycle ends it.
     #[test]
     fn the_send_queue_waits_while_a_block_is_logged() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5639,7 +5738,7 @@ esac
         assert_eq!((first.read, first.new), (1, 1));
         assert_eq!(filed_texts(&config), ["later"]);
         assert_eq!(
-            DedupeStore::load(dir).high_water[RETRY_ROOM],
+            DedupeStore::load(dir).unwrap().high_water[RETRY_ROOM],
             "2026-09-02T09:00:00+09:00"
         );
         let labelled = read("09:30");
@@ -5750,16 +5849,29 @@ esac
         let dir = tmp.path();
         let (config, client) = retry_rig(dir);
         let state = dir.join("dedupe.json");
-        // Filing succeeds, but the end-of-cycle rename cannot replace a directory.
-        std::fs::create_dir(&state).unwrap();
-        assert_eq!(retry_cycle(dir, &config, &client).new, 2);
+        // Introduce the write failure after loading a missing file. A
+        // directory already present at load time must block collection.
+        let report = poll_once_with_guard(
+            &config,
+            &config.managed_chats(),
+            &client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            false,
+            &mut |_| std::fs::create_dir(&state).unwrap(),
+            None,
+        );
+        assert_eq!(report.new_messages, 2);
         assert_eq!(log_count(dir, "cannot persist dedupe store"), 1);
         let originals = filed(&config, "captured_at");
         std::fs::remove_dir(&state).unwrap();
         for _ in 0..2 {
             assert_eq!(retry_cycle(dir, &config, &client).new, 0);
             assert_eq!(filed(&config, "captured_at"), originals);
-            let store = DedupeStore::load(dir);
+            let store = DedupeStore::load(dir).unwrap();
             assert_eq!(store.ring_len(RETRY_ROOM), 4);
             assert_eq!(store.high_water[RETRY_ROOM], "2026-09-02T09:00:00+09:00");
         }
@@ -5791,7 +5903,7 @@ esac
         std::fs::remove_file(dir.join("dedupe.json")).unwrap();
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), conflict);
-        assert_eq!(DedupeStore::load(dir).ring_len(RETRY_ROOM), 0);
+        assert_eq!(DedupeStore::load(dir).unwrap().ring_len(RETRY_ROOM), 0);
         std::fs::remove_file(path).unwrap();
         assert_eq!(retry_cycle(dir, &config, &client).new, 1);
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
@@ -5850,14 +5962,17 @@ esac
 
         let failed = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((failed.read, failed.new), (2, 0));
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len(RETRY_ROOM), 0);
         assert!(!store.high_water.contains_key(RETRY_ROOM));
 
         std::fs::remove_file(&messages).unwrap();
         let retried = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((retried.read, retried.new), (2, 2));
-        assert_eq!(DedupeStore::load(tmp.path()).ring_len(RETRY_ROOM), 4);
+        assert_eq!(
+            DedupeStore::load(tmp.path()).unwrap().ring_len(RETRY_ROOM),
+            4
+        );
 
         // Filed now, so a third cycle has nothing new.
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 0);
@@ -5890,7 +6005,7 @@ esac
             std::fs::create_dir_all(&blocked).unwrap();
             assert_eq!(retry_cycle(dir, &config, &client).new, 1);
             std::fs::remove_dir(blocked).unwrap();
-            let point = DedupeStore::load(dir).resume[RETRY_ROOM].clone();
+            let point = DedupeStore::load(dir).unwrap().resume[RETRY_ROOM].clone();
 
             let mut partial: serde_json::Value =
                 serde_json::from_str(&dump_of(&view[2..])).unwrap();
@@ -5905,11 +6020,14 @@ esac
             assert!(incomplete.error.is_none());
             assert_eq!(incomplete.read, usize::from(!empty));
             assert_eq!(incomplete.new, 0);
-            assert_eq!(DedupeStore::load(dir).resume[RETRY_ROOM].key, point.key);
+            assert_eq!(
+                DedupeStore::load(dir).unwrap().resume[RETRY_ROOM].key,
+                point.key
+            );
 
             show_rows(dir, &view);
             assert_eq!(retry_cycle(dir, &config, &client).new, 2);
-            assert!(DedupeStore::load(dir).resume.is_empty());
+            assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
             assert_eq!(retry_cycle(dir, &config, &client).new, 0);
         }
     }
@@ -5921,7 +6039,7 @@ esac
         let older_day = block_day(&config, "2026-09-01");
         let first = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((first.read, first.new), (2, 0));
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len(RETRY_ROOM), 0);
         assert!(!store.high_water.contains_key(RETRY_ROOM));
         assert_eq!(store.resume[RETRY_ROOM].mark, "");
@@ -5929,7 +6047,7 @@ esac
         let second = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((second.read, second.new), (2, 2));
         assert_eq!(std::fs::read_dir(&older_day).unwrap().count(), 1);
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len(RETRY_ROOM), 4);
         assert!(store.resume.is_empty());
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 0);
@@ -5945,7 +6063,7 @@ esac
         retry_cycle(tmp.path(), &config, &client);
         std::fs::remove_file(&older_day).unwrap();
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 2);
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.high_water[RETRY_ROOM], "2026-09-02T09:00:00+09:00");
     }
 
@@ -6020,7 +6138,7 @@ esac
         )
         .unwrap();
         let set_mark = |mark: &str| {
-            let mut store = DedupeStore::load(tmp.path());
+            let mut store = DedupeStore::load(tmp.path()).unwrap();
             store
                 .high_water
                 .insert(RETRY_ROOM.to_string(), mark.to_string());
@@ -6262,7 +6380,7 @@ esac
         show_rows(tmp.path(), &more);
         let second = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((second.read, second.new, second.truncated), (45, 5, false));
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len(RETRY_ROOM), 70);
         assert_eq!(store.high_water[RETRY_ROOM], "2026-09-02T09:44:00+09:00");
         // m0..m9 were never in a window.
@@ -6522,7 +6640,7 @@ esac
         store.record("가람모임", "h2");
         store.save(tmp.path()).unwrap();
 
-        let loaded = DedupeStore::load(tmp.path());
+        let loaded = DedupeStore::load(tmp.path()).unwrap();
         assert!(loaded.seen("가람모임", "h1"));
         assert!(loaded.seen("가람모임", "h2"));
         assert!(!loaded.seen("가람모임", "h3"));
@@ -6588,10 +6706,33 @@ esac
     }
 
     #[test]
+    fn dedupe_refuses_a_dangling_link_or_failed_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("dedupe.json");
+        std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+        assert!(DedupeStore::load(dir).unwrap_err().contains("dedupe.json"));
+        assert!(path.is_symlink());
+        std::fs::remove_file(&path).unwrap();
+
+        let damaged = [255, 254, 253];
+        std::fs::write(&path, damaged).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = DedupeStore::load(dir);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = failed.unwrap_err();
+        assert!(error.contains("cannot preserve corrupt dedupe.json"));
+        assert!(error.contains("write access") && error.contains("free space"));
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+
+    #[test]
     fn corrupt_dedupe_file_starts_fresh() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("dedupe.json"), "not json").unwrap();
-        let store = DedupeStore::load(tmp.path());
+        let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.ring_len("anything"), 0);
     }
 
@@ -6638,7 +6779,7 @@ esac
         store.observe_high_water("room", "2026-09-02T10:00:00+09:00");
         store.save(tmp.path()).unwrap();
 
-        let loaded = DedupeStore::load(tmp.path());
+        let loaded = DedupeStore::load(tmp.path()).unwrap();
         assert!(loaded.seen("room", "h1"));
         assert!(loaded.below_high_water("room", "2026-09-02T09:00:00+09:00"));
 
@@ -6648,7 +6789,7 @@ esac
             r#"{"rings":{"room":["h2"]}}"#,
         )
         .unwrap();
-        let legacy = DedupeStore::load(tmp.path());
+        let legacy = DedupeStore::load(tmp.path()).unwrap();
         assert!(legacy.seen("room", "h2"));
         assert!(!legacy.below_high_water("room", "2026-09-02T09:00:00+09:00"));
     }
@@ -6658,7 +6799,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dedupe.json");
         std::fs::write(&path, r#"{"rings":{"0":["h"]},"retry":{"0":["f"]}}"#).unwrap();
-        let store = DedupeStore::load(dir.path());
+        let store = DedupeStore::load(dir.path()).unwrap();
         assert!(store.seen("0", "h"));
         assert_eq!(log_count(dir.path(), "dropped 1 legacy retry"), 1);
         store.save(dir.path()).unwrap();

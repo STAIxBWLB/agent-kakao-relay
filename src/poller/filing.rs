@@ -288,7 +288,7 @@ mod phase_two_model {
         limit: usize,
         fail: Option<usize>,
     ) -> Vec<usize> {
-        let mut store = DedupeStore::load(dir);
+        let mut store = DedupeStore::load(dir).unwrap();
         let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
         let plan = filing_plan(view, limit, "0", "0", &now, "native", &mut store);
         let mut written = Vec::new();
@@ -352,7 +352,7 @@ mod phase_two_model {
                     ..row(1)
                 });
             }
-            let mut store = DedupeStore::load(dir);
+            let mut store = DedupeStore::load(dir).unwrap();
             if step == 2 {
                 assert!(store.resume.contains_key(room));
             }
@@ -484,7 +484,7 @@ mod phase_two_model {
                 assert_eq!(cycle(dir, tail, Some(last)), expected);
                 assert_eq!(cycle(dir, tail, None), [last]);
                 assert!(cycle(dir, tail, None).is_empty());
-                assert!(DedupeStore::load(dir).resume.is_empty());
+                assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
             }
         }
     }
@@ -514,13 +514,13 @@ mod phase_two_model {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         assert!(cycle(dir, &[row(1)], Some(0)).is_empty());
-        assert!(DedupeStore::load(dir).resume.contains_key("0"));
+        assert!(DedupeStore::load(dir).unwrap().resume.contains_key("0"));
         let view = [RawMessage {
             date: None,
             ..row(1)
         }];
         assert!(cycle(dir, &view, Some(0)).is_empty());
-        assert!(DedupeStore::load(dir).resume.is_empty());
+        assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
         assert_eq!(cycle(dir, &view, None), [0]);
     }
 
@@ -539,7 +539,7 @@ mod phase_two_model {
         super::super::write_envelope(dir, &old).unwrap();
         let json = serde_json::json!({"rings":{"0":[hash]},"high_water":{"0":old.message.sent_at},"retry":{}});
         std::fs::write(dir.join("dedupe.json"), json.to_string()).unwrap();
-        let mut store = DedupeStore::load(dir);
+        let mut store = DedupeStore::load(dir).unwrap();
         let mut plan = filing_plan(&[raw], 3, "0", "0", &now, "native", &mut store);
         let row = &mut plan[0];
         assert!(!row.should_write(&mut store, "0"));
@@ -565,7 +565,7 @@ mod phase_two_model {
             let view = [text, photo];
             assert_eq!(cycle(tmp.path(), &view, None), [0, 1]);
             assert!(cycle(tmp.path(), &view, None).is_empty());
-            let store = DedupeStore::load(tmp.path());
+            let store = DedupeStore::load(tmp.path()).unwrap();
             for d in 1..=day {
                 let time = format!("2025-12-0{d}T00:01");
                 assert!(store.seen("0", &kakao::message_hash("0", &time, "0", "0")));
@@ -634,7 +634,7 @@ for seed in range(4000):
                             });
                         }
                         for _ in 0..reads {
-                            let mut store = DedupeStore::load(dir.path());
+                            let mut store = DedupeStore::load(dir.path()).unwrap();
                             let first = log.len().saturating_sub(7);
                             let plan =
                                 filing_plan(&log[first..], 3, "0", "0", &now, "native", &mut store);
