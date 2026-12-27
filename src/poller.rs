@@ -247,7 +247,9 @@ pub fn setup_sample(
     slug: &str,
     limit: u32,
 ) -> Option<kakao::Envelope> {
-    let mut sample = filing::filing_plan(
+    // Publishing a preview would make the first cycle skip its expansion.
+    // Number the entire read before selecting the newest complete message.
+    filing::filing_plan(
         &output.messages,
         limit as usize,
         title,
@@ -256,10 +258,10 @@ pub fn setup_sample(
         &output.engine,
         &mut DedupeStore::default(),
     )
-    .pop()?
-    .envelope;
-    sample.message.text_truncated = output.messages.last()?.long_preview_row.is_some();
-    Some(sample)
+    .into_iter()
+    .zip(&output.messages)
+    .rfind(|(_, raw)| raw.long_preview_row.is_none())
+    .map(|(row, _)| row.envelope)
 }
 
 pub fn write_envelope(
@@ -556,6 +558,31 @@ fn poll_once_with_guard(
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
 
+    // Check file storage before the first driver call. A file outage
+    // defers just the file pass. Pending confirmations protect windows
+    // from the chats-tab guard even when capture is disabled.
+    let mut file_ring = files::FileRing::load(state_dir);
+    file_ring.timezone = Some(started.time_zone().clone());
+    let unavailable = file_ring.read_error.clone().or_else(|| {
+        config
+            .files_download_dir()
+            .filter(|_| files_requested)
+            .and_then(|dir| files::dir_snapshot(&dir).err())
+    });
+    if unavailable != runtime.files_preflight_logged {
+        if let Some(reason) = &unavailable {
+            let error = format!("files: no file saved: {reason}");
+            state::log_line(state_dir, &error);
+            runtime.push_error(error);
+        }
+        runtime.files_preflight_logged.clone_from(&unavailable);
+    }
+    if unavailable.is_some() {
+        report.files_deferred = unavailable;
+        files_on = false;
+        files_requested = false;
+    }
+
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
     // also blocks on a missing or ungranted driver.
@@ -570,26 +597,6 @@ fn poll_once_with_guard(
     if let Some(reason) = probe.block {
         driver_blocked(&mut report, runtime, state_dir, reason);
         return report;
-    }
-    // Before the first guard: an awaiting Save confirmation turns off its
-    // stray-window close.
-    let mut file_ring = files::FileRing::load(state_dir);
-    file_ring.timezone = Some(started.time_zone().clone());
-    // Check shared storage once per cycle, before reconciling or pressing
-    // anything. A file outage must not interrupt the message pass.
-    let unavailable = file_ring.read_error.clone().or_else(|| {
-        config
-            .files_download_dir()
-            .filter(|_| files_requested)
-            .and_then(|dir| files::dir_snapshot(&dir).err())
-    });
-    if let Some(reason) = unavailable {
-        let error = format!("files: no file saved: {reason}");
-        state::log_line(state_dir, &error);
-        runtime.push_error(error);
-        report.files_deferred = Some(reason);
-        files_on = false;
-        files_requested = false;
     }
     // An unavailable main window is a blocked collection, not 49 unrelated
     // room failures. Do not consume the daily run while recovery is needed.
@@ -1796,6 +1803,15 @@ impl BlockBackoff {
     }
 }
 
+fn idle_probe(config: &Config, config_path: &Path, dir: &Path, driver: &Path) -> bool {
+    config.send.enabled
+        && kakao::idle_ready(driver, || {
+            crate::send_queue::has_pending_send(config, dir)
+                && config.check_disk(config_path).is_ok()
+                && !crate::send_queue::dispatch_held(dir)
+        })
+}
+
 /// A blocked manual attempt or yesterday's daily run can otherwise hold
 /// sends until the next scheduled collection. No runtime lock spans I/O.
 #[derive(Default)]
@@ -1822,7 +1838,7 @@ impl IdleRecovery {
             *self = Self::default();
             return;
         };
-        if state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if crate::send_queue::dispatch_held(dir) {
             return;
         }
         if self.retry.is_none() {
@@ -1833,7 +1849,7 @@ impl IdleRecovery {
             return;
         }
         self.retry = Some(now + self.backoff.next_delay());
-        if !probe() || state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if !probe() || crate::send_queue::dispatch_held(dir) {
             return;
         }
         let mut rt = runtime.write().unwrap();
@@ -1921,6 +1937,11 @@ fn load_config(
     match Config::load(path) {
         Ok(config) => {
             *backoff = BlockBackoff::default();
+            // A fresh snapshot resolves a failed under-lock config recheck
+            // even if the next collection is hours away.
+            if runtime.collection_error.as_deref() == Some(crate::config::CONFIG_CHANGED) {
+                runtime.collection_error = None;
+            }
             if config_blocked(runtime) {
                 match runtime.block_under_config.take() {
                     Some(earlier) => note_block(state_dir, runtime, &earlier),
@@ -2356,8 +2377,9 @@ pub fn run_loop(
                 let Ok(_workflow) = kakao::WORKFLOW.try_lock() else {
                     return false;
                 };
-                KakaoClient::resolve(&config)
-                    .is_ok_and(|client| kakao::passive_ready(client.driver()))
+                KakaoClient::resolve(&config).is_ok_and(|client| {
+                    idle_probe(&config, &config_path, &state_dir, client.driver())
+                })
             });
         } else {
             recovery = IdleRecovery::default();
@@ -2950,6 +2972,7 @@ pub(crate) mod tests {
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["박마루", "회의자료_초안.pdf", "Size: 1.0KB", "오후 3:13"]
                     .map(String::from)
                     .to_vec(),
@@ -3268,7 +3291,12 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
-  probe) cat "$0.probe" ;;
+  probe)
+    reply="$0.probe"
+    if [ "$2" = "--activate" ]; then reply="$0.activate"; fi
+    [ -f "$reply.pause" ] && : > "$(dirname "$0")/paused"
+    [ -f "$reply.rename" ] && : > "$(dirname "$0")/room-rename.json"
+    cat "$reply" ;;
   status)
     reply="$0.status"
     if [ -f "$reply" ]; then cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0; fi
@@ -5591,14 +5619,25 @@ esac
                 let rt = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
                 let report = run_cycle(&snapshot, &client, dir, &rt, cycle);
                 assert!(report.collection_blocked && report.rooms.is_empty());
-                let rt = rt.read().unwrap();
-                let why = rt.collection_error.as_deref().unwrap();
+                let mut rt = rt.write().unwrap();
+                let mut backoff = BlockBackoff::default();
+                let why = rt.collection_error.clone().unwrap();
                 if pending {
                     assert_eq!(why, crate::room_rename::BLOCK);
-                    assert_eq!(rt.block_logged.as_deref(), Some(why));
+                    assert_eq!(rt.block_logged.as_deref(), Some(why.as_str()));
                 } else {
                     assert!(why.contains("Config changed"));
+                    std::fs::write(&path, "chats: [").unwrap();
+                    assert!(load_config(&path, &mut backoff, dir, &mut rt).is_err());
+                    assert_eq!(rt.collection_error.as_deref(), Some(why.as_str()));
+                    renamed.save(&path).unwrap();
                 }
+                let loaded = load_config(&path, &mut backoff, dir, &mut rt).unwrap();
+                assert_eq!(loaded.chats[0].name, "Current");
+                assert_eq!(
+                    rt.collection_error.as_deref(),
+                    pending.then_some(crate::room_rename::BLOCK)
+                );
                 assert!(driver_args(&driver).is_empty());
                 assert!(!dir.join("dedupe.json").exists());
             }
@@ -5652,12 +5691,12 @@ esac
                 )
             };
             let calls = driver_args(&driver).len();
-            let probe = || kakao::passive_ready(&driver);
+            let probe = || kakao::idle_ready(&driver, || panic!("ordinary reply"));
             recovery.check(dir, &rt, now, || panic!("wait for backoff"));
             assert!(!due());
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":false}"#,
+                r#"{"ok":true,"ready":false,"background_empty":false}"#,
             )
             .unwrap();
             recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
@@ -5668,7 +5707,7 @@ esac
             });
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":true}"#,
+                r#"{"ok":true,"ready":true,"background_empty":false}"#,
             )
             .unwrap();
             state::set_paused(dir, true).unwrap();
@@ -5688,6 +5727,131 @@ esac
     }
 
     #[test]
+    fn idle_queue_activation_requires_a_pending_send_and_a_checked_empty_background() {
+        for case in [
+            "ready",
+            "empty",
+            "off",
+            "changed",
+            "paused",
+            "rename",
+            "legacy",
+            "unreadable",
+            "still-empty",
+            "pause-on-probe",
+            "rename-on-probe",
+            "pause-on-activation",
+            "rename-on-activation",
+            "invalid",
+            "not-allowed",
+            "done",
+            "in-flight",
+            "attachment",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, _, driver) = native_rig(dir, &["Fixture"]);
+            config.send.enabled = case != "off";
+            config.chats[0].send_allowed = case != "not-allowed";
+            let settings = dir.join("config.yaml");
+            config.save(&settings).unwrap();
+            let config = Config::load(&settings).unwrap();
+            if case == "changed" {
+                let mut changed = config.clone();
+                changed.send.enabled = false;
+                changed.save(&settings).unwrap();
+            }
+            let pending = config.sync_root().join("outbox/pending/example.json");
+            let request = match case {
+                "invalid" => "{}",
+                "attachment" => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample","attachment":{}}"#
+                }
+                _ => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample"}"#
+                }
+            };
+            if case == "done" {
+                std::fs::write(config.sync_root().join("outbox/done/example.json"), "{}").unwrap();
+            }
+            if case == "in-flight" {
+                std::fs::create_dir(dir.join("send-inflight")).unwrap();
+                std::fs::write(dir.join("send-inflight/example.json"), request).unwrap();
+            }
+            if case != "empty" {
+                std::fs::write(&pending, request).unwrap();
+                std::fs::File::open(&pending)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                    .unwrap();
+            }
+            let background = r#"{"ok":true,"ready":false,"background_empty":true}"#;
+            let ready = r#"{"ok":true,"ready":true,"background_empty":false}"#;
+            let reply = match case {
+                "legacy" => r#"{"ok":true,"ready":true}"#,
+                "unreadable" => r#"{"ok":true,"ready":false,"background_empty":false}"#,
+                _ => background,
+            };
+            std::fs::write(driver.with_extension("probe"), reply).unwrap();
+            std::fs::write(
+                driver.with_extension("activate"),
+                if case == "still-empty" {
+                    background
+                } else {
+                    ready
+                },
+            )
+            .unwrap();
+            match case {
+                "paused" => state::set_paused(dir, true).unwrap(),
+                "rename" => std::fs::write(dir.join(crate::room_rename::JOURNAL), "{}").unwrap(),
+                "pause-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.pause"), "").unwrap()
+                }
+                "rename-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.rename"), "").unwrap()
+                }
+                "pause-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.pause"), "").unwrap()
+                }
+                "rename-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.rename"), "").unwrap()
+                }
+                _ => {}
+            }
+            let rt = std::sync::RwLock::new(RuntimeInfo {
+                driver_block: Some("blocked".into()),
+                block_logged: Some("blocked".into()),
+                ..Default::default()
+            });
+            let mut recovery = IdleRecovery::default();
+            let now = std::time::Instant::now();
+            let probe = || idle_probe(&config, &settings, dir, &driver);
+            recovery.check(dir, &rt, now, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, || {
+                panic!("no duplicate activation")
+            });
+            let calls = driver_args(&driver);
+            match case {
+                "off" | "paused" | "rename" => assert!(calls.is_empty(), "{case}"),
+                "ready" | "still-empty" | "pause-on-activation" | "rename-on-activation" => {
+                    assert_eq!(calls, ["probe", "probe --activate"], "{case}")
+                }
+                _ => assert_eq!(calls, ["probe"], "{case}"),
+            }
+            assert_eq!(
+                rt.read().unwrap().block_logged.is_none(),
+                case == "ready",
+                "{case}"
+            );
+            if case != "empty" {
+                assert_eq!(std::fs::read_to_string(&pending).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
     fn idle_queue_rejects_unknown_replies_and_unrelated_blocks() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -5695,11 +5859,12 @@ esac
         for raw in [
             "",
             "{}",
-            r#"{"ok":false,"ready":true}"#,
-            r#"{"ok":true,"ready":"yes"}"#,
+            r#"{"ok":false,"ready":true,"background_empty":false}"#,
+            r#"{"ok":true,"ready":true,"background_empty":true}"#,
+            r#"{"ok":true,"ready":"yes","background_empty":false}"#,
         ] {
             std::fs::write(driver.with_extension("probe"), raw).unwrap();
-            assert!(!kakao::passive_ready(&driver));
+            assert!(!kakao::idle_ready(&driver, || panic!("invalid reply")));
         }
         let mut rt = RuntimeInfo::default();
         registry_blocked(
@@ -6105,6 +6270,7 @@ esac
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["Hana Seo", "agenda.pdf", "Size: 1.0KB"]
                     .map(String::from)
                     .to_vec(),
@@ -6206,6 +6372,73 @@ esac
     }
 
     #[test]
+    fn file_preflight_precedes_even_a_blocking_driver_status() {
+        for cause in ["download folder", "files.json", "file-receipts.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+            if cause == "download folder" {
+                std::fs::remove_dir(downloads).unwrap();
+            } else {
+                std::fs::create_dir(dir.join(cause)).unwrap();
+            }
+            set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+            let mut runtime = RuntimeInfo::default();
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            assert!(report
+                .files_deferred
+                .as_deref()
+                .is_some_and(|e| e.contains(cause)));
+        }
+    }
+
+    #[test]
+    fn blocked_retries_report_file_preflight_once_until_it_changes_or_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+        set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+        let mut runtime = RuntimeInfo::default();
+        let mut cycle = |reason: Option<&str>, logged: usize| {
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            match reason {
+                Some(cause) => assert!(report
+                    .files_deferred
+                    .as_deref()
+                    .is_some_and(|s| s.contains(cause))),
+                None => assert!(report.files_deferred.is_none()),
+            }
+            let prefix = "files: no file saved:";
+            assert_eq!(log_count(dir, prefix), logged);
+            assert_eq!(
+                runtime.errors.iter().filter(|e| e.contains(prefix)).count(),
+                logged
+            );
+        };
+
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 1);
+        cycle(Some("download folder"), 1);
+        let ring = dir.join("files.json");
+        std::fs::create_dir(&ring).unwrap();
+        cycle(Some("files.json"), 2);
+        cycle(Some("files.json"), 2);
+        std::fs::remove_dir(&ring).unwrap();
+        cycle(Some("download folder"), 3);
+        std::fs::create_dir(&downloads).unwrap();
+        cycle(None, 3);
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 4);
+        assert_eq!(log_count(dir, "collection blocked:"), 1);
+    }
+
+    #[test]
     fn unavailable_download_folder_defers_once_without_losing_messages() {
         use std::os::unix::fs::PermissionsExt;
         for missing in [true, false] {
@@ -6224,7 +6457,7 @@ esac
                     .unwrap();
             }
             assert!(room.read > 0 && runtime.room_counts.len() == 2);
-            assert!(!calls.iter().any(|call| call == "save"));
+            assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
             let needle = format!("cannot read download folder {}", downloads.display());
             assert_eq!(
                 runtime
@@ -6251,7 +6484,7 @@ esac
         let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(room.read > 0);
-        assert!(!calls.iter().any(|call| call == "save"));
+        assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
         assert_eq!(
             runtime
                 .errors
@@ -8992,6 +9225,7 @@ esac
                 .map(|index| files::RowSnapshot {
                     index,
                     native_sender: None,
+                    save_error: None,
                     texts: vec![
                         "Hana Seo".to_string(),
                         format!("notes-{index}.pdf"),
@@ -9501,6 +9735,76 @@ esac
         );
         let closed = closed.take();
         (report, closed)
+    }
+
+    #[test]
+    fn setup_sample_leaves_the_latest_preview_for_the_first_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = long_rig(dir, &[LONG_ROOM]);
+        let mut dump: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/long-message.json")).unwrap();
+        let rows = dump["rows"].as_array_mut().unwrap();
+        rows.truncate(2);
+        // Two identical complete messages precede the preview. Setup must
+        // choose the second occurrence with its normal cycle ID.
+        let body = rows[0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["role"] == "AXTextArea")
+            .unwrap();
+        body["value"] = serde_json::json!("Complete reply");
+        rows.insert(1, rows[0].clone());
+        rows[1]["index"] = 1.into();
+        rows[2]["index"] = 2.into();
+        std::fs::write(
+            format!("{}.read.{LONG_ROOM}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        let read = client
+            .read_native(LONG_ROOM, config.read_limit, false, None)
+            .unwrap();
+        assert_eq!(read.messages.len(), 3);
+        assert_eq!(read.messages[2].long_preview_row, Some(2));
+        let root = config.sync_root();
+        let slug = &build_slug_map(&config, &root).unwrap()[LONG_ROOM];
+        let sample = setup_sample(&read, LONG_ROOM, slug, config.read_limit).unwrap();
+        let saved = write_envelope(&root, &sample).unwrap();
+        let original = std::fs::read(&saved).unwrap();
+        assert_eq!(expand_calls(&driver), 0);
+
+        let preview = long_envelope(&config, 1);
+        let full = format!(
+            "{} and the final paragraph.",
+            preview.message.text.trim_end_matches('…')
+        );
+        set_expand_seq(&driver, &[expanded(&full)]);
+        let mut runtime = RuntimeInfo::default();
+        let (first, _) = long_cycle(dir, &config, &client, &mut runtime);
+        assert_eq!(expand_calls(&driver), 1);
+        assert_eq!(first.new_messages, 2);
+        let whole = filed_at(&preview, &config).unwrap();
+        assert_eq!(whole["message"]["text"], full);
+        assert!(whole["message"].get("text_truncated").is_none());
+        let second = kakao::build_envelope(
+            LONG_ROOM,
+            slug,
+            &read.messages[1],
+            &state::now_local(),
+            2,
+            kakao::ENGINE_NATIVE,
+        );
+        assert_eq!(sample.message.id, second.message.id);
+        assert_eq!(std::fs::read(saved).unwrap(), original);
+        assert_eq!(
+            long_cycle(dir, &config, &client, &mut runtime)
+                .0
+                .new_messages,
+            0
+        );
+        assert_eq!(expand_calls(&driver), 1);
     }
 
     /// Files off: the first long message

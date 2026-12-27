@@ -27,10 +27,13 @@ pub struct Report {
 
 #[derive(Deserialize)]
 struct Marks {
-    high_water: HashMap<String, Timestamp>,
+    high_water: HashMap<String, Mark>,
     #[serde(default)]
     origins: HashMap<String, String>,
 }
+
+#[derive(Deserialize)]
+struct Mark(#[serde(deserialize_with = "state::deserialize_rfc3339")] Timestamp);
 
 #[derive(Deserialize)]
 struct Stored {
@@ -42,7 +45,9 @@ struct Record {
     id: String,
     sender: String,
     text: String,
+    #[serde(deserialize_with = "state::deserialize_rfc3339")]
     sent_at: Timestamp,
+    #[serde(deserialize_with = "state::deserialize_rfc3339")]
     captured_at: Timestamp,
     #[serde(default)]
     engine: String,
@@ -411,7 +416,7 @@ pub fn run(
                     .into(),
             );
         }
-        let mark = marks.high_water.get(&dump.chat);
+        let mark = marks.high_water.get(&dump.chat).map(|mark| &mark.0);
         let origin = marks.origins.get(&dump.chat).map(String::as_str);
         let (report, missing) = plan_room_at(dump, &room.slug, bus, mark, origin, reference)
             .map_err(|e| format!("Room {}. {e}", room.slug))?;
@@ -808,6 +813,23 @@ mod tests {
         let mark = stamp("2026-09-12T00:00:00+09:00");
         let (r, _) = plan_room(dump, "sample", dir.path(), Some(&mark), None).unwrap();
         assert_eq!((r.notices, r.read, r.missing), (1, 4, 2));
+    }
+
+    #[test]
+    fn recovery_accepts_ten_digit_fractions_in_records_and_marks() {
+        let raw = "2026-09-11T09:25:00.1234567899+09:00";
+        let expected = stamp("2026-09-11T09:25:00.123456789+09:00");
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "id": "sample", "sender": "A", "text": "B",
+            "sent_at": raw, "captured_at": raw
+        }))
+        .unwrap();
+        assert_eq!((record.sent_at, record.captured_at), (expected, expected));
+        let marks: Marks = serde_json::from_value(serde_json::json!({
+            "high_water": { "Orchard": raw }
+        }))
+        .unwrap();
+        assert_eq!(marks.high_water["Orchard"].0, expected);
     }
 
     #[test]

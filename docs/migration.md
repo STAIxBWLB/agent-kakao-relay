@@ -29,9 +29,10 @@ Rehearse with synthetic data first. Keep any later private inventory, backups an
 
 | File | What is lost if absent |
 | --- | --- |
-| `last-read.json` | Last successful KST date per room. Rooms can appear unread. |
+| `last-read.json` | Last successful read date per room in the relay's time zone. Rooms can appear unread. |
 | `dedupe.json` | Known IDs, high-water marks and resume points. Previously published messages may be reconsidered. |
 | `files.json` | Saved file identities, pending saves and claimed paths. A file may be downloaded again. Resolve pending saves before transfer. |
+| `file-receipts.json` when present | Evidence that a manifest entry belongs to a particular file and request. Preserve it with `files.json` so a retry can recognize a replacement. Older versions have no receipt file. |
 | `rooms-failing.json` | Failure streaks and escalation history. |
 | `daily-claimed-kst-date` and retained `daily-claimed-YYYY-MM-DD` markers | A claimed day can run again if its only claim is lost. Preserve the markers present in the source, including older formats. |
 

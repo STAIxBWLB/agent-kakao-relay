@@ -2,7 +2,14 @@
 
 ## Unreleased
 
+- Daily collection and message dates now follow the Mac time zone by default. Set `timezone: Asia/Seoul` to keep the previous calendar, or choose another IANA zone. A skipped run time moves forward by the clock change. A repeated time runs once, at its first occurrence. Existing messages and IDs stay in place.
+- Match same-name downloads by size, then request time and key. A file stays claimed across remounts, and a replacement at the same path can be saved. File rows use the conversation sender and recognize expiry dates only in complete labels.
+- When the download folder or file state is unreadable, the relay reports the problem and continues collecting messages without pressing Save. Retrying a capture checks the existing manifest in both folder layouts.
+
 - Prepare an Apple silicon release candidate with a prebuilt relay and driver. Source installs keep their local signing identity. Candidate setup verifies both Developer ID signatures and notarization before installation. A release still requires private review, testing on another Mac and a separate publication decision.
+- Use `akakao permissions` for a passive report of the current invocation's grants, `akakao setup` to confirm one room and its destination, `akakao status --lang en|ko` for a localized status summary and `akakao uninstall` to remove an owned installation while keeping collected files.
+- `setup.sh` installs the programs and command link only. It no longer installs KakaoTalk, registers a LaunchAgent, runs `doctor` or accepts `--with-pmset`. Guided setup asks separately about login startup.
+- After confirmation, setup can upgrade a verified relay and driver together while preserving configuration, state and UI credentials. Stop the relay first. Setup leaves the service stopped.
 
 - File saves now check the filename and size at the selected row. The relay refreshes shifted rows at most twice per room. Update both the driver and relay before collecting files.
 - Resuming immediately after a pause lets the relay retry a daily run that stopped early. A day stays claimed once every enabled room has been attempted. If the relay cannot record a daily claim, it logs the error once and retries after one minute, doubling the delay up to 15 minutes. A schedule refresh preserves queued manual requests.
@@ -12,13 +19,13 @@
 - A stale file with the original name no longer hides a recent numbered copy. The relay checks modification times before choosing a download or pressing Save again. New Save requests reject files older than the recorded start time. For pending requests from older versions, the relay checks the minute before the recorded return time only if it finds no later download.
 - If the relay cannot write a message or verify an existing file, it reports `message_storage_failed` for that room. Check the message folder's permissions, free space and any conflicting file. Waiting for a complete transcript leaves the previous failure and night count unchanged. A successful retry clears the failure.
 - Only one collector can use a state folder at a time, even on different UI ports. A read error on `dedupe.json` stops collection for that cycle. If the contents are damaged, the relay keeps the original under a new name and logs that name before rebuilding the file.
-- A daily schedule can resume queued sends after KakaoTalk becomes ready between runs. The idle check neither opens a room nor launches or activates the app. Update the driver alongside the relay.
+- A daily schedule can resume queued sends after KakaoTalk becomes ready between runs. The first check is passive. If the running app is in the background and its window list reads empty, an eligible queued text can bring it forward once per retry. These checks never launch the app, press controls, open rooms or collect messages. Update the driver alongside the relay.
 - Collection rechecks the rename journal and saved settings under the lock. A busy lock now suggests waiting, and the dashboard clears that warning once the lock is free.
 - Room renames and rename recovery use the same lock as collection. If another relay holds the lock, wait for it to finish before retrying.
 - Collection state errors leave the send queue on its own schedule. When the queue is busy, the relay logs the reason once until it can acquire the queue lock again.
 - Only one repair can run per store. A second repair stops immediately, even if the messages path ends in `..`. Repairs recheck the copies they keep. If you saved an older `--plan` command, repeat the dry run and use the new command it prints.
 - When nothing needs to move, repairs create no quarantine folder or report. If a quarantine path would exceed the system limit, the repair stops before writing and names the longest target. Choose a shorter `--quarantine` folder and run the preview again.
-- Start fresh profiles with no rooms, downloads or sends. Setup leaves config creation to the daemon. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
+- Starting the daemon without guided setup creates a profile with no rooms, downloads or sends. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
 - **Breaking change for local API clients.** All `/api/*` calls require a bearer token and a local Host. Writes also require the matching HTTP Origin. Update existing scripts using the [local access example](README.md#local-access). The daemon generates a private credential when none was configured.
 - Both startup and `doctor --config-only` reject non-loopback UI addresses.
 - Recheck room consent before dispatching queued sends. Restrict permissions on newly created relay data and new downloads.

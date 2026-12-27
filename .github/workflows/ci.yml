@@ -118,6 +118,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Run mock release checks with macOS system Bash
+        if: needs.decision.outputs.run_full == 'true'
+        run: /bin/bash tests/release.sh
       - name: Install Rust toolchain components
         run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2

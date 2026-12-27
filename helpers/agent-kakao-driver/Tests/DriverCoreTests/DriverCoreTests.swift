@@ -6,6 +6,14 @@ import Testing
 
 let title = "Garden Club"
 
+@Test func rowChildrenPreserveStrictReadFailuresAndAcceptChildlessRows() {
+    #expect(rowChildren(nil, as: String.self) == nil)
+    #expect(rowChildren(["AXChildren": "wrong" as NSString], as: String.self) == nil)
+    #expect(rowChildren([:], as: String.self) == [])
+    #expect(rowChildren(["AXChildren": [] as NSArray], as: String.self) == [])
+    #expect(rowChildren(["AXChildren": ["leaf"] as NSArray], as: String.self) == ["leaf"])
+}
+
 @Test func saveChecksBothFileLabelsAndRejectsLegacyArguments() {
     #expect(checkedSaveIndex("v2:3") == 3)
     #expect(checkedSaveIndex("3") == nil)
@@ -20,6 +28,40 @@ let title = "Garden Club"
     #expect(!matchesSaveTarget(texts: [name, "other.pdf", "Size: 4 KB"], name: name, size: "4 KB"))
     #expect(!matchesSaveTarget(texts: [name], name: name, size: "4 KB"))
     #expect(!matchesSaveTarget(texts: row + ["Size: 4 KB"], name: name, size: "4 KB"))
+}
+
+@Test func saveChecksTheFilePositionEvenWhenTheSenderHasTheSameName() {
+    let same = ["Reed", "Reed", "Size: 4 KB"]
+    #expect(matchesSaveTarget(texts: same, name: "Reed", size: "4 KB"))
+    for file in ["Sprout", "~draft", "Expiry : notes", "만료 : 계획"] {
+        let shifted = ["Reed", file, "Size: 4 KB"]
+        #expect(!matchesSaveTarget(texts: shifted, name: "Reed", size: "4 KB"))
+        #expect(matchesSaveTarget(texts: shifted, name: file, size: "4 KB"))
+    }
+    for expiry in ["Expiry : ~13/40/2026", "만료 : ~2026.8.26", "~2026-08-26"] {
+        let row = ["Reed", "Sprout", expiry, "크기: 4 KB"]
+        #expect(!matchesSaveTarget(texts: row, name: "Reed", size: "4 KB"))
+        #expect(matchesSaveTarget(texts: row, name: "Sprout", size: "4 KB"))
+    }
+}
+
+@Test func saveLabelsMatchTheRelay() throws {
+    struct Example: Decodable {
+        let label: String
+        let texts: [String]
+        let name: String
+        let size: String
+    }
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent("../../../../tests/fixtures/save-labels.json"))
+    for example in try JSONDecoder().decode([Example].self, from: data) {
+        #expect(matchesSaveTarget(texts: example.texts, name: example.name, size: example.size),
+            "Expected file in \(example.label)")
+        if let sender = example.texts.first, sender != example.name {
+            #expect(!matchesSaveTarget(texts: example.texts, name: sender, size: example.size),
+                "Picked the sender in \(example.label)")
+        }
+    }
 }
 
 @Test func roomTitlesAreReservedBeforeOptionParsing() {
@@ -730,6 +772,48 @@ let chatWindow = WindowSummary(subrole: "AXStandardWindow", title: title)
 let normalUI = Readiness(chatUI: true, loggedIn: true, locked: false)
 let unknown = Readiness(chatUI: nil, loggedIn: nil, locked: nil)
 let unrecognized = Readiness(chatUI: false, loggedIn: nil, locked: nil)
+
+@Test func idleProbeRequiresEveryWindowToBeReadable() {
+    let main = mainWindow()
+    #expect(probeReady([main]))
+    #expect(probeReady([chatWindow, main]))
+    #expect(!probeReady(nil))
+    #expect(!probeReady([]))
+    #expect(!probeReady([nil, chatWindow]))
+    #expect(!probeReady([main, nil]))
+    #expect(!probeReady([nil, main]))
+    #expect(!probeReady([main, WindowSummary(role: "")]))
+    #expect(!probeReady([main, WindowSummary(subrole: nil)]))
+    #expect(!probeReady([mainWindow { $0.role = "" }]))
+}
+
+@Test func idleProbeRejectsAnUnreadableChildEvenAfterAllTabs() {
+    let main = mainWindow { $0.buttons = [] }
+    var children: [(role: String, identifier: String?)?] = chatTabButtons.map { ("AXButton", $0) }
+    #expect(probeReady([probeWindow(main, children: children)]))
+    children.append(nil)
+    #expect(!probeReady([probeWindow(main, children: children)]))
+    #expect(!probeReady([probeWindow(main, children: nil)]))
+}
+
+@Test func onlyAConfirmedEmptyBackgroundListCanRequestActivation() {
+    #expect(probeNeedsActivation([], frontmost: false))
+    #expect(!probeNeedsActivation([], frontmost: nil))
+    #expect(!probeNeedsActivation([], frontmost: true))
+    #expect(!probeNeedsActivation(nil, frontmost: false))
+    #expect(!probeNeedsActivation([nil], frontmost: false))
+    #expect(!probeNeedsActivation([mainWindow()], frontmost: false))
+}
+
+@Test func idleProbeRejectsSheetsDialogsAndPartialChatUI() {
+    let main = mainWindow()
+    #expect(!probeReady([mainWindow { $0.buttons = ["friends", "more"] }]))
+    #expect(!probeReady([mainWindow { $0.hasSheet = true }]))
+    var room = chatWindow
+    room.hasSheet = true
+    #expect(!probeReady([main, room]))
+    #expect(!probeReady([main, WindowSummary(subrole: "AXDialog", title: "Notice")]))
+}
 
 @Test func theNormalChatUIIsReady() {
     #expect(readiness([mainWindow()]) == normalUI)

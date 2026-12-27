@@ -324,6 +324,16 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
         && deadItems == 0
 }
 
+/// A successful strict read can omit AXChildren for a leaf, including
+/// the final transcript row. A failed read or malformed value is unsafe.
+public func rowChildren<Element>(
+    _ attributes: [String: AnyObject]?, as _: Element.Type
+) -> [Element]? {
+    guard let attributes else { return nil }
+    guard let children = attributes["AXChildren"] else { return [] }
+    return children as? [Element]
+}
+
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).
 public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
 
@@ -334,31 +344,45 @@ public func checkedSaveIndex(_ token: String) -> Int? {
     return index
 }
 
-/// The filename is the label directly before the expiry and size metadata.
-/// A sender whose name happens to match the expected file is not enough.
+/// The last non-metadata label owns the filename, even when the sender
+/// looks like a file. Keep these rules paired with files::parse_rows via
+/// tests/fixtures/save-labels.json.
 public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bool {
     guard !name.isEmpty, !size.isEmpty else { return false }
-    let labels = texts.map { nfc($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        .filter { !$0.isEmpty && $0 != "·" }
-    let sizes = labels.indices.compactMap { index -> (Int, String)? in
-        let label = labels[index]
-        guard let colon = label.firstIndex(of: ":") else { return nil }
-        let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard header.lowercased() == "size" || header == "크기" else { return nil }
-        return (index, label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines))
+    let clock = #"^(?:[0-9]+\s*\n\s*)?(?:오전|오후)?\s*[0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm|오전|오후)?$"#
+    // expiry_parts permits a trailing separator and counts only nonempty parts.
+    let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[./-]*[0-9]+(?:[./-]+[0-9]+){2}[./-]*$"#
+    var filename: String?
+    var sizeLabel: String?
+    for text in texts {
+        let label = nfc(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if label.isEmpty || label == "·" || isUnreadCount(label)
+            || label.range(of: clock, options: .regularExpression) != nil
+            || label.range(of: expiry, options: .regularExpression) != nil
+        { continue }
+        var value = label
+        if let colon = label.firstIndex(of: ":") {
+            let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            if header.lowercased() == "size" || header == "크기" {
+                value = label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if value != label || isBareFileSize(value) {
+            guard sizeLabel == nil else { return false }
+            sizeLabel = value
+        } else {
+            filename = label
+        }
     }
-    guard sizes.count == 1, let (index, value) = sizes.first, value == nfc(size), index > 0 else {
-        return false
-    }
-    var candidate = index - 1
-    let previous = labels[candidate]
-    if previous.hasPrefix("~") || previous.hasPrefix("Expiry :") || previous.hasPrefix("Expiry:")
-        || previous.hasPrefix("만료 :") || previous.hasPrefix("만료:")
-    {
-        guard candidate > 0 else { return false }
-        candidate -= 1
-    }
-    return labels[candidate] == nfc(name)
+    return filename == nfc(name) && sizeLabel == nfc(size)
+}
+
+private func isBareFileSize(_ text: String) -> Bool {
+    guard let unit = text.firstIndex(where: { $0.isASCII && $0.isLetter }),
+        ["B", "KB", "MB", "GB"].contains(text[unit...].uppercased()),
+        let number = Double(text[..<unit].trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return false }
+    return number.isFinite && number >= 0
 }
 
 /// Whether a transcript row counts as readable in `read`'s viewport counts:
@@ -940,6 +964,40 @@ public func readiness(_ windows: [WindowSummary]) -> Readiness {
         && !windows.contains(where: isModal)
     if normal { return Readiness(chatUI: true, loggedIn: true, locked: false) }
     return Readiness(chatUI: false, loggedIn: isLoginForm(main) ? false : nil, locked: nil)
+}
+
+/// An unreadable child can hide a sheet even after all tabs were found.
+public func probeWindow(
+    _ window: WindowSummary, children: [(role: String, identifier: String?)?]?
+) -> WindowSummary? {
+    guard let children else { return nil }
+    var summary = window
+    for child in children {
+        guard let child, !child.role.isEmpty else { return nil }
+        if child.role == "AXSheet" { summary.hasSheet = true }
+        if child.role == "AXButton", let id = child.identifier { summary.buttons.append(id) }
+    }
+    return summary
+}
+
+/// Only an observed empty list and a confirmed background app justify
+/// requesting a second check. A failed read supplies neither fact.
+public func probeNeedsActivation(_ windows: [WindowSummary?]?, frontmost: Bool?) -> Bool {
+    windows?.isEmpty == true && frontmost == false
+}
+
+/// A probe can release queued sends. A partial window list cannot
+/// establish that the chat UI is unobstructed, even with a readable main window.
+public func probeReady(_ windows: [WindowSummary?]?) -> Bool {
+    guard let windows else { return false }
+    var readable: [WindowSummary] = []
+    for window in windows {
+        guard let window, window.role == "AXWindow", let subrole = window.subrole,
+            !subrole.isEmpty, !window.hasSheet
+        else { return false }
+        readable.append(window)
+    }
+    return readiness(readable).chatUI == true
 }
 
 /// One AX element in a saved snapshot.
