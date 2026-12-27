@@ -56,7 +56,7 @@ Reviewed on 2026-12-27. These sources leave open whether a private archive of yo
 - KakaoTalk for Mac, signed in, on a logged-in and unlocked desktop. CI does not run KakaoTalk, so a new KakaoTalk version can break reading.
 - To build: a Rust toolchain, and Swift 5.9 or later (Xcode or its command line tools). Node.js is needed only for the web page tests.
 
-The reader knows the Korean and English labels of the KakaoTalk interface. The automatic answer to one file warning works only in English (see [Files](#files)).
+KakaoTalk 26.7.0 is in use. On 26.11.0, only the English window layout has been inspected. Collection on that version is unconfirmed, and the Korean interface is untested. The automatic answer to one file warning works only in English (see [Files](#files)).
 
 ## How data flows
 
@@ -130,7 +130,7 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
 3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter the exact title of a uniquely named room with at least one message shown in full. Check your entry and the printed destination before confirming. Setup does not repeat the room title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
 
-4. After confirmation, setup brings an already running KakaoTalk forward. It checks for macOS 13 or later, a readable app version and the exact English or Korean Chats label. This check never starts the app or switches tabs. If setup cannot find the label, open the Chats tab. If the tab is already open, your KakaoTalk version may not be supported yet. For other failures, follow the reported next step and retry. A failed check opens no room and saves nothing.
+4. After confirmation, setup brings an already running KakaoTalk forward. It checks for macOS 13 or later, a readable app version and the regular chat list. If the header offers both `Chats` and `OpenChat`, select `Chats` yourself. Setup never starts the app or switches tabs. If the check fails, it opens no room and saves nothing. Follow the reported step and retry. If the regular list is already open, your KakaoTalk version may not be supported yet.
 
    Once the check passes, setup reads the selected room and saves the latest message shown in full under the printed `messages/` folder. Setup skips long previews so the next collection can expand them. If only previews are visible, setup saves nothing. Choose another room or wait for a shorter message and try again. Opening the room can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 local schedule for this one room and preserves any existing configuration on repeat.
 

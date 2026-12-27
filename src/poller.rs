@@ -331,6 +331,7 @@ fn guard_with_retry(
     loop {
         match guard(close_strays) {
             Ok(v) => return Ok(v),
+            Err(err) if crate::kakao_window::after_tab_press(&err) => return Err(err),
             Err(err) if attempt < GUARD_ATTEMPTS => {
                 if !quiet {
                     state::log_line(
@@ -449,7 +450,11 @@ fn poll_rooms(
             if ui_disabled() {
                 Ok(false)
             } else {
-                crate::kakao_window::ensure_chats_tab(&crate::kakao_window::OsaScript, close_strays)
+                crate::kakao_window::ensure_chats_tab(
+                    client,
+                    &crate::kakao_window::OsaScript,
+                    close_strays,
+                )
             }
         },
         honor_pause,
@@ -3245,6 +3250,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unconfirmed_tab_blocks_the_cycle_without_repressing_or_opening_a_room() {
+        struct NoUi;
+        impl crate::kakao_window::ScriptRunner for NoUi {
+            fn run_osascript(&self, _: &str) -> Result<String, String> {
+                Ok("0".into())
+            }
+        }
+        for (reply, reason) in [
+            (r#"{"tab":"open_chat"}"#, "OpenChat is selected"),
+            (r#"{"tab":"unknown"}"#, "version may not be supported"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, driver) = native_rig(dir, &["Sample Club"]);
+            std::fs::write(driver.with_extension("tab"), reply).unwrap();
+            let mut runtime = RuntimeInfo::default();
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut runtime,
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                |close| crate::kakao_window::ensure_chats_tab(&client, &NoUi, close),
+                true,
+                &mut |_| {},
+                None,
+            );
+            assert!(report.collection_blocked && report.rooms.is_empty());
+            assert!(runtime.block_logged.as_deref().unwrap().contains(reason));
+            let calls = driver_args(&driver);
+            assert!(calls[0].starts_with("status "));
+            assert_eq!(&calls[1..], ["tab", "tab"]);
+        }
+    }
+
+    #[test]
     fn guard_recovers_after_transient_failures() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -3614,6 +3657,7 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
+  tab) cat "$0.tab" ;;
   probe)
     reply="$0.probe"
     if [ "$2" = "--activate" ]; then reply="$0.activate"; fi

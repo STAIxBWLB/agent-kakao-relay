@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::command_output::{self, OutputLimits};
+use crate::kakao::{DriverTab, KakaoClient};
 
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const OSASCRIPT_OUTPUT_LIMITS: OutputLimits = OutputLimits::new(4096, 4096);
@@ -53,7 +54,6 @@ return "main KakaoTalk window ready""#;
 // Target the main window by title, never by position: a stray chat or
 // Settings window left open by a timed-out driver call can be frontmost
 // (window 1), which would read or drive that window instead.
-const TAB_LABELS_SCRIPT: &str = r#"tell application "System Events" to tell process "KakaoTalk" to get value of every static text of window "KakaoTalk""#;
 // System Events cannot filter on AX attributes inside a `whose` clause
 // (-1728 "Can't get attribute"), so the button is found by iterating.
 const PRESS_CHATS_SCRIPT: &str = r#"tell application "System Events" to tell process "KakaoTalk"
@@ -170,22 +170,6 @@ impl ScriptRunner for OsaScript {
     }
 }
 
-fn tab_labels(runner: &dyn ScriptRunner) -> Result<Vec<String>, String> {
-    let raw = runner
-        .run_osascript(TAB_LABELS_SCRIPT)
-        .map_err(|err| format!("chats-tab guard: {err}"))?;
-    Ok(raw
-        .split(", ")
-        .map(|label| label.trim().to_string())
-        .collect())
-}
-
-fn on_chats_tab(labels: &[String]) -> bool {
-    labels
-        .iter()
-        .any(|label| label == "Chats" || label == "채팅")
-}
-
 /// Why the chats-tab guard blocks while a KakaoTalk AXDialog window is open,
 /// with the step that ends the block.
 pub const DIALOG_OPEN: &str = "[DIALOG_OPEN] a KakaoTalk dialog window is open (an AXDialog, such as a long message's window titled 'Window'): close it in KakaoTalk; collection resumes by itself once no KakaoTalk dialog is open";
@@ -221,37 +205,73 @@ fn ensure_main_window(runner: &dyn ScriptRunner) -> Result<(), String> {
         .map_err(|err| format!("chats-tab guard: {err}"))
 }
 
+const OPEN_CHAT: &str = "OpenChat is selected. Select Chats in KakaoTalk and retry.";
+const UNKNOWN_TAB: &str = "Cannot identify the regular chat list. Select Chats in KakaoTalk. This version may not be supported yet.";
+const OTHER_TAB: &str = "KakaoTalk is still not on the Chats tab after pressing it. Select Chats in KakaoTalk and retry.";
+const PRESS_FAILED: &str = "Could not switch tabs. Select Chats in KakaoTalk and retry.";
+
+/// The guard has already attempted a press. Only retry failures before it.
+pub(crate) fn after_tab_press(reason: &str) -> bool {
+    matches!(reason, OPEN_CHAT | UNKNOWN_TAB | OTHER_TAB | PRESS_FAILED)
+}
+
 /// Ensure KakaoTalk's main window is on the Chats tab, pressing it if needed.
 /// Closing stray windows (see [`close_stray_windows`]) is a side effect run
 /// first, so a leftover chat or Settings window can't be mistaken for the
 /// main window. `Ok(true)` means it had to press the tab; `Ok(false)` means
 /// it was already there. `close_strays` is false while a Save confirmation
 /// is awaiting (`files::any_awaiting`).
-pub fn ensure_chats_tab(runner: &dyn ScriptRunner, close_strays: bool) -> Result<bool, String> {
+pub fn ensure_chats_tab(
+    client: &KakaoClient,
+    runner: &dyn ScriptRunner,
+    close_strays: bool,
+) -> Result<bool, String> {
     ensure_main_window(runner)?;
     close_stray_windows(runner, close_strays)?;
-    let labels = tab_labels(runner)?;
-    if on_chats_tab(&labels) {
+    if client.tab() == DriverTab::Chats {
         return Ok(false);
     }
     runner
         .run_osascript(PRESS_CHATS_SCRIPT)
-        .map_err(|err| format!("chats-tab guard: {err}"))?;
+        .map_err(|_| PRESS_FAILED.to_string())?;
     std::thread::sleep(PRESS_SETTLE);
-    let labels = tab_labels(runner)?;
-    if on_chats_tab(&labels) {
-        return Ok(true);
+    match client.tab() {
+        DriverTab::Chats => Ok(true),
+        DriverTab::OpenChat => Err(OPEN_CHAT.into()),
+        DriverTab::Unknown => Err(UNKNOWN_TAB.into()),
+        DriverTab::Other => Err(OTHER_TAB.into()),
     }
-    Err(format!(
-        "KakaoTalk is still not on the Chats tab after pressing it (labels: {})",
-        labels.join(", ")
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    fn tab_client(first: &str, second: &str) -> (tempfile::TempDir, KakaoClient) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let driver = temp.path().join("agent-kakao-driver");
+        std::fs::write(
+            &driver,
+            format!(
+                r#"#!/bin/sh
+if [ -e "$0.args" ]; then
+    printf '%s\n' '{second}'
+else
+    printf '%s\n' '{first}'
+fi
+printf '%s\n' "$*" >> "$0.args"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (temp, KakaoClient::new(driver))
+    }
+
+    const CHATS: &str = r#"{"tab":"chats"}"#;
+    const OTHER: &str = r#"{"tab":"other"}"#;
 
     // Compile only, never execute: catches malformed embedded AppleScript
     // that a fake runner accepting arbitrary strings cannot detect.
@@ -263,7 +283,6 @@ mod tests {
             ENSURE_MAIN_WINDOW_SCRIPT,
             &close_stray_windows_script(true),
             &close_stray_windows_script(false),
-            TAB_LABELS_SCRIPT,
             PRESS_CHATS_SCRIPT,
         ] {
             let output = Command::new("/usr/bin/osacompile")
@@ -303,16 +322,15 @@ mod tests {
 
     #[test]
     fn presses_when_starting_on_friends_then_confirms_chats() {
+        let (_temp, client) = tab_client(OTHER, CHATS);
         let runner = FakeRunner::new(vec![
             Ok("main KakaoTalk window ready".to_string()),
             Ok("0".to_string()),
-            Ok("My Profile, Friends".to_string()),
             Ok(String::new()),
-            Ok("My Profile, Chats".to_string()),
         ]);
-        assert_eq!(ensure_chats_tab(&runner, true), Ok(true));
+        assert_eq!(ensure_chats_tab(&client, &runner, true), Ok(true));
         let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[0], ENSURE_MAIN_WINDOW_SCRIPT);
         assert_eq!(calls[1], close_stray_windows_script(true));
         assert_eq!(
@@ -326,14 +344,14 @@ mod tests {
 
     #[test]
     fn no_press_when_already_on_chats() {
+        let (_temp, client) = tab_client(CHATS, "");
         let runner = FakeRunner::new(vec![
             Ok("main KakaoTalk window ready".to_string()),
             Ok("0".to_string()),
-            Ok("Chats, Friends".to_string()),
         ]);
-        assert_eq!(ensure_chats_tab(&runner, false), Ok(false));
+        assert_eq!(ensure_chats_tab(&client, &runner, false), Ok(false));
         let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], ENSURE_MAIN_WINDOW_SCRIPT);
         // Awaiting a Save confirmation: the search is still cleared, no
         // window is closed.
@@ -341,14 +359,34 @@ mod tests {
     }
 
     #[test]
-    fn runner_error_on_labels_is_reported_as_guard_failure() {
-        let runner = FakeRunner::new(vec![
-            Ok("main KakaoTalk window ready".to_string()),
-            Ok("0".to_string()),
-            Err("not authorized".to_string()),
-        ]);
-        let err = ensure_chats_tab(&runner, true).unwrap_err();
-        assert!(err.contains("chats-tab guard"), "{err}");
+    fn tab_refusals_stop_after_one_press_without_echoing_the_reply() {
+        for (reply, expected) in [
+            (r#"{"tab":"open_chat"}"#, OPEN_CHAT),
+            (r#"{"tab":"unknown"}"#, UNKNOWN_TAB),
+            (r#"{"labels":["private-label"]}"#, UNKNOWN_TAB),
+            (r#"{"tab":"unexpected"}"#, UNKNOWN_TAB),
+            ("private driver detail", UNKNOWN_TAB),
+            (OTHER, OTHER_TAB),
+        ] {
+            let (_temp, client) = tab_client(reply, reply);
+            let runner =
+                FakeRunner::new(vec![Ok(String::new()), Ok("0".into()), Ok(String::new())]);
+            let error = ensure_chats_tab(&client, &runner, true).unwrap_err();
+            assert_eq!(error, expected);
+            assert!(after_tab_press(&error));
+            assert_eq!(
+                runner.calls.borrow().as_slice(),
+                [
+                    ENSURE_MAIN_WINDOW_SCRIPT,
+                    &close_stray_windows_script(true),
+                    PRESS_CHATS_SCRIPT,
+                ]
+            );
+            assert_eq!(
+                std::fs::read_to_string(client.driver().with_extension("args")).unwrap(),
+                "tab\ntab\n"
+            );
+        }
     }
 
     #[test]
@@ -370,7 +408,8 @@ mod tests {
             Ok("main KakaoTalk window ready".to_string()),
             Err("not authorized".to_string()),
         ]);
-        let err = ensure_chats_tab(&runner, true).unwrap_err();
+        let (_temp, client) = tab_client(CHATS, "");
+        let err = ensure_chats_tab(&client, &runner, true).unwrap_err();
         assert!(err.contains("chats-tab guard"), "{err}");
         assert_eq!(runner.calls.borrow().len(), 2);
     }
@@ -403,7 +442,8 @@ mod tests {
             Ok("main KakaoTalk window ready".to_string()),
             Err(format!("1:2: execution error: {DIALOG_OPEN} (-2700)")),
         ]);
-        let err = ensure_chats_tab(&runner, true).unwrap_err();
+        let (_temp, client) = tab_client(CHATS, "");
+        let err = ensure_chats_tab(&client, &runner, true).unwrap_err();
         assert!(err.contains("[DIALOG_OPEN]"), "{err}");
         assert!(err.contains("close it in KakaoTalk"), "{err}");
         assert_eq!(runner.calls.borrow().len(), 2);
@@ -428,7 +468,8 @@ mod tests {
         let runner = FakeRunner::new(vec![Err(
             "main KakaoTalk window is missing after reopen".to_string()
         )]);
-        let err = ensure_chats_tab(&runner, true).unwrap_err();
+        let (_temp, client) = tab_client(CHATS, "");
+        let err = ensure_chats_tab(&client, &runner, true).unwrap_err();
         assert!(err.contains("main KakaoTalk window is missing"), "{err}");
         assert_eq!(
             runner.calls.borrow().as_slice(),

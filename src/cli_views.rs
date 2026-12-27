@@ -387,6 +387,8 @@ fn kakao_step(why: &str) -> Option<Step> {
         say("Unlock KakaoTalk on this Mac")
     } else if holds(&["login form"]) {
         say("Log in to KakaoTalk on this Mac")
+    } else if holds(&["Select Chats in KakaoTalk"]) {
+        say("Select Chats in KakaoTalk and retry")
     } else if holds(&["main KakaoTalk window", "not on the Chats tab"]) {
         say(OPEN_CHAT_LIST)
     } else {

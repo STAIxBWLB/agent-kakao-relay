@@ -358,8 +358,18 @@ fn every_status_finding_fits_its_source() {
             false,
         ),
         (
-            "KakaoTalk is still not on the Chats tab after pressing it (labels: )",
+            "KakaoTalk is still not on the Chats tab after pressing it",
             "Open the KakaoTalk chat list",
+            false,
+        ),
+        (
+            "OpenChat is selected. Select Chats in KakaoTalk and retry.",
+            "Select Chats in KakaoTalk",
+            false,
+        ),
+        (
+            "Cannot identify the regular chat list. Select Chats in KakaoTalk. This version may not be supported yet.",
+            "Select Chats in KakaoTalk",
             false,
         ),
         (

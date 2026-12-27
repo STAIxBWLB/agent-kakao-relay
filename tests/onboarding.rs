@@ -201,6 +201,22 @@ fn setup_reports_safe_environment_failures_before_opening_a_room() {
             ),
         ),
         (
+            with("reason", json!("open_chat")),
+            "",
+            (
+                "OpenChat is selected. Select Chats in KakaoTalk and retry setup.",
+                "오픈채팅이 선택되어 있습니다. 카카오톡에서 채팅을 선택한 뒤 설정을 다시 시도하세요.",
+            ),
+        ),
+        (
+            with("reason", json!("unknown_tab")),
+            "",
+            (
+                "Cannot identify the regular chat list. Select Chats in KakaoTalk. This version may not be supported yet.",
+                "일반 채팅 목록을 확인할 수 없습니다. 카카오톡에서 채팅을 선택하세요. 이 버전은 아직 지원되지 않을 수 있습니다.",
+            ),
+        ),
+        (
             with("os_major", json!(12)),
             "",
             ("Use macOS 13", "macOS 13 이상"),

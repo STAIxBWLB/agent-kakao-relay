@@ -641,11 +641,11 @@ impl AppState {
         assert!(!self.state_dir.join("forbid-native-input").exists());
     }
 
-    fn ensure_chats_tab(&self, close_strays: bool) -> Result<bool, String> {
+    fn ensure_chats_tab(&self, client: &KakaoClient, close_strays: bool) -> Result<bool, String> {
         #[cfg(test)]
         self.assert_native_allowed();
         self.check_photo_input()?;
-        crate::kakao_window::ensure_chats_tab(&crate::kakao_window::OsaScript, close_strays)
+        crate::kakao_window::ensure_chats_tab(client, &crate::kakao_window::OsaScript, close_strays)
     }
 }
 
@@ -845,7 +845,8 @@ async fn api_rooms_scan(
         operation.stage("scan");
         let scan = (|| {
             let client = task_state.ui_client(&config)?;
-            task_state.ensure_chats_tab(!crate::files::any_awaiting(&task_state.state_dir))?;
+            task_state
+                .ensure_chats_tab(&client, !crate::files::any_awaiting(&task_state.state_dir))?;
             client.chats_native()
         })()
         .map_err(|detail| {
@@ -1254,7 +1255,7 @@ async fn api_rooms_rename(
             action = "install_driver";
             let client = state.ui_client(&config)?;
             action = "review_kakao_and_permissions";
-            state.ensure_chats_tab(true)?;
+            state.ensure_chats_tab(&client, true)?;
             // Validate without a kind override so a twin is refused even for
             // a previously kind-pinned source.
             let mut unpinned = config.clone();
@@ -1395,7 +1396,7 @@ async fn api_rooms_add(
         prospective.chats.iter_mut().find(|chat| chat.name == name).unwrap().kind = body.kind;
         operation.stage("scan");
         let client = state.ui_client(&prospective).map_err(|e| operation.fail("driver_unavailable", StatusCode::BAD_GATEWAY, "KakaoTalk validation is unavailable", "review_kakao_and_permissions", Some(e)))?;
-        state.ensure_chats_tab(true)
+        state.ensure_chats_tab(&client, true)
             .map_err(|e| operation.fail("window_unavailable", StatusCode::BAD_GATEWAY, "KakaoTalk chat list is unavailable", "review_kakao_and_permissions", Some(e)))?;
         let scan = validate_new_room_staged(&client, &prospective, &name, || operation.stage("open_read")).map_err(|detail| {
             let code = validation_error_code(&detail);
@@ -1837,7 +1838,7 @@ async fn api_send_test(
         let config = task_state.config.read().unwrap().clone();
         validate_send_test_config(&config)?;
         let client = task_state.ui_client(&config)?;
-        task_state.ensure_chats_tab(!crate::files::any_awaiting(&state_dir))?;
+        task_state.ensure_chats_tab(&client, !crate::files::any_awaiting(&state_dir))?;
         let scan = client.chats_native()?;
         validate_send_test_target(&config, &scan)?;
         let self_chat = self_chat(&config).unwrap_or_default().to_string();
