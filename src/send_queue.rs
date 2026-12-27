@@ -159,12 +159,53 @@ fn read_record(path: &Path) -> Result<serde_json::Value, String> {
         .ok_or_else(|| format!("invalid queue record in {}", path.display()))
 }
 
-fn has_final_record(path: &Path) -> Result<bool, String> {
+fn final_record(path: &Path) -> Result<Option<serde_json::Value>, String> {
     if !record_exists(path)? {
-        return Ok(false);
+        return Ok(None);
     }
-    recorded_result(&read_record(path)?["result"], path)?;
-    Ok(true)
+    let record = read_record(path)?;
+    recorded_result(&record["result"], path)?;
+    Ok(Some(record))
+}
+
+/// Keep existing malformed-text receipts comparable. Invalid UTF-8 needs
+/// a fingerprint of the bytes because replacement characters lose information.
+fn malformed_request(raw: &[u8]) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+
+    match std::str::from_utf8(raw) {
+        Ok(text) => serde_json::json!({"unparsed": text}),
+        Err(_) => serde_json::json!({"unparsed_sha256": format!("{:x}", Sha256::digest(raw))}),
+    }
+}
+
+/// A synced copy may be replaced even while its sender is running. Never
+/// consume an unrelated request just because it has the same filename.
+fn remove_pending_copy(
+    path: &Path,
+    mut record: serde_json::Value,
+    supplied_result: Option<serde_json::Value>,
+) -> Result<(), String> {
+    if !record_exists(path)? {
+        return Ok(());
+    }
+    if let Some(value) = supplied_result {
+        // This field made the original request invalid. Compare it too.
+        record["result"] = value;
+    } else if let Some(fields) = record.as_object_mut() {
+        fields.remove("result");
+    }
+    let raw = read_bounded(path, MAX_REQUEST_BYTES)
+        .map_err(|_| "cannot verify pending copy, left in place for review".to_string())?;
+    let matches = match serde_json::from_slice::<serde_json::Value>(&raw) {
+        Ok(value) if value.is_object() => value == record,
+        Ok(value) => record == serde_json::json!({"request": value}),
+        Err(_) => record == malformed_request(&raw),
+    };
+    if !matches {
+        return Err("request ID conflict: pending copy differs from the recorded request. Review both before removing either".into());
+    }
+    fs::remove_file(path).map_err(|err| format!("cannot remove pending copy: {err}"))
 }
 
 /// What settling a marker found.
@@ -229,8 +270,8 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let done_path = sync_root.join("outbox/done").join(format!("{id}.json"));
-    let settled = if has_final_record(&done_path)? {
-        Settled::AlreadyFinal
+    let (record, settled) = if let Some(record) = final_record(&done_path)? {
+        (record, Settled::AlreadyFinal)
     } else {
         let uncertain = |err: String| {
             format!("{err}. Delivery is uncertain. Check the chat before submitting again")
@@ -244,14 +285,15 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
             Settled::Recorded { ok: true, .. } => format!("cannot archive recorded success: {err}"),
             _ => uncertain(err),
         })?;
-        outcome
+        (record, outcome)
     };
-    let _ = fs::remove_file(sync_root.join("outbox/pending").join(format!("{id}.json")));
+    let pending = sync_root.join("outbox/pending").join(format!("{id}.json"));
+    let cleanup = remove_pending_copy(&pending, record, None);
     match fs::remove_file(marker) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("cannot remove {}: {err}", marker.display()))
         }
-        _ => Ok(settled),
+        _ => cleanup.map(|()| settled),
     }
 }
 
@@ -303,7 +345,7 @@ pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path, co
         config,
         client,
         state_dir,
-        SystemTime::now(),
+        SystemTime::now,
         || {
             crate::kakao_window::ensure_chats_tab(
                 &crate::kakao_window::OsaScript,
@@ -330,16 +372,22 @@ fn run_queue(
     mut guard: impl FnMut() -> Result<bool, String>,
     fresh: impl FnOnce() -> FreshRooms,
 ) {
-    run_queue_with_current_config(config, sender, state_dir, now, &mut guard, fresh, || {
-        Ok(config.clone())
-    });
+    run_queue_with_current_config(
+        config,
+        sender,
+        state_dir,
+        || now,
+        &mut guard,
+        fresh,
+        || Ok(config.clone()),
+    );
 }
 
 fn run_queue_with_current_config(
     config: &Config,
     sender: &dyn Sender,
     state_dir: &Path,
-    now: SystemTime,
+    now: impl Fn() -> SystemTime,
     mut guard: impl FnMut() -> Result<bool, String>,
     fresh: impl FnOnce() -> FreshRooms,
     mut load_current_config: impl FnMut() -> Result<Config, String>,
@@ -357,7 +405,7 @@ fn run_queue_with_current_config(
     settle_interrupted_sends_locked(&sync_root, state_dir);
     let mut ready = Vec::new();
     for path in pending_files(&sync_root) {
-        match screen_one(config, &sync_root, &path, state_dir, now) {
+        match screen_one(config, &sync_root, &path, state_dir, now()) {
             Ok(screened) => ready.push((path, screened)),
             Err(outcome) => log_outcome(state_dir, &path, &outcome),
         }
@@ -414,7 +462,15 @@ fn run_queue_with_current_config(
             );
             break;
         }
-        let outcome = send_one(screened, &current_config, &path, &fresh, sender, state_dir);
+        let outcome = send_one(
+            screened,
+            &current_config,
+            &path,
+            &fresh,
+            sender,
+            state_dir,
+            &now,
+        );
         log_outcome(state_dir, &path, &outcome);
     }
 }
@@ -460,24 +516,52 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Keep readable entries even when a directory entry disappears mid-listing.
+pub(crate) fn queue_listing(dir: &Path) -> std::io::Result<(Vec<PathBuf>, bool)> {
+    let mut files = Vec::new();
+    let mut partial = false;
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            partial = true;
+            continue;
+        };
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "json") {
+            continue;
+        }
+        match entry.metadata().and_then(|m| m.modified()) {
+            Ok(time) => files.push((time, path)),
+            Err(_) => partial = true,
+        }
+    }
+    files.sort();
+    Ok((files.into_iter().map(|(_, path)| path).collect(), partial))
+}
+
 /// Pending request files, oldest first (by modification time).
 pub fn pending_files(sync_root: &Path) -> Vec<PathBuf> {
-    let pending = sync_root.join("outbox/pending");
-    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(&pending)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                .filter_map(|p| {
-                    let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-                    Some((mtime, p))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    files.into_iter().map(|(_, p)| p).collect()
+    queue_listing(&sync_root.join("outbox/pending"))
+        .map(|(files, _)| files)
+        .unwrap_or_default()
+}
+
+/// Only a receipt that would stop recovery can prove a delivery outcome.
+/// Never trust a display state supplied by a synced request.
+pub(crate) fn receipt_preview(path: &Path) -> Option<serde_json::Value> {
+    let mut record = final_record(path).ok()??;
+    let result = &record["result"];
+    let outcome = if result["ok"] == true {
+        "success"
+    } else if result["error"]
+        .as_str()
+        .is_some_and(|error| error == STOPPED_MID_SEND || error.contains("[SEND_UNVERIFIED]"))
+    {
+        "unverified"
+    } else {
+        "failure"
+    };
+    record["receipt_state"] = outcome.into();
+    Some(record)
 }
 
 /// Files younger than this may still be mid-sync.
@@ -521,7 +605,15 @@ pub fn process_one(
         Err(error) => return QueueOutcome::Deferred(format!("{error}; not sent")),
     };
     match screen_one(config, sync_root, pending_path, state_dir, now) {
-        Ok(screened) => send_one(screened, config, pending_path, fresh, sender, state_dir),
+        Ok(screened) => send_one(
+            screened,
+            config,
+            pending_path,
+            fresh,
+            sender,
+            state_dir,
+            || now,
+        ),
         Err(outcome) => outcome,
     }
 }
@@ -549,22 +641,7 @@ fn screen_one(
     let done_path = sync_root.join("outbox/done").join(format!("{stem}.json"));
     let marker = marker_path(state_dir, &stem);
 
-    // Idempotency: an id that already landed in done/ is never re-sent.
-    if has_final_record(&done_path).map_err(QueueOutcome::Deferred)? {
-        let _ = fs::remove_file(pending_path);
-        let _ = fs::remove_file(&marker);
-        return Err(QueueOutcome::AlreadyDone);
-    }
-    // A marker means the request was refused or a send was attempted.
-    if record_exists(&marker).map_err(QueueOutcome::Deferred)? {
-        return Err(match settle_interrupted(sync_root, &marker) {
-            Ok(Settled::AlreadyFinal) => QueueOutcome::AlreadyDone,
-            Ok(Settled::Recorded { ok: true, .. }) => QueueOutcome::Sent,
-            Ok(Settled::Recorded { error, .. }) => QueueOutcome::Failed(error.unwrap_or_default()),
-            Ok(Settled::Stopped) => QueueOutcome::Failed(STOPPED_MID_SEND.to_string()),
-            Err(err) => QueueOutcome::Deferred(format!("cannot recover queue record: {err}")),
-        });
-    }
+    check_existing(sync_root, pending_path, &done_path, &marker)?;
 
     // Skip files that are probably still syncing.
     if let Ok(mtime) = fs::metadata(pending_path).and_then(|m| m.modified()) {
@@ -604,7 +681,7 @@ fn screen_one(
         Ok(value) => value,
         Err(err) => {
             return Err(fail(
-                serde_json::json!({"unparsed": String::from_utf8_lossy(&raw)}),
+                malformed_request(&raw),
                 format!("malformed request json: {err}"),
             ));
         }
@@ -648,6 +725,9 @@ fn screen_one(
     if text.trim().is_empty() {
         return Err(fail(request, "request has no text".to_string()));
     }
+    if let Err(reason) = check_request_age(config, &request, now) {
+        return Err(fail(request, reason));
+    }
     Ok(Screened {
         kind: room.kind,
         done_path,
@@ -656,6 +736,54 @@ fn screen_one(
         chat,
         text,
     })
+}
+
+fn check_existing(
+    sync_root: &Path,
+    pending_path: &Path,
+    done_path: &Path,
+    marker: &Path,
+) -> Result<(), QueueOutcome> {
+    if let Some(record) = final_record(done_path).map_err(QueueOutcome::Deferred)? {
+        remove_pending_copy(pending_path, record, None).map_err(QueueOutcome::Deferred)?;
+        let _ = fs::remove_file(marker);
+        return Err(QueueOutcome::AlreadyDone);
+    }
+    if record_exists(marker).map_err(QueueOutcome::Deferred)? {
+        return Err(match settle_interrupted(sync_root, marker) {
+            Ok(Settled::AlreadyFinal) => QueueOutcome::AlreadyDone,
+            Ok(Settled::Recorded { ok: true, .. }) => QueueOutcome::Sent,
+            Ok(Settled::Recorded { error, .. }) => QueueOutcome::Failed(error.unwrap_or_default()),
+            Ok(Settled::Stopped) => QueueOutcome::Failed(STOPPED_MID_SEND.to_string()),
+            Err(err) => QueueOutcome::Deferred(format!("cannot recover queue record: {err}")),
+        });
+    }
+    Ok(())
+}
+
+fn check_request_age(
+    config: &Config,
+    request: &serde_json::Value,
+    now: SystemTime,
+) -> Result<(), String> {
+    let Some(limit) = config.send.max_age_seconds else {
+        return Ok(());
+    };
+    let Some(value) = request.get("requested_at") else {
+        return Err("missing requested_at: provide an RFC 3339 timestamp with an offset".into());
+    };
+    let requested = value
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .ok_or("invalid requested_at: use RFC 3339 with an offset")?;
+    let age = chrono::DateTime::<chrono::Utc>::from(now).signed_duration_since(requested);
+    if age < chrono::TimeDelta::zero() {
+        return Err("requested_at is in the future: check the producer and relay clocks".into());
+    }
+    if age.num_seconds() as u64 >= limit {
+        return Err(format!("request expired at send.max_age_seconds={limit}. Check whether a new request is still needed"));
+    }
+    Ok(())
 }
 
 enum QueueReadError {
@@ -683,11 +811,9 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, QueueReadError> {
 }
 
 /// The dashboard can inspect a pending request before the queue screens it.
-pub(crate) fn pending_preview(path: &Path) -> serde_json::Value {
-    read_bounded(path, MAX_REQUEST_BYTES)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| serde_json::json!({"unparsed": true}))
+pub(crate) fn pending_preview(path: &Path) -> Option<serde_json::Value> {
+    let bytes = read_bounded(path, MAX_REQUEST_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Rail 2 against the fresh scan, then the send.
@@ -698,6 +824,7 @@ fn send_one(
     fresh: &FreshRooms,
     sender: &dyn Sender,
     state_dir: &Path,
+    now: impl FnOnce() -> SystemTime,
 ) -> QueueOutcome {
     let Screened {
         done_path,
@@ -707,6 +834,31 @@ fn send_one(
         kind,
         text,
     } = screened;
+
+    // The guard, scan and earlier sends may all have blocked. Recheck the
+    // evidence and the exact request before acting on this snapshot.
+    if let Err(outcome) = check_existing(&config.sync_root(), pending_path, &done_path, &marker) {
+        return outcome;
+    }
+    let current =
+        match read_bounded(pending_path, MAX_REQUEST_BYTES) {
+            Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).ok(),
+            Err(_) => return QueueOutcome::Deferred(
+                "pending request removed or unreadable after screening. Check the pending folder"
+                    .into(),
+            ),
+        };
+    if current.as_ref() != Some(&request) {
+        return fail_and_archive(
+            state_dir,
+            pending_path,
+            &done_path,
+            &marker,
+            request,
+            "request ID conflict: input changed after screening. Review the pending replacement"
+                .into(),
+        );
+    }
 
     // The scan resolved duplicate titles using the original room kind.
     // A changed kind would authorize a different destination.
@@ -741,7 +893,7 @@ fn send_one(
             Some((_, false)) => Ok(()),
         },
     };
-    if let Err(reason) = resolved {
+    if let Err(reason) = resolved.and_then(|()| check_request_age(config, &request, now())) {
         return fail_and_archive(
             state_dir,
             pending_path,
@@ -833,6 +985,7 @@ fn archive(
         serde_json::Value::Object(_) => request,
         _ => serde_json::json!({"request": request}),
     };
+    let supplied_result = record.get_mut("result").map(serde_json::Value::take);
     record["result"] = serde_json::json!(result);
     let json = match serde_json::to_vec(&record) {
         Ok(json) => json,
@@ -853,7 +1006,12 @@ fn archive(
         }
         return QueueOutcome::Failed(format!("cannot archive result: {err}"));
     }
-    let _ = fs::remove_file(pending_path);
+    if let Err(error) = remove_pending_copy(pending_path, record, supplied_result) {
+        state::log_line(
+            state_dir,
+            &format!("send queue: {}: {error}", display_name(pending_path)),
+        );
+    }
     let _ = fs::remove_file(marker);
     outcome
 }
@@ -931,6 +1089,7 @@ mod tests {
                 sync_root: sync_root.display().to_string(),
                 send: crate::config::SendConfig {
                     enabled: send_enabled,
+                    ..Default::default()
                 },
                 chats: vec![crate::config::ChatConfig {
                     name: "Lantern Society".to_string(),
@@ -1135,16 +1294,42 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_is_archived_once_without_consuming_a_changed_copy() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("invalid", "");
+        let original = [b'{', u8::MAX];
+        let pass = || assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        fs::write(&path, original).unwrap();
+        pass();
+        let receipt = fx.done("invalid").unwrap();
+        assert_eq!(receipt["result"]["ok"], false);
+        assert!(!path.exists());
+
+        // These bytes produce the same replacement character under lossy decoding.
+        let changed = [b'{', u8::MAX - 1];
+        fs::write(&path, changed).unwrap();
+        pass();
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        // A restart can leave the receipt in the private marker alone.
+        let marker = marker_path(&fx.state_dir, "invalid");
+        fs::rename(fx.sync_root.join("outbox/done/invalid.json"), &marker).unwrap();
+        fs::write(&path, original).unwrap();
+        pass();
+        assert!(!path.exists());
+        assert!(!marker.exists());
+        assert_eq!(fx.done("invalid").unwrap(), receipt);
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn oversized_request_is_rejected_without_archiving_its_body() {
         const EXPECTED_MAX_REQUEST_BYTES: usize = 1024 * 1024;
         let fx = Fixture::new(true);
         let sender = MockSender::new();
         let oversized = format!("\"{}\"", "x".repeat(EXPECTED_MAX_REQUEST_BYTES + 1));
         let path = fx.write_pending("req-large", &oversized);
-        assert_eq!(
-            pending_preview(&path),
-            serde_json::json!({"unparsed": true})
-        );
+        assert!(pending_preview(&path).is_none());
 
         let outcome = process_one(
             &fx.config,
@@ -1182,10 +1367,7 @@ mod tests {
         fs::write(&target, valid_request("req-link", "Lantern Society")).unwrap();
         let path = fx.sync_root.join("outbox/pending/req-link.json");
         symlink(&target, &path).unwrap();
-        assert_eq!(
-            pending_preview(&path),
-            serde_json::json!({"unparsed": true})
-        );
+        assert!(pending_preview(&path).is_none());
 
         let outcome = process_one(
             &fx.config,
@@ -1324,6 +1506,15 @@ mod tests {
         );
     }
 
+    fn success_receipt(id: &str) -> String {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&valid_request(id, "Lantern Society")).unwrap();
+        record["result"] = serde_json::json!({
+            "ok": true, "error": null, "sent_at": "2026-07-30T00:00:01+09:00"
+        });
+        record.to_string()
+    }
+
     #[test]
     fn id_already_in_done_is_never_resent() {
         let fx = Fixture::new(true);
@@ -1331,7 +1522,7 @@ mod tests {
         // Pre-existing done record for the same id.
         fs::write(
             fx.sync_root.join("outbox/done/req-7.json"),
-            r#"{"schema":"kakao-send/v1","id":"req-7","result":{"ok":true,"error":null,"sent_at":"2026-03-15T10:00:00+09:00"}}"#,
+            success_receipt("req-7"),
         )
         .unwrap();
         let path = fx.write_pending("req-7", &valid_request("req-7", "Lantern Society"));
@@ -2000,6 +2191,258 @@ esac
     }
 
     #[test]
+    fn dispatch_rechecks_pending_receipts_and_markers_after_the_scan() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        for id in [
+            "removed",
+            "changed",
+            "unreadable",
+            "receipt",
+            "marker",
+            "stable",
+        ] {
+            fx.write_pending(id, &valid_request(id, "Lantern Society"));
+        }
+        let pending = fx.sync_root.join("outbox/pending");
+        let replacement = valid_request("changed", "Lantern Society").replace("other-mac", "new");
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            future_now(),
+            || Ok(false),
+            || {
+                fs::remove_file(pending.join("removed.json")).unwrap();
+                fx.write_pending("changed", &replacement);
+                fs::remove_file(pending.join("unreadable.json")).unwrap();
+                fs::create_dir(pending.join("unreadable.json")).unwrap();
+                fs::write(
+                    fx.sync_root.join("outbox/done/receipt.json"),
+                    success_receipt("receipt"),
+                )
+                .unwrap();
+                crate::atomic_file::write_atomic_private(
+                    &marker_path(&fx.state_dir, "marker"),
+                    valid_request("marker", "Lantern Society").as_bytes(),
+                )
+                .unwrap();
+                fresh_chats()
+            },
+        );
+        assert!(fx.done("removed").is_none());
+        assert!(fx.done("unreadable").is_none());
+        assert!(pending.join("unreadable.json").is_dir());
+        fs::remove_dir(pending.join("unreadable.json")).unwrap();
+        assert_eq!(fx.done("stable").unwrap()["result"]["ok"], true);
+        assert_eq!(
+            fx.done("receipt").unwrap().to_string(),
+            success_receipt("receipt")
+        );
+        assert_eq!(
+            fx.done("marker").unwrap()["result"]["error"],
+            STOPPED_MID_SEND
+        );
+        assert_eq!(fx.done("changed").unwrap()["result"]["ok"], false);
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        assert_eq!(
+            fs::read_to_string(pending.join("changed.json")).unwrap(),
+            replacement
+        );
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replacements_during_a_send_survive_cleanup_and_restart() {
+        struct ReplacingSender<'a>(&'a Fixture, std::cell::Cell<u32>);
+        impl Sender for ReplacingSender<'_> {
+            fn send_text(&self, _: &str, _: Option<RoomKind>, _: &str) -> Result<(), KakaoError> {
+                self.1.set(self.1.get() + 1);
+                for id in ["first", "later"] {
+                    self.0.write_pending(id, &valid_request(id, "Book Swap"));
+                }
+                Err(KakaoError::Failed("[SEND_UNVERIFIED] synthetic".into()))
+            }
+        }
+        let fx = Fixture::new(true);
+        let sender = ReplacingSender(&fx, std::cell::Cell::new(0));
+        for id in ["first", "later"] {
+            fx.write_pending(id, &valid_request(id, "Lantern Society"));
+        }
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (1, 1));
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        assert_eq!(sender.1.get(), 1);
+        for (id, reason) in [("first", "SEND_UNVERIFIED"), ("later", "ID conflict")] {
+            let path = fx.sync_root.join(format!("outbox/pending/{id}.json"));
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                valid_request(id, "Book Swap")
+            );
+            let record = fx.done(id).unwrap();
+            assert_eq!(record["chat"], "Lantern Society");
+            assert!(record["result"]["error"].as_str().unwrap().contains(reason));
+        }
+        let log = fs::read_to_string(fx.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("ID conflict"));
+    }
+
+    #[test]
+    fn recovery_preserves_a_conflicting_pending_copy() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let id = "interrupted";
+        let replacement = valid_request(id, "Lantern Society");
+        let path = fx.write_pending(id, &replacement);
+        crate::atomic_file::write_atomic_private(
+            &marker_path(&fx.state_dir, id),
+            valid_request(id, "Book Swap").as_bytes(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+            assert_eq!(fx.done(id).unwrap()["result"]["error"], STOPPED_MID_SEND);
+        }
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    fn age_request(id: &str, at: Option<&str>) -> String {
+        let mut request = serde_json::json!({
+            "schema": "kakao-send/v1", "id": id, "chat": "Lantern Society", "text": "fixture"
+        });
+        if let Some(at) = at {
+            request["requested_at"] = serde_json::json!(at);
+        }
+        request.to_string()
+    }
+
+    fn age_clock() -> SystemTime {
+        chrono::DateTime::parse_from_rfc3339("2099-01-01T00:01:00Z")
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn age_limit_checks_instants_and_refuses_missing_invalid_or_future_times() {
+        let mut fx = Fixture::new(true);
+        let sender = MockSender::new();
+        fx.config.send.max_age_seconds = Some(60);
+        for (id, at, error) in [
+            ("fresh", Some("2099-01-01T00:00:01Z"), None),
+            ("offset", Some("2099-01-01T09:00:01+09:00"), None),
+            ("equal", Some("2099-01-01T00:00:00Z"), Some("expired")),
+            ("older", Some("2098-12-31T23:59:59Z"), Some("expired")),
+            ("future", Some("2099-01-01T00:01:00.001Z"), Some("future")),
+            ("missing", None, Some("missing requested_at")),
+            ("bad", Some("bad"), Some("invalid requested_at")),
+            (
+                "local",
+                Some("2099-01-01T00:00:01"),
+                Some("invalid requested_at"),
+            ),
+        ] {
+            fx.write_pending(id, &age_request(id, at));
+            run_queue(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                age_clock(),
+                || {
+                    assert!(error.is_none(), "{id}");
+                    Ok(false)
+                },
+                fresh_chats,
+            );
+            let done = fx.done(id).unwrap();
+            assert_eq!(done["result"]["ok"], error.is_none(), "{id}");
+            if let Some(reason) = error {
+                assert!(done["result"]["error"].as_str().unwrap().contains(reason));
+            }
+        }
+        assert_eq!(sender.texts.lock().unwrap().len(), 2);
+        fx.config.send.max_age_seconds = None;
+        fx.write_pending("legacy", &age_request("legacy", None));
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (1, 1));
+        assert_eq!(sender.texts.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn age_is_checked_after_a_pause_and_again_after_a_slow_scan() {
+        let mut fx = Fixture::new(true);
+        fx.config.send.max_age_seconds = Some(60);
+        let sender = MockSender::new();
+        let clock = std::cell::Cell::new(age_clock());
+        let pass = || {
+            run_queue_with_current_config(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                || clock.get(),
+                || Ok(false),
+                || {
+                    clock.set(clock.get() + Duration::from_secs(1));
+                    fresh_chats()
+                },
+                || Ok(fx.config.clone()),
+            )
+        };
+        state::set_paused(&fx.state_dir, true).unwrap();
+        fx.write_pending(
+            "paused",
+            &age_request("paused", Some("2099-01-01T00:00:01Z")),
+        );
+        pass();
+        assert!(fx.done("paused").is_none());
+        clock.set(clock.get() + Duration::from_secs(1));
+        state::set_paused(&fx.state_dir, false).unwrap();
+        fx.write_pending("scan", &age_request("scan", Some("2099-01-01T00:00:02Z")));
+        fx.write_pending("fresh", &age_request("fresh", Some("2099-01-01T00:00:03Z")));
+        pass();
+        pass();
+        for id in ["paused", "scan"] {
+            assert!(fx.done(id).unwrap()["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("expired"));
+        }
+        assert_eq!(fx.done("fresh").unwrap()["result"]["ok"], true);
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn age_refusal_survives_a_failed_receipt_and_a_restart_without_the_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fx = Fixture::new(true);
+        fx.config.send.max_age_seconds = Some(60);
+        let sender = MockSender::new();
+        fx.write_pending(
+            "expired",
+            &age_request("expired", Some("2099-01-01T00:00:00Z")),
+        );
+        let done = fx.sync_root.join("outbox/done");
+        fs::set_permissions(&done, fs::Permissions::from_mode(0o555)).unwrap();
+        run_queue(
+            &fx.config,
+            &sender,
+            &fx.state_dir,
+            age_clock(),
+            || Ok(false),
+            fresh_chats,
+        );
+        fs::set_permissions(&done, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(fx.done("expired").is_none());
+        assert!(marker_path(&fx.state_dir, "expired").exists());
+        fx.config.send.max_age_seconds = None;
+        assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+        assert!(fx.done("expired").unwrap()["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("expired"));
+        assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn dispatch_rechecks_enabled_and_send_allowed_after_the_scan() {
         for (id, enabled, send_allowed, kind) in [
             ("disabled", false, true, None),
@@ -2018,7 +2461,7 @@ esac
                 &fx.config,
                 &sender,
                 &fx.state_dir,
-                future_now(),
+                future_now,
                 || Ok(false),
                 fresh_chats,
                 || Ok(current.clone()),
@@ -2051,7 +2494,7 @@ esac
             &fx.config,
             &sender,
             &fx.state_dir,
-            future_now(),
+            future_now,
             || Ok(false),
             fresh_chats,
             || Ok(current.clone()),
@@ -2186,9 +2629,7 @@ esac
         let req = fx.write_pending("large", &valid_request("large", "Lantern Society"));
         let done = fx.sync_root.join("outbox/done/large.json");
         let marker = marker_path(&fx.state_dir, "large");
-        let mut record =
-            br#"{"result":{"ok":true,"error":null,"sent_at":"2026-03-15T10:00:00+09:00"}}"#
-                .to_vec();
+        let mut record = success_receipt("large").into_bytes();
         record.resize(8 * 1024 * 1024 + 1, b' ');
         for file in [&done, &marker] {
             crate::atomic_file::write_atomic_private(file, &record).unwrap();

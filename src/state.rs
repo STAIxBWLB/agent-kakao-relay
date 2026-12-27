@@ -647,6 +647,29 @@ struct RoomFailing<'a> {
     count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualState {
+    Queued,
+    Running,
+    FailedToStart,
+    Blocked,
+    Partial,
+    Completed,
+}
+
+/// Evidence for one accepted request. Only the authenticated UI sees this.
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualOperation {
+    pub id: String,
+    pub state: ManualState,
+    pub selected: usize,
+    pub attempted: usize,
+    pub failed: usize,
+    pub cycle_id: Option<String>,
+    pub error: Option<String>,
+}
+
 /// In-memory view of the relay, shared between the poller thread and the UI.
 /// Serialized into `status/relay.json` every cycle.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -670,6 +693,10 @@ pub struct RuntimeInfo {
     /// next tick. In-memory only: a queued request does not survive a restart.
     #[serde(skip)]
     pub pending_manual: Option<Vec<String>>,
+    #[serde(skip)]
+    pub manual_active: Option<ManualOperation>,
+    #[serde(skip)]
+    pub last_manual: Option<ManualOperation>,
     pub room_counts: Vec<RoomCycleCount>,
     pub files_captured_last_cycle: u32,
     /// Total wall time the file pass cost across all rooms last cycle.
@@ -732,6 +759,23 @@ where
 }
 
 impl RuntimeInfo {
+    pub fn queue_manual(&mut self, id: String, names: Vec<String>) -> bool {
+        if self.cycle_in_progress || self.pending_manual.is_some() || self.manual_active.is_some() {
+            return false;
+        }
+        self.manual_active = Some(ManualOperation {
+            id,
+            state: ManualState::Queued,
+            selected: names.len(),
+            attempted: 0,
+            failed: 0,
+            cycle_id: None,
+            error: None,
+        });
+        self.pending_manual = Some(names);
+        true
+    }
+
     pub fn push_error(&mut self, message: String) {
         let line = format!("{} {message}", now_kst_string());
         self.last_error = Some(line.clone());

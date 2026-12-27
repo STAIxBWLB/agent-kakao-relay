@@ -10,6 +10,7 @@
     rooms: "대화방",
     test: "전송 테스트",
     queue: "전송 목록",
+    queueUnreadable: "읽기 실패",
     renamePending: "이름 변경이 저장됐지만 수집과 전송이 중단됐습니다. 저장소 접근 권한을 복구하고 릴레이를 재시작해 변경을 완료하세요. 완료 전에는 config.yaml을 수정하지 마세요.",
     tcc: "카카오톡 자동화 권한 필요",
     access: "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에 다음 파일을 추가하세요.",
@@ -63,7 +64,7 @@
     next: "다음",
     renameTitle: "관리 중인 방 이름 변경",
     target: "최근 목록에서 새 이름 선택",
-    renameHint: "수집 기록과 전송 권한이 새 이름으로 옮겨집니다.",
+    renameHint: "수집 기록과 전송·파일 다운로드 권한이 새 이름으로 옮겨집니다.",
     renameSlug: "대화방 탭에서 목록 갱신을 한 번 누른 뒤 이름 변경을 다시 시도하세요. 저장 경로 식별자(slug)가 잘못됐거나 계속 중복되면 rooms/rooms.json과 config.yaml의 renamed_slugs를 확인하세요.",
     cancel: "취소",
     rename: "이름 변경",
@@ -71,7 +72,7 @@
     review: "최신 저장 설정 확인",
     discard: "변경 취소",
     history: "등록 결과 및 오류 기록",
-    safety: "send.enabled가 꺼져 있으면 전송 권한을 바꿀 수 없습니다. 수집을 켜도 전송은 켜지지 않습니다.",
+    safety: "수집을 켜도 전송·파일 다운로드 권한은 새로 부여되지 않습니다. send.enabled가 꺼져 있으면 전송 권한을 바꿀 수 없습니다. 파일 다운로드는 방별로 선택한 뒤 설정을 저장하세요. files.enabled가 꺼져 있어도 허용을 해제할 수 있습니다.",
     selectPage: "이 페이지의 관리 중인 방 모두 선택",
     selectAll: "현재 보이는 관리 중인 방 모두 선택",
     sort: "최근 활동순 정렬",
@@ -80,6 +81,17 @@
     priority: "우선순위",
     collectionStatus: "수집 상태",
     send_allowed: "전송 허용 (고급)",
+    files_allowed: "파일 다운로드 허용",
+    fileSavedOn: "허용으로 저장됨",
+    fileSavedOff: "차단으로 저장됨",
+    fileRegister: "방 등록 필요",
+    fileAmbiguous: "같은 이름의 방 확인 필요",
+    fileRepair: "관리 목록 복구 필요",
+    fileGlobalOff: "전체 다운로드 꺼짐",
+    fileEnableRoom: "방 수집을 먼저 켜고 저장하세요.",
+    fileNoDirectory: "다운로드 폴더 미설정",
+    fileAvailable: "설정상 다운로드 가능",
+    fileDenied: "다운로드 안 함",
     actions: "작업",
     testTarget: "테스트 메시지는 나와의 채팅으로만 보냅니다.",
     testText: "테스트 메시지",
@@ -108,7 +120,11 @@
     totals: s => '읽은 방 ' + s.read + '개 · 실패 ' + s.failed + '개' +
       (s.messages === undefined ? '' : ' · 새 메시지 ' + s.messages + '건 · 파일 ' + s.files + '개 · ' + s.duration),
     older: '에 수집하지 못했습니다. 합계는 마지막으로 방을 읽은 수집 기준입니다. ',
-    finished: ' 종료 ', truncated: n => ' · 일부만 읽은 방 ' + n + '개',
+    finished: ' 종료 ', truncated: n => ' · 최근 회차에 일부만 읽은 방 ' + n + '개',
+    peakTruncated: n => '일부만 읽은 방은 예약 수집 회차당 최대 ' + n + '개입니다.',
+    partialCount: n => '일부 ' + n,
+    partialLegend: '"일부"는 한 회차에 일부만 읽은 방 수의 최댓값입니다. ',
+    coverageHelp: '이전 메시지가 누락됐을 수 있습니다. 카카오톡 대화와 저장된 메시지를 비교하세요.',
     deferred: ' · 파일 저장 보류 · ', failedCount: n => '실패 ' + n, newCount: n => '신규 ' + n,
     failedFiles: n => ' (실패 ' + n + ')', waitingFiles: n => ' (대기 ' + n + ')',
     notTried: '미시도', cut: ' (일부)', quiet: n => '새 소식 없는 방 ' + n + '개',
@@ -155,9 +171,16 @@
     validate: name => name + ' 확인 중입니다. 대화방이 열리고 메시지가 읽음 처리될 수 있습니다.',
     already: '이미 등록된 방입니다. 기존 설정을 유지했습니다.', registered: '등록하고 저장했습니다. 다음 방을 추가하세요.',
     registrationFailed: '등록 실패 · ', scanning: '목록 갱신 중...', scanFailed: '목록 갱신 실패 · ',
-    queuing: '예약 중...', manualQueued: n => n + '개 방 수동 수집 예약', collectFailed: '수집 실패 · ',
-    queued: '몇 초 후 수동 수집을 시작합니다.', progress: (k,n,t) => k + ' 수집 중 · ' + n + '/' + t + '개 방 완료',
-    finishedManual: '수동 수집 완료 · 현황을 확인하세요.', draftError: '방이 사라졌습니다. 변경 사항을 확인하거나 취소하세요.',
+    queuing: '수동 수집 요청 중...', manualQueued: n => '수동 수집 대기 중 · 선택 ' + n + '개 방',
+    manualRejected: '수동 수집 요청이 거절됐습니다.',
+    manualUnknown: '수동 수집 접수 여부를 확인할 수 없습니다. 자동으로 다시 요청하지 않습니다. 수집 현황을 확인하세요.',
+    manualUnavailable: '이 수동 수집의 결과를 확인할 수 없습니다. 릴레이가 재시작됐거나 더 최근 결과로 바뀌었을 수 있습니다.',
+    manualRunning: '수동 수집 중', manualStartFailed: '수동 수집 시작 실패',
+    manualBlocked: '수동 수집 차단됨', manualPartial: '수동 수집 일부 실패', manualFailed: '수동 수집 전체 실패',
+    manualCompleted: '수동 수집 완료', manualCheck: '관리 중인 방과 드라이버 설치 상태를 확인한 뒤 다시 요청하세요.',
+    manualCounts: op => '선택 ' + op.selected + '개 방 · 시도 ' + op.attempted + '개 방 · 실패 ' + op.failed + '개 방',
+    progress: (k,n,t) => k + ' 수집 중 · ' + n + '/' + t + '개 방 완료',
+    draftError: '방이 사라졌습니다. 변경 사항을 확인하거나 취소하세요.',
     reload: '저장하기 전에 최신 설정을 불러오세요.', saving: '변경 사항 저장 중...',
     savedCount: n => n + '개 방을 저장했습니다. 이후 변경한 내용은 아직 저장되지 않았습니다.',
     saveFailed: '저장 실패 · ', retained: ' 변경 사항을 유지했습니다. 확인 후 다시 시도하세요.',
@@ -229,6 +252,7 @@
       invalid_name: '대화방 이름을 1~200자로 입력하세요.',
       invalid_priority: '우선순위는 높음, 보통, 낮음 중에서 선택하세요.',
       file_confirmation_pending: '카카오톡에서 파일 저장 여부를 먼저 선택하세요.',
+      registry_unavailable: '대화방 목록을 읽지 못했습니다. rooms/rooms.json의 읽기 권한과 내용을 복구한 뒤 다시 시도하세요.',
       registry_inconsistent: '설정과 관리 목록이 다릅니다. 관리 목록을 복구하세요.',
       driver_unavailable: '도우미를 찾을 수 없습니다. 소스 폴더에서 helpers/agent-kakao-driver/build.sh --no-install 실행 후 helpers/agent-kakao-driver/target/agent-kakao-driver를 릴레이 실행 파일 옆에 복사하세요.',
       window_unavailable: '대화방 목록을 열 수 없습니다. 카카오톡을 확인하세요.',
@@ -242,6 +266,7 @@
       revision_conflict: '저장된 설정이 바뀌었습니다. 최신 설정과 변경 사항을 비교하세요.',
       invalid_room: '등록되지 않은 방입니다. 먼저 등록하세요.',
       sending_disabled: '전송이 꺼져 있습니다. 기존 전송 권한을 유지하세요.',
+      files_disabled: '전체 파일 다운로드와 방 수집이 켜져 있어야 새로 허용할 수 있습니다.',
     },
   };
 
@@ -257,6 +282,41 @@
   function resultLabel(outcome, failed, read) {
     if (outcome !== 'completed' || !failed) return label(outcome);
     return read === 0 ? ko.allFailed : ko.partialNight;
+  }
+
+  function manualResponse(data, httpStatus, detail) {
+    if (data?.queued === true && typeof data.operation_id === 'string' && data.operation_id &&
+        Array.isArray(data.rooms) && data.rooms.length) {
+      return { id: data.operation_id, message: ko.manualQueued(data.rooms.length) };
+    }
+    const rejected = httpStatus >= 400 && httpStatus < 500;
+    return { message: [rejected ? ko.manualRejected : ko.manualUnknown, detail].filter(Boolean).join('\n') };
+  }
+
+  // Only the acknowledged ID identifies this tab's run. Global idle flags,
+  // scheduled summaries and the error log cannot prove a manual outcome.
+  function manualNote(id, status) {
+    if (!id) return ko.manualUnavailable;
+    const active = status?.manual_active;
+    if (active?.id === id) {
+      if (active.state === 'queued') return ko.manualQueued(active.selected);
+      if (active.state === 'running') return ko.manualRunning + ' · ' + ko.manualCounts(active);
+      return ko.manualUnavailable;
+    }
+    const op = status?.last_manual;
+    if (op?.id !== id) return ko.manualUnavailable;
+    const counts = ' · ' + ko.manualCounts(op);
+    if (op.state === 'failed_to_start') {
+      return ko.manualStartFailed + counts + '\n' + diagnostic(op.error, null, ko.manualCheck);
+    }
+    if (!op.cycle_id) return ko.manualUnavailable;
+    if (op.state === 'completed' && op.selected > 0 && op.attempted === op.selected && op.failed === 0) {
+      return ko.manualCompleted + counts;
+    }
+    if (op.state !== 'blocked' && op.state !== 'partial') return ko.manualUnavailable;
+    const title = op.state === 'blocked' ? ko.manualBlocked :
+      op.failed === op.selected ? ko.manualFailed : ko.manualPartial;
+    return [title + counts, diagnostic(op.error)].filter(Boolean).join('\n');
   }
 
   // Classify the payload, never a room name or arbitrary words in the log.
@@ -287,6 +347,7 @@
     if (/^(no managed rooms|room ".*" is not a managed room)$/.test(text)) return ko.managedRequired;
     if (/^(registration|rename|scan|save) operation \S+ is in progress/.test(text)) return ko.causes.automation_busy;
     if (text.startsWith('files.json in the state folder is not usable')) return ko.filesCorrupt;
+    if (/^Cannot (read|load) rooms\/rooms[.]json/.test(text)) return ko.causes.registry_unavailable;
     if (/^(cannot (read|persist|open|write)|permission denied|no space left)/i.test(text)) return ko.storage;
     if (/^chat '.*' is (?:not|no longer) in the (?:enabled )?send_allowed allowlist(?:; not sent)?$/.test(text)) return ko.outboundDenied;
     if (/^chat '.*' is ambiguous in the fresh chats scan/.test(text)) return ko.causes.ambiguous_room;
@@ -306,6 +367,30 @@
       return [explanation(raw) || fallback, code, raw].filter(Boolean).join('\n');
     }
     return hint && raw && hint !== raw ? hint + '\n' + raw : hint || raw;
+  }
+
+  function queueNotice(state) {
+    if (state === 'ok') return '';
+    if (state === 'empty') return '목록이 비어 있습니다.';
+    if (state === 'partial') return '일부 항목을 읽지 못했습니다. 동기화 상태와 파일을 확인하세요.';
+    return '목록을 확인할 수 없습니다. 동기화 폴더와 읽기 권한을 확인하세요.';
+  }
+
+  // The API marks only validated final receipts. Older replies and missing
+  // evidence cannot establish success, even if they contain a truthy flag.
+  function receipt(row) {
+    const result = row?.result;
+    const state = row?.receipt_state;
+    if (typeof result?.sent_at === 'string' && Number.isFinite(Date.parse(result.sent_at))) {
+      if (state === 'success' && result.ok === true && result.error === null) {
+        return { label: ko.successful, detail: '' };
+      }
+      if (result.ok === false && typeof result.error === 'string' && result.error.trim()) {
+        if (state === 'unverified') return { label: '전송 여부 불명', detail: diagnostic(result.error, 'send_unverified') };
+        if (state === 'failure') return { label: ko.failed, detail: diagnostic(result.error) };
+      }
+    }
+    return { label: '결과 확인 불가', detail: '전송 기록을 확인할 수 없습니다. 카카오톡 대화방을 직접 확인하세요.' };
   }
 
   function shortTime(value, now = Date.now()) {
@@ -370,16 +455,18 @@
       const end = Date.parse(cycle.finished_at);
       const start = end - cycle.duration_seconds * 1000;
       // A later blocked night changes the warning, not the collecting run's totals.
-      let totals;
-      if (daily && cycle.kind === 'scheduled' && Number.isFinite(start)) {
+      let matchingNight;
+      if (cycle.kind === 'scheduled' && Number.isFinite(start)) {
         const date = new Date(start + 9 * 3600e3).toISOString().slice(0, 10);
-        totals = status.nights?.find(entry => entry.date === date && Date.parse(entry.finished_at) >= end);
+        matchingNight = status.nights?.find(entry => entry.date === date && Date.parse(entry.finished_at) >= end);
       }
+      const totals = daily ? matchingNight : null;
       const newer = night && night.outcome !== 'completed' && Date.parse(night.finished_at) > end;
       return {
         missed: newer ? { outcome: night.outcome, at: night.finished_at } : null,
         result: cycle.outcome, bad: cycle.outcome !== 'completed' || cycle.rooms_failed > 0,
-        read: cycle.rooms_read, failed: cycle.rooms_failed, truncated: cycle.rooms_truncated,
+        read: cycle.rooms_read, failed: cycle.rooms_failed, truncated: cycle.rooms_truncated ?? null,
+        peakTruncated: matchingNight?.peak_rooms_truncated ?? null,
         messages: totals?.new_messages ?? status.last_cycle_new_messages ?? 0,
         files: totals?.files_captured ?? status.last_cycle_files ?? 0,
         duration: ko.duration(totals?.duration_seconds ?? cycle.duration_seconds), at: cycle.finished_at, kind: cycle.kind,
@@ -388,7 +475,8 @@
     return night ? {
       missed: null,
       result: night.outcome, bad: night.outcome !== 'completed' || night.rooms_failed > 0,
-      read: night.rooms_read, failed: night.rooms_failed, truncated: 0,
+      read: night.rooms_read, failed: night.rooms_failed, truncated: null,
+      peakTruncated: night.peak_rooms_truncated ?? null,
       at: night.finished_at, kind: 'scheduled',
       ...(daily ? { messages: night.new_messages, files: night.files_captured,
         duration: ko.duration(night.duration_seconds) } : {}),
@@ -407,7 +495,7 @@
       const night = byDate.get(date);
       if (!night && back === 0) continue;
       const state = !night ? 'none' : night.outcome !== 'completed' ? night.outcome : night.rooms_failed > 0 ? 'failed' : 'ok';
-      days.unshift({ date, state, night: night || null });
+      days.unshift({ date, state, night: night || null, peakTruncated: night?.peak_rooms_truncated ?? null });
     }
     return days;
   }
@@ -419,5 +507,5 @@
     return hint + '\n' + status.nights_error;
   }
 
-  return { ko, label, resultLabel, causeText, diagnostic, shortTime, rooms, emptyText, summary, nights, nightsEmptyText };
+  return { ko, queueNotice, receipt, label, resultLabel, manualResponse, manualNote, causeText, diagnostic, shortTime, rooms, emptyText, summary, nights, nightsEmptyText };
 });

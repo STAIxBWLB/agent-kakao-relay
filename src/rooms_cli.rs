@@ -1,6 +1,7 @@
 //! The daemon owns room writes and the native workflow lock. Do not retry
 //! an uncertain POST or fall back to a separate local config write.
 use crate::{config_error, config_path, output, Config, ExitCode};
+use agent_kakao_relay::config::{Priority, RoomKind};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -29,7 +30,15 @@ fn refused(value: &Value) -> Problem {
     if let Some(detail) = value["detail"].as_str().filter(|s| !s.is_empty()) {
         message.push_str(&format!(" ({detail})"));
     }
-    let next = if value["action"] == "restart_relay" {
+    let next = if value["code"] == "registry_unavailable" {
+        "Check read access to rooms/rooms.json and restore the existing registry before retrying"
+    } else if value["code"] == "kind_conflict" {
+        "Check the registered kind in the web UI. Existing room settings are unchanged"
+    } else if value["code"] == "ambiguous_room"
+        && value["action"] == "review_exact_name_kind_and_kakao"
+    {
+        "Verify the exact title. Use --kind only when it identifies a single room"
+    } else if value["action"] == "restart_relay" {
         if value["committed"] == true {
             message.push_str(" The rename is committed. Do not resubmit it.");
         }
@@ -123,10 +132,63 @@ fn request(config: &Config, suffix: &str, payload: Option<Value>) -> Result<Valu
     Ok(value)
 }
 
-fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Result<(), Problem> {
+enum Change<'a> {
+    Add {
+        kind: Option<RoomKind>,
+        priority: Option<Priority>,
+    },
+    Disable,
+    Rename(&'a str),
+}
+
+fn parse_change(args: &[String]) -> Result<(&str, Change<'_>), &'static str> {
+    let (name, options) = match args {
+        [op, marker, name, options @ ..] if op == "add" && marker == "--" => (name, options),
+        [op, name, options @ ..] if op == "add" => (name, options),
+        [op, name] if op == "disable" => return Ok((name, Change::Disable)),
+        [op, old, new] if op == "rename" => return Ok((old, Change::Rename(new))),
+        _ => return Err("expected add TITLE, disable TITLE or rename OLD NEW"),
+    };
+    if name.trim().is_empty() {
+        return Err("expected a non-empty room title");
+    }
+    let mut kind = None;
+    let mut priority = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--kind" if kind.is_none() => {
+                kind = Some(match options.next().map(String::as_str) {
+                    Some("direct") => RoomKind::Direct,
+                    Some("group") => RoomKind::Group,
+                    _ => return Err("expected --kind direct|group"),
+                });
+            }
+            "--priority" if priority.is_none() => {
+                priority = Some(
+                    options
+                        .next()
+                        .and_then(|value| Priority::parse(value))
+                        .ok_or("expected --priority high|medium|low")?,
+                );
+            }
+            _ => return Err("use --kind and --priority at most once after the title"),
+        }
+    }
+    Ok((name, Change::Add { kind, priority }))
+}
+
+fn change(config: &Config, name: &str, action: Change<'_>) -> Result<(), Problem> {
     let name = agent_kakao_relay::rooms::nfc(name.trim());
-    if action == "add" {
-        let result = request(config, "/add", Some(json!({"name":name})))?;
+    if let Change::Add { kind, priority } = action {
+        let mut body = json!({"name":name});
+        if let Some(kind) = kind {
+            body["kind"] = json!(kind);
+        }
+        if let Some(priority) = priority {
+            body["priority"] = json!(priority);
+        }
+        let result = request(config, "/add", Some(body))?;
         if result["registration"]["status"] == "already_registered" {
             let disabled = result["rooms"].as_array().unwrap().iter().any(|r| {
                 r["configured"] == true
@@ -158,7 +220,7 @@ fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Resul
         })
         .ok_or("Unknown registered room")?;
     let revision = &current["revision"];
-    if let Some(new) = new {
+    if let Change::Rename(new) = action {
         request(
             config,
             "/rename",
@@ -179,21 +241,15 @@ fn change(config: &Config, action: &str, name: &str, new: Option<&str>) -> Resul
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let (action, name, new) = match args {
-        [op, name] if matches!(op.as_str(), "add" | "disable") => (op, name, None),
-        [op, old, new] if op == "rename" => (op, old, Some(new.as_str())),
-        _ => {
-            return output::usage(
-                Some("rooms"),
-                "expected add TITLE, disable TITLE or rename OLD NEW",
-            )
-        }
+    let (name, action) = match parse_change(args) {
+        Ok(change) => change,
+        Err(message) => return output::usage(Some("rooms"), message),
     };
     let config = match Config::load(&config_path()) {
         Ok(config) => config,
         Err(error) => return config_error(&error),
     };
-    match change(&config, action, name, new) {
+    match change(&config, name, action) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             output::diagnostic("change room", &error.message, Some(error.next));

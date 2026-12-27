@@ -409,6 +409,8 @@ dialog { width: min(30rem, 92vw); background: var(--surface); color: var(--fg); 
 #room-result-history { padding: var(--space-3) 0; }
 #room-result-history pre, .room-status pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .room-actions button { margin: 0 var(--space-1) var(--space-1) 0; }
+.room-files .dim { max-width: 12rem; word-break: keep-all; }
+.room-files [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .room-error { color: var(--danger); }
 /* Guidance and relay output occupy separate lines, even on narrow cards. */
 .diagnostic, .room-error, [role="status"], #pause-error, #kakao-detail,

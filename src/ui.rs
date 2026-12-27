@@ -222,7 +222,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         .expect("status snapshot worker");
     let runtime = state.runtime.read().unwrap();
     let sync_root = config.sync_root();
-    Json(serde_json::json!({
+    let mut status = serde_json::json!({
         "rename_pending": crate::room_rename::pending(&state.state_dir),
         "room_operation": state.room_operation.read().unwrap().clone(),
         "paused": paused,
@@ -281,7 +281,11 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         "files_awaiting_confirmation": runtime.files_awaiting_confirmation,
         "last_error": runtime.last_error,
         "errors": runtime.errors.iter().collect::<Vec<_>>(),
-    }))
+    });
+    // Keep the main json! object below the macro recursion limit.
+    status["manual_active"] = serde_json::json!(runtime.manual_active);
+    status["last_manual"] = serde_json::json!(runtime.last_manual);
+    Json(status)
 }
 
 /// The Files panel: the newest captures and what has not arrived.
@@ -305,6 +309,7 @@ async fn api_files(
 fn blocker_views(config: &Config, state_dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let failing = state::RoomsFailing::load(state_dir);
     let chats: HashMap<String, String> = crate::poller::build_slug_map(config, &config.sync_root())
+        .unwrap_or_default() // Status remains available without guessing room names.
         .into_iter()
         .map(|(chat, slug)| (slug, chat))
         .collect();
@@ -382,6 +387,7 @@ struct RoomView {
     slug: String,
     managed: bool,
     send_allowed: bool,
+    files_allowed: bool,
     priority: String,
     configured: bool,
     discovered: bool,
@@ -419,6 +425,7 @@ fn room_views(
             slug,
             managed: chat.enabled,
             send_allowed: chat.send_allowed,
+            files_allowed: chat.files_allowed,
             priority: chat.priority.as_str().to_string(),
             configured: true,
             // A configured room carried over from a previous scan has no scan_row;
@@ -455,6 +462,7 @@ fn room_views(
             slug,
             managed: false,
             send_allowed: false,
+            files_allowed: false,
             priority: "medium".to_string(),
             configured: false,
             discovered: true,
@@ -496,6 +504,8 @@ fn rooms_response(
 ) -> serde_json::Value {
     serde_json::json!({
         "revision": rooms_revision(config),
+        "files_enabled": config.files.enabled,
+        "files_download_dir_configured": config.files_download_dir().is_some(),
         "registry_consistent": registry_consistent(config, file),
         "updated_at": file.map(|file| file.updated_at.as_str()),
         "unnamed_rows": file.map(|file| file.unnamed_rows).unwrap_or(0),
@@ -504,12 +514,16 @@ fn rooms_response(
     })
 }
 
-async fn api_rooms(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn api_rooms(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, RoomError> {
     let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     let config = state.config.read().unwrap().clone();
-    let file = crate::rooms::read_rooms_file(&config.sync_root());
+    let file = crate::rooms::read_rooms_file(&config.sync_root()).map_err(|message| (
+        StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"code":"registry_unavailable","message":message,"action":"review_and_repair_registry"}))
+    ))?;
     let runtime = state.runtime.read().unwrap();
-    Json(rooms_response(&config, file.as_ref(), &runtime))
+    Ok(Json(rooms_response(&config, file.as_ref(), &runtime)))
 }
 
 /// Refuse a UI-driven KakaoTalk scan while a collection cycle is running: the
@@ -691,6 +705,18 @@ impl RoomWorkflow {
             ),
         );
     }
+    fn registry(&mut self, config: &Config) -> Result<Option<crate::rooms::RoomsFile>, RoomError> {
+        crate::rooms::read_rooms_file(&config.sync_root()).map_err(|detail| {
+            self.fail(
+                "registry_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Room registry unavailable",
+                "review_and_repair_registry",
+                Some(detail),
+            )
+        })
+    }
+
     fn fail(
         &mut self,
         code: &'static str,
@@ -740,9 +766,10 @@ fn rooms_revision(config: &Config) -> String {
         })
         .collect();
     settings.sort();
+    let policy = (config.send.enabled, config.files.enabled);
     format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(config.send.enabled, settings)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(policy, settings)).unwrap())
     )
 }
 
@@ -753,6 +780,7 @@ async fn api_rooms_scan(
     tokio::task::spawn_blocking(move || {
         let mut operation = RoomWorkflow::start(task_state.clone(), "scan", None)?;
         let config = task_state.config.read().unwrap().clone();
+        operation.registry(&config)?;
         operation.stage("scan");
         let scan = (|| {
             let client = KakaoClient::resolve(&config).map_err(|e| e.to_string())?;
@@ -1164,10 +1192,9 @@ async fn api_rooms_rename(
             }
             action = "review_and_repair_registry";
             let root = previous.sync_root();
-            let mut file: crate::rooms::RoomsFile = serde_json::from_slice(
-                &std::fs::read(root.join("rooms/rooms.json")).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            let mut file = crate::rooms::read_registry(&root)?.ok_or_else(|| {
+                "Missing rooms/rooms.json. Review the room registry before renaming.".to_string()
+            })?;
             let (config, slug) =
                 prepare_rename(&previous, &mut file, old, &new).map_err(|(step, detail)| {
                     action = step;
@@ -1275,7 +1302,7 @@ async fn api_rooms_add(
                     state::log_line(&state.state_dir, &format!("room_operation id={} kind=registration stage=prepare result=kind_conflict", op.id));
                     return Err(room_error(StatusCode::CONFLICT, "kind_conflict", "The registered room has a different or unknown kind", "review_registered_room", &op, false, None));
                 }
-                let file = crate::rooms::read_rooms_file(&config.sync_root());
+                let file = crate::rooms::read_rooms_file(&config.sync_root()).map_err(|detail| room_error(StatusCode::SERVICE_UNAVAILABLE,"registry_unavailable","Room registry unavailable","review_and_repair_registry",&op,false,Some(detail)))?;
                 let mut result = rooms_response(&config, file.as_ref(), &state.runtime.read().unwrap());
                 result["operation_id"] = serde_json::json!(op.id);
                 result["registration"] = serde_json::json!({"operation_id":op.id,"status":"already_registered","name":chat.name});
@@ -1297,7 +1324,7 @@ async fn api_rooms_add(
         let previous = {
             let _commit = ROOM_COMMIT.lock().unwrap_or_else(|error| error.into_inner());
             let config = state.config.read().unwrap().clone();
-            let file = crate::rooms::read_rooms_file(&config.sync_root());
+            let file = operation.registry(&config)?;
             if !registry_consistent(&config, file.as_ref()) {
                 return Err(operation.fail("registry_inconsistent", StatusCode::CONFLICT,
                     "Saved room settings and the room registry need reconciliation",
@@ -1322,7 +1349,7 @@ async fn api_rooms_add(
         let mut config = previous.clone();
         set_room_config(&mut config, &name, true, priority, false);
         config.chats.iter_mut().find(|chat| chat.name == name).unwrap().kind = body.kind;
-        let mut file = crate::rooms::read_rooms_file(&config.sync_root()).unwrap_or_else(|| crate::rooms::rooms_file(Vec::new(), 0, 0));
+        let mut file = operation.registry(&config)?.unwrap_or_else(|| crate::rooms::rooms_file(Vec::new(), 0, 0));
         upsert_room(&mut file, &config, &name);
         apply_registration_observation(&mut file, &scan, &config, &name);
         file.updated_at = state::now_kst_string();
@@ -1362,6 +1389,7 @@ struct RoomFlags {
     name: String,
     managed: bool,
     send_allowed: bool,
+    files_allowed: Option<bool>,
     priority: Option<String>,
 }
 
@@ -1469,17 +1497,57 @@ async fn api_rooms_save(
                     )
                 })?,
             };
-            set_room_config(
-                &mut config,
-                &chat.name,
-                flag.managed,
-                priority,
-                flag.send_allowed,
-            );
+            let updated = config
+                .chats
+                .iter_mut()
+                .find(|c| c.name == chat.name)
+                .unwrap();
+            updated.enabled = flag.managed;
+            updated.priority = priority;
+            updated.send_allowed = flag.send_allowed;
+            if let Some(allowed) = flag.files_allowed {
+                updated.files_allowed = allowed;
+            }
         }
-        let mut file = crate::rooms::read_rooms_file(&config.sync_root())
+        let mut file = operation
+            .registry(&config)?
             .unwrap_or_else(|| crate::rooms::rooms_file(Vec::new(), 0, 0));
-        for chat in &config.chats {
+        // Check the original registry before upsert can collapse duplicate titles.
+        // An old client omitting the flag, or a revocation, needs no new consent.
+        for (old, chat) in previous.chats.iter().zip(&config.chats) {
+            if chat.files_allowed && !old.files_allowed {
+                if !config.files.enabled || !old.enabled || !chat.enabled {
+                    return Err(operation.fail(
+                        "files_disabled",
+                        StatusCode::FORBIDDEN,
+                        "Enable global downloads and room collection before granting file access",
+                        "review_latest_settings",
+                        None,
+                    ));
+                }
+                let name = crate::rooms::nfc(&chat.name);
+                let mut matches = file
+                    .rooms
+                    .iter()
+                    .filter(|r| crate::rooms::nfc(&r.name) == name);
+                if !matches.next().is_some_and(|r| r.managed && !r.ambiguous)
+                    || matches.next().is_some()
+                    || config
+                        .chats
+                        .iter()
+                        .filter(|c| crate::rooms::nfc(&c.name) == name)
+                        .count()
+                        != 1
+                {
+                    return Err(operation.fail(
+                        "ambiguous_room",
+                        StatusCode::FORBIDDEN,
+                        "File access requires one unambiguous registered room",
+                        "review_latest_settings",
+                        None,
+                    ));
+                }
+            }
             upsert_room(&mut file, &config, &chat.name);
         }
         file.updated_at = state::now_kst_string();
@@ -1578,31 +1646,25 @@ async fn api_collect(
         return Err((StatusCode::BAD_REQUEST, "no managed rooms".to_string()));
     }
     let names: Vec<String> = rooms.iter().map(|chat| chat.name.clone()).collect();
-    // Refuse before resolving, not after: resolving probes the driver under
-    // the AUTOMATION lock, which a running cycle can hold for the length of a
-    // room read. Two requests can now both pass this check and both resolve;
-    // the loser is refused by the claim below, having cost one extra probe.
-    let busy = {
-        let runtime = state.runtime.read().unwrap();
-        runtime.cycle_in_progress || runtime.pending_manual.is_some()
-    };
-    let conflict = || {
+    // IDs must not repeat when an open dashboard outlives the daemon.
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| {
         (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot assign a collection operation ID".to_string(),
+        )
+    })?;
+    let id = format!("{:032x}", u128::from_ne_bytes(bytes));
+    if !state
+        .runtime
+        .write()
+        .unwrap()
+        .queue_manual(id.clone(), names.clone())
+    {
+        return Err((
             StatusCode::CONFLICT,
             "collection cycle in progress; try again after it finishes".to_string(),
-        )
-    };
-    if busy {
-        return Err(conflict());
-    }
-    {
-        // One write lock: the recheck and the claim must not interleave with a
-        // second request. This is the atomic form of refuse_while_collecting.
-        let mut runtime = state.runtime.write().unwrap();
-        if runtime.cycle_in_progress || runtime.pending_manual.is_some() {
-            return Err(conflict());
-        }
-        runtime.pending_manual = Some(names.clone());
+        ));
     }
     state::log_line(
         &state.state_dir,
@@ -1610,7 +1672,12 @@ async fn api_collect(
     );
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({"queued": true, "rooms": names})),
+        Json(serde_json::json!({
+            "queued": true,
+            "rooms": names,
+            "operation_id": id,
+            "state": state::ManualState::Queued,
+        })),
     ))
 }
 
@@ -1738,49 +1805,60 @@ async fn api_send_test(
 // ---------------------------------------------------------------------------
 // Outbox view
 
-async fn api_outbox(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+fn outbox_rows(dir: &Path, done: bool) -> (Vec<serde_json::Value>, &'static str) {
+    let Ok((mut paths, mut partial)) = crate::send_queue::queue_listing(dir) else {
+        return (vec![], "unavailable");
+    };
+    if done {
+        paths.reverse();
+        paths.truncate(20);
+    }
+    let mut rows = Vec::new();
+    for path in paths {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        if done {
+            rows.push(
+                crate::send_queue::receipt_preview(&path).unwrap_or_else(|| {
+                    partial = true;
+                    serde_json::json!({"file":file, "receipt_state":"unavailable"})
+                }),
+            );
+        } else {
+            let request = crate::send_queue::pending_preview(&path);
+            let unreadable = !request.as_ref().is_some_and(serde_json::Value::is_object);
+            let request = request.unwrap_or_else(|| serde_json::json!({"unparsed": true}));
+            partial |= unreadable;
+            rows.push(serde_json::json!({"file":file, "request":request, "unreadable":unreadable}));
+        }
+    }
+    let state = if partial {
+        "partial"
+    } else if rows.is_empty() {
+        "empty"
+    } else {
+        "ok"
+    };
+    (rows, state)
+}
+
+async fn api_outbox(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
     let config = state.config.read().unwrap().clone();
-    let sync_root = config.sync_root();
-
-    let pending: Vec<serde_json::Value> = crate::send_queue::pending_files(&sync_root)
-        .iter()
-        .map(|path| {
-            serde_json::json!({
-                "file": path.file_name().map(|n| n.to_string_lossy()),
-                "request": crate::send_queue::pending_preview(path),
-            })
-        })
-        .collect();
-
-    let done_dir = sync_root.join("outbox/done");
-    let mut done_entries: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&done_dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-                .filter_map(|p| {
-                    let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-                    Some((mtime, p))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    done_entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    let done: Vec<serde_json::Value> = done_entries
-        .into_iter()
-        .take(20)
-        .map(|(_, path)| {
-            let raw = std::fs::read_to_string(&path).unwrap_or_default();
-            serde_json::from_str(&raw).unwrap_or(serde_json::json!({"unparsed": true}))
-        })
-        .collect();
-
-    Json(serde_json::json!({
-        "send_enabled": config.send.enabled,
-        "pending": pending,
-        "done": done,
-    }))
+    tokio::task::spawn_blocking(move || {
+        let outbox = config.sync_root().join("outbox");
+        let (pending, pending_state) = outbox_rows(&outbox.join("pending"), false);
+        let (done, done_state) = outbox_rows(&outbox.join("done"), true);
+        Json(serde_json::json!({
+            "send_enabled": config.send.enabled,
+            "pending": pending,
+            "pending_state": pending_state,
+            "done": done,
+            "done_state": done_state,
+        }))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[cfg(test)]
@@ -1834,6 +1912,7 @@ chats:
         set_room_config(&mut config, "Safe Room", true, Priority::Medium, false);
         assert!(!config.send.enabled);
         assert!(!config.chats[0].send_allowed);
+        assert!(!config.chats[0].files_allowed);
     }
 
     #[test]
@@ -1843,6 +1922,7 @@ chats:
             name: "Unvalidated Room".to_string(),
             managed: true,
             send_allowed: false,
+            files_allowed: Some(true),
             priority: Some("medium".to_string()),
         }];
         assert!(validate_room_flags(&config, &flags)
@@ -2331,6 +2411,7 @@ chats:
     async fn collect_queues_selected_rooms_in_priority_order() {
         let tmp = tempfile::tempdir().unwrap();
         let state = collect_state(tmp.path(), RuntimeInfo::default());
+        state.config.write().unwrap().sync_root = tmp.path().join("bus").display().to_string();
         let (status, Json(body)) = api_collect(
             State(state.clone()),
             Some(Json(CollectBody {
@@ -2342,6 +2423,16 @@ chats:
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["queued"], true);
         assert_eq!(body["rooms"], serde_json::json!(["a", "c"]));
+        assert_eq!(body["state"], "queued");
+        assert_eq!(body["operation_id"].as_str().unwrap().len(), 32);
+        let Json(status) = api_status(State(state.clone())).await;
+        assert_eq!(status["manual_active"]["id"], body["operation_id"]);
+        assert_eq!(status["manual_active"]["selected"], 2);
+        assert_eq!(status["manual_active"]["state"], "queued");
+        assert!(status["last_manual"].is_null());
+        let heartbeat = serde_json::to_value(&*state.runtime.read().unwrap()).unwrap();
+        assert!(heartbeat.get("manual_active").is_none());
+        assert!(heartbeat.get("last_manual").is_none());
         assert_eq!(
             state.runtime.read().unwrap().pending_manual.as_deref(),
             Some(["a".to_string(), "c".to_string()].as_slice())
@@ -2364,6 +2455,7 @@ chats:
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
             assert!(err.1.contains(room), "unexpected error: {}", err.1);
             assert!(state.runtime.read().unwrap().pending_manual.is_none());
+            assert!(state.runtime.read().unwrap().manual_active.is_none());
         }
     }
 
@@ -2521,6 +2613,7 @@ chats:
             name: name.to_string(),
             managed: true,
             send_allowed: true,
+            files_allowed: None,
             priority: None,
         });
         state.config.write().unwrap().send.enabled = true;
@@ -2540,7 +2633,7 @@ chats:
         )
         .await
         .unwrap();
-        let saved = crate::rooms::read_rooms_file(&bus).unwrap();
+        let saved = crate::rooms::read_rooms_file(&bus).unwrap().unwrap();
         assert!(saved.rooms[0].ambiguous && !saved.rooms[0].send_allowed);
         assert!(saved.rooms[1].send_allowed);
         // The config keeps the operator's choice; only the published entry is held back.
@@ -2711,7 +2804,7 @@ chats:
             .chat("Next")
             .is_some());
         assert_eq!(
-            crate::rooms::read_rooms_file(&bus).unwrap().rooms[0].slug,
+            crate::rooms::read_rooms_file(&bus).unwrap().unwrap().rooms[0].slug,
             slug
         );
     }
@@ -2780,11 +2873,14 @@ chats:
         let check = |cfg: &Config, registry: &crate::rooms::RoomsFile, name: &str| {
             crate::rooms::write_rooms_file(root, registry).unwrap();
             assert_eq!(
-                crate::rooms::read_rooms_file(root).unwrap().rooms[0].slug,
+                crate::rooms::read_rooms_file(root).unwrap().unwrap().rooms[0].slug,
                 original
             );
             assert_eq!(cfg.renamed_slugs[name], original);
-            assert_eq!(crate::poller::build_slug_map(cfg, root)[name], original);
+            assert_eq!(
+                crate::poller::build_slug_map(cfg, root).unwrap()[name],
+                original
+            );
         };
         check(&config, &file, "Second");
         let mut damaged = file.clone();
@@ -2864,6 +2960,7 @@ chats:
         assert_eq!(
             crate::rooms::read_rooms_file(&saved.sync_root())
                 .unwrap()
+                .unwrap()
                 .rooms[0]
                 .slug,
             slug
@@ -2881,6 +2978,9 @@ chats:
         assert_ne!(rooms_revision(&config), revision);
         config.chats[0].priority = Priority::Medium;
         config.send.enabled = true;
+        assert_ne!(rooms_revision(&config), revision);
+        config.send.enabled = false;
+        config.files.enabled = true;
         assert_ne!(rooms_revision(&config), revision);
         assert!(!revision.contains("private-token"));
     }
@@ -3122,6 +3222,7 @@ chats:
             let mut next = previous.clone();
             set_room_config(&mut next, name, true, Priority::Medium, false);
             let mut file = crate::rooms::read_rooms_file(&next.sync_root())
+                .unwrap()
                 .unwrap_or_else(|| crate::rooms::rooms_file(Vec::new(), 0, 0));
             for chat in &next.chats {
                 upsert_room(&mut file, &next, &chat.name);
@@ -3150,7 +3251,9 @@ chats:
             assert!(disk.chat(name).is_some());
         }
         assert!(disk.chat("Gamma").is_none());
-        let registry = crate::rooms::read_rooms_file(&disk.sync_root()).unwrap();
+        let registry = crate::rooms::read_rooms_file(&disk.sync_root())
+            .unwrap()
+            .unwrap();
         for name in ["Alpha", "Beta"] {
             assert!(registry
                 .rooms
@@ -3181,6 +3284,7 @@ chats:
         );
         assert_eq!(
             crate::rooms::read_rooms_file(&next.sync_root())
+                .unwrap()
                 .unwrap()
                 .rooms[0]
                 .priority,
@@ -3265,6 +3369,7 @@ chats:
                         name: "Existing".into(),
                         managed,
                         send_allowed: chat.send_allowed,
+                        files_allowed: None,
                         priority: Some(chat.priority.as_str().into()),
                     }],
                     revision: Some(revision),
@@ -3329,6 +3434,7 @@ chats:
                     name: config.chats[0].name.clone(),
                     managed: false,
                     send_allowed: true,
+                    files_allowed: None,
                     priority: None,
                 }],
                 revision: Some(rooms_revision(&config)),
@@ -3341,11 +3447,113 @@ chats:
         assert!(!Config::load(&state.config_path).unwrap().chats[0].send_allowed);
     }
 
+    async fn save_file_permission(
+        state: &Arc<AppState>,
+        revision: &str,
+        allowed: bool,
+    ) -> Result<Json<serde_json::Value>, RoomError> {
+        let body = serde_json::json!({
+            "rooms": [{"name": "Existing", "managed": true, "send_allowed": false,
+                       "files_allowed": allowed}],
+            "revision": revision,
+        });
+        api_rooms_save(
+            State(state.clone()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+    }
+
     #[tokio::test]
-    async fn save_api_preserves_existing_outbound_permission_when_global_sending_is_disabled() {
+    async fn file_grants_require_current_consent_and_one_enabled_registered_room() {
+        for case in [
+            "global_off",
+            "room_off",
+            "ambiguous",
+            "duplicate",
+            "missing",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = persistence_state(tmp.path());
+            let mut config = state.config.read().unwrap().clone();
+            config.files.enabled = case != "global_off";
+            config.chats[0].enabled = case != "room_off";
+            config.save(&state.config_path).unwrap();
+            *state.config.write().unwrap() = config.clone();
+            let mut file = crate::rooms::rooms_file(vec![], 0, 0);
+            upsert_room(&mut file, &config, "Existing");
+            match case {
+                "ambiguous" => file.rooms[0].ambiguous = true,
+                "duplicate" => file.rooms.push(file.rooms[0].clone()),
+                "missing" => file.rooms.clear(),
+                _ => {}
+            }
+            crate::rooms::write_rooms_file(&config.sync_root(), &file).unwrap();
+            let before = std::fs::read(&state.config_path).unwrap();
+            let registry = config.sync_root().join("rooms/rooms.json");
+            let registry_before = std::fs::read(&registry).unwrap();
+            let error = save_file_permission(&state, &rooms_revision(&config), true)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, StatusCode::FORBIDDEN, "{case}");
+            assert!(!state.config.read().unwrap().chats[0].files_allowed);
+            assert_eq!(std::fs::read(&state.config_path).unwrap(), before);
+            assert_eq!(std::fs::read(&registry).unwrap(), registry_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_permission_save_reload_and_revocation_gate_the_next_fake_cycle() {
+        use crate::poller::tests::{dialog_cycle, dialog_rig};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let (mut config, client, _) = dialog_rig(tmp.path(), &["Existing", "Other"]);
+        let mut file = crate::rooms::rooms_file(vec![], 0, 0);
+        for chat in &mut config.chats {
+            chat.files_allowed = false;
+        }
+        for chat in &config.chats {
+            upsert_room(&mut file, &config, &chat.name);
+        }
+        crate::rooms::write_rooms_file(&config.sync_root(), &file).unwrap();
+        config.save(&state.config_path).unwrap();
+        *state.config.write().unwrap() = config.clone();
+        let revision = rooms_revision(&config);
+        let Json(saved) = save_file_permission(&state, &revision, true).await.unwrap();
+        assert_eq!(saved["files_enabled"], true);
+        assert_eq!(saved["files_download_dir_configured"], true);
+        assert_eq!(saved["rooms"][0]["files_allowed"], true);
+        assert_eq!(saved["rooms"][1]["files_allowed"], false);
+        let stale = save_file_permission(&state, &revision, false)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.1 .0["code"], "revision_conflict");
+        let granted = Config::load(&state.config_path).unwrap();
+        assert!(granted.chats[0].files_allowed);
+        assert!(!granted.chats[1].files_allowed);
+        // The fake refuses the press before a dialog opens. No pending confirmation
+        // or captured file can suppress a second press and mask a failed revoke.
+        let refusal = "agent-kakao-driver press-save: [REFUSED] a dialog is open on the room's window ('Existing')";
+        let (calls, _, runtime) =
+            dialog_cycle(tmp.path(), &granted, &client, None, Some(refusal.into()));
+        assert_eq!(calls.iter().filter(|call| *call == "save").count(), 1);
+        assert!(runtime.files_awaiting_confirmation.is_empty());
+        let Json(saved) = save_file_permission(&state, &rooms_revision(&granted), false)
+            .await
+            .unwrap();
+        assert_eq!(saved["rooms"][0]["files_allowed"], false);
+        let revoked = Config::load(&state.config_path).unwrap();
+        let (calls, room, _) = dialog_cycle(tmp.path(), &revoked, &client, None, None);
+        assert!(room.read > 0);
+        assert!(!calls.iter().any(|call| call == "save"));
+    }
+
+    #[tokio::test]
+    async fn legacy_fields_preserve_permissions_and_files_can_be_revoked_while_off() {
         let tmp = tempfile::tempdir().unwrap();
         let state = persistence_state(tmp.path());
         state.config.write().unwrap().chats[0].send_allowed = true;
+        state.config.write().unwrap().chats[0].files_allowed = true;
         state
             .config
             .read()
@@ -3360,6 +3568,7 @@ chats:
                     name: "Existing".into(),
                     managed: true,
                     send_allowed: false,
+                    files_allowed: None,
                     priority: Some("high".into()),
                 }],
                 revision: Some(revision.clone()),
@@ -3369,23 +3578,28 @@ chats:
         .unwrap_err();
         assert_eq!(error.0, StatusCode::FORBIDDEN);
         assert_eq!(error.1 .0["code"], "sending_disabled");
-        let Json(result) = api_rooms_save(
-            State(state.clone()),
-            Json(SaveRoomsPayload::Versioned(SaveRoomsBody {
-                rooms: vec![RoomFlags {
-                    name: "Existing".into(),
-                    managed: true,
-                    send_allowed: true,
-                    priority: Some("high".into()),
-                }],
-                revision: Some(revision),
-            })),
-        )
-        .await
-        .unwrap();
+        let body = serde_json::json!({
+            "rooms": [{"name": "Existing", "managed": true, "priority": "high", "send_allowed": true}],
+            "revision": revision,
+        });
+        let submit = |body| {
+            api_rooms_save(
+                State(state.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let Json(result) = submit(body.clone()).await.unwrap();
         assert_eq!(result["saved"], 1);
         assert!(!state.config.read().unwrap().send.enabled);
         assert!(state.config.read().unwrap().chats[0].send_allowed);
+        assert_eq!(result["files_enabled"], false);
+        assert_eq!(result["rooms"][0]["files_allowed"], true);
+        let mut revoke = body;
+        revoke["revision"] = result["revision"].clone();
+        revoke["rooms"][0]["files_allowed"] = false.into();
+        let Json(result) = submit(revoke).await.unwrap();
+        assert_eq!(result["rooms"][0]["files_allowed"], false);
+        assert!(Config::load(&state.config_path).unwrap().chats[0].send_allowed);
     }
 
     #[tokio::test]
@@ -3425,10 +3639,142 @@ chats:
     }
 
     #[tokio::test]
+    async fn corrupt_registry_refuses_room_operations_but_keeps_status_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let config = state.config.read().unwrap().clone();
+        let path = config.sync_root().join("rooms/rooms.json");
+        crate::atomic_file::write_atomic(&path, b"{").unwrap();
+        let before = std::fs::read(&state.config_path).unwrap();
+        let Json(status) = api_status(State(state.clone())).await;
+        assert!(status["paused"].is_boolean());
+        let save = SaveRoomsPayload::Versioned(SaveRoomsBody {
+            rooms: vec![],
+            revision: Some(rooms_revision(&config)),
+        });
+        for error in [
+            api_rooms(State(state.clone())).await.unwrap_err(),
+            api_rooms_save(State(state.clone()), Json(save))
+                .await
+                .unwrap_err(),
+            api_rooms_scan(State(state.clone())).await.unwrap_err(),
+            api_rooms_add(
+                State(state.clone()),
+                Json(AddRoomBody {
+                    name: "New Lab".into(),
+                    kind: None,
+                    priority: None,
+                }),
+            )
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(error.1 .0["code"], "registry_unavailable");
+            assert_eq!(error.1 .0["action"], "review_and_repair_registry");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        assert_eq!(std::fs::read(&state.config_path).unwrap(), before);
+    }
+
+    #[test]
+    fn pending_preview_accepts_a_request_with_its_own_unparsed_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = serde_json::json!({
+            "schema": "kakao-send/v1", "id": "note", "chat": "Orchard", "text": "fixture",
+            "unparsed": true
+        });
+        let file = tmp.path().join("note.json");
+        std::fs::write(&file, request.to_string()).unwrap();
+        let (rows, status) = outbox_rows(tmp.path(), false);
+        assert_eq!(status, "ok");
+        assert_eq!(rows[0]["unreadable"], false);
+        assert_eq!(rows[0]["request"], request);
+
+        std::fs::write(file, "{").unwrap();
+        let (rows, status) = outbox_rows(tmp.path(), false);
+        assert_eq!(status, "partial");
+        assert_eq!(rows[0]["unreadable"], true);
+    }
+
+    #[tokio::test]
+    async fn outbox_distinguishes_empty_partial_and_unavailable_without_mutation() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let bus = state.config.read().unwrap().sync_root();
+        let done = bus.join("outbox/done");
+        let pending = bus.join("outbox/pending");
+        fs::create_dir_all(&done).unwrap();
+        fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        fs::write(&pending, "inaccessible").unwrap();
+        let Json(empty) = api_outbox(State(state.clone())).await.unwrap();
+        assert_eq!(empty["done_state"], "empty");
+        assert_eq!(empty["pending_state"], "unavailable");
+        fs::remove_file(&pending).unwrap();
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join("a.json"), "{}").unwrap();
+        fs::write(pending.join("b.json"), "{").unwrap();
+        let marker = state.state_dir.join("send-inflight/a.json");
+        crate::atomic_file::write_atomic(&marker, b"untouched").unwrap();
+        let at = "2026-05-01T09:00:00+09:00";
+        let fixtures = [
+            serde_json::json!({"ok":true,"error":null,"sent_at":at}),
+            serde_json::json!({"ok":false,"error":"refused","sent_at":at}),
+            serde_json::json!({"ok":false,"error":"[SEND_UNVERIFIED] sample","sent_at":at}),
+            serde_json::json!({"ok":"false","error":null,"sent_at":at}),
+            serde_json::json!({"ok":true}),
+            serde_json::json!({"ok":true,"error":null,"sent_at":"invalid"}),
+            serde_json::json!({"ok":true,"error":"conflict","sent_at":at}),
+        ];
+        for (id, result) in fixtures.iter().enumerate() {
+            let row =
+                serde_json::json!({"id":id,"chat":"Lab","receipt_state":"success","result":result});
+            fs::write(done.join(format!("{id}.json")), row.to_string()).unwrap();
+        }
+        fs::write(done.join("invalid.json"), b"{").unwrap();
+        fs::File::create(done.join("large.json"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        let snapshot = || {
+            let mut files: Vec<_> = [&done, &pending]
+                .into_iter()
+                .flat_map(|dir| fs::read_dir(dir).unwrap())
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let meta = entry.metadata().unwrap();
+                    (entry.path(), meta.len(), meta.modified().unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot();
+        let Json(view) = api_outbox(State(state.clone())).await.unwrap();
+        assert_eq!(view["done_state"], "partial");
+        assert_eq!(view["pending_state"], "partial");
+        let rows = view["done"].as_array().unwrap();
+        assert_eq!(rows.len(), 9);
+        for (id, outcome) in ["success", "failure", "unverified"].iter().enumerate() {
+            let row = rows.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(row["result"], fixtures[id]);
+            assert_eq!(row["receipt_state"], *outcome);
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["receipt_state"] == "unavailable" && r.get("result").is_none())
+                .count(),
+            6
+        );
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs::read(marker).unwrap(), b"untouched");
+    }
+
+    #[tokio::test]
     async fn missing_registry_is_visible_and_blocks_new_registration_but_keeps_add_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let state = persistence_state(tmp.path());
-        let Json(snapshot) = api_rooms(State(state.clone())).await;
+        let Json(snapshot) = api_rooms(State(state.clone())).await.unwrap();
         assert_eq!(snapshot["registry_consistent"], false);
         let Json(existing) = api_rooms_add(
             State(state.clone()),
@@ -3485,7 +3831,9 @@ chats:
         assert_eq!(repaired["registry_consistent"], true);
         assert_eq!(repaired["revision"], revision);
         let config = state.config.read().unwrap().clone();
-        let mut file = crate::rooms::read_rooms_file(&config.sync_root()).unwrap();
+        let mut file = crate::rooms::read_rooms_file(&config.sync_root())
+            .unwrap()
+            .unwrap();
         file.rooms[0].slug = "retained-identity".into();
         file.rooms[0].priority = "low".into();
         file.rooms[0].kind = Some(RoomKind::Direct);
@@ -3501,7 +3849,9 @@ chats:
         .await
         .unwrap();
         assert_eq!(repaired_again["registry_consistent"], true);
-        let file = crate::rooms::read_rooms_file(&config.sync_root()).unwrap();
+        let file = crate::rooms::read_rooms_file(&config.sync_root())
+            .unwrap()
+            .unwrap();
         assert_eq!(file.rooms[0].slug, "retained-identity");
         assert_eq!(file.rooms[0].priority, "high");
         assert_eq!(file.rooms[0].kind, Some(RoomKind::Group));
@@ -3532,7 +3882,7 @@ chats:
         assert!(!failure.committed);
         let current = state.config.read().unwrap().clone();
         assert_eq!(rooms_revision(&current), revision);
-        let registry = crate::rooms::read_rooms_file(&current.sync_root());
+        let registry = crate::rooms::read_rooms_file(&current.sync_root()).unwrap();
         assert_eq!(
             rooms_response(&current, registry.as_ref(), &RuntimeInfo::default())
                 ["registry_consistent"],
@@ -3585,8 +3935,9 @@ chats:
             1,
         );
         crate::rooms::write_rooms_file(&config.sync_root(), &file).unwrap();
-        let before_slug =
-            crate::poller::build_slug_map(&config, &config.sync_root())["Existing"].clone();
+        let before_slug = crate::poller::build_slug_map(&config, &config.sync_root()).unwrap()
+            ["Existing"]
+            .clone();
         let Json(response) = api_rooms_save(
             State(state.clone()),
             Json(SaveRoomsPayload::Versioned(SaveRoomsBody {
@@ -3601,7 +3952,9 @@ chats:
             .as_str()
             .unwrap()
             .starts_with("room-"));
-        let repaired = crate::rooms::read_rooms_file(&config.sync_root()).unwrap();
+        let repaired = crate::rooms::read_rooms_file(&config.sync_root())
+            .unwrap()
+            .unwrap();
         let configured: Vec<_> = repaired
             .rooms
             .iter()
@@ -3623,7 +3976,7 @@ chats:
         assert_eq!(candidates[0].slug, "candidate-first");
         assert_eq!(candidates[1].slug, "candidate-last");
         assert_eq!(
-            crate::poller::build_slug_map(&config, &config.sync_root())["Existing"],
+            crate::poller::build_slug_map(&config, &config.sync_root()).unwrap()["Existing"],
             before_slug
         );
     }

@@ -59,6 +59,133 @@ fn heartbeat() -> Value {
     })
 }
 
+#[test]
+fn health_freezes_the_wire_shape_clock_boundaries_and_state_precedence() {
+    let beat = heartbeat();
+    let at = chrono::DateTime::parse_from_rfc3339(beat["heartbeat_at"].as_str().unwrap()).unwrap();
+    let check = |data: &Value, age, paused, rename, state: &str, reasons: &[&str]| {
+        let now = at + chrono::Duration::seconds(age);
+        assert_eq!(
+            health(Ok(data), Some(paused), Some(rename), now),
+            json!({"version":1, "state":state, "heartbeat_age_seconds":age, "reasons":reasons})
+        );
+    };
+    for age in [-180, 0, 180] {
+        check(&beat, age, false, false, "running", &[]);
+    }
+    check(
+        &beat,
+        -181,
+        false,
+        false,
+        "indeterminate",
+        &["heartbeat_future"],
+    );
+    check(&beat, 181, false, false, "stale", &["heartbeat_stale"]);
+    check(&beat, 0, false, true, "blocked", &["rename_pending"]);
+    let mut storage = beat.clone();
+    storage["last_cycle_summary"] = json!({"causes":{"message_storage_failed": 1}});
+    check(
+        &storage,
+        0,
+        false,
+        false,
+        "blocked",
+        &["message_storage_failed"],
+    );
+    check(
+        &storage,
+        181,
+        false,
+        false,
+        "stale",
+        &["heartbeat_stale", "message_storage_failed"],
+    );
+    storage["last_cycle_summary"]["causes"]["message_storage_failed"] = json!(0);
+    check(&storage, 0, false, false, "running", &[]);
+    storage["last_cycle_summary"]["causes"]["message_storage_failed"] = json!("fixture-invalid");
+    check(
+        &storage,
+        0,
+        false,
+        false,
+        "indeterminate",
+        &["heartbeat_invalid"],
+    );
+    check(&beat, 0, true, false, "transitioning", &["pause_mismatch"]);
+    let mut data = beat.clone();
+    data["state"] = json!("paused");
+    check(&data, 0, false, false, "transitioning", &["pause_mismatch"]);
+    check(&data, 0, true, false, "paused", &["paused"]);
+    data["sync_root_writable"] = json!(false);
+    check(
+        &data,
+        0,
+        true,
+        false,
+        "blocked",
+        &["storage_unwritable", "paused"],
+    );
+    check(
+        &data,
+        181,
+        false,
+        true,
+        "stale",
+        &[
+            "heartbeat_stale",
+            "rename_pending",
+            "storage_unwritable",
+            "pause_mismatch",
+        ],
+    );
+    check(
+        &data,
+        -181,
+        true,
+        true,
+        "indeterminate",
+        &[
+            "heartbeat_future",
+            "rename_pending",
+            "storage_unwritable",
+            "paused",
+        ],
+    );
+    for (field, invalid) in [
+        ("state", json!("fixture-invalid")),
+        ("sync_root_writable", json!("fixture-invalid")),
+        ("last_cycle_summary", json!({"causes": []})),
+    ] {
+        let mut broken = beat.clone();
+        broken[field] = invalid;
+        check(
+            &broken,
+            181,
+            false,
+            false,
+            "indeterminate",
+            &["heartbeat_invalid", "heartbeat_stale"],
+        );
+    }
+    for value in [
+        json!({}),
+        json!([]),
+        json!({"state":"running","heartbeat_at":"invalid"}),
+        json!({"state":"running","heartbeat_at":12}),
+    ] {
+        assert_eq!(
+            health(Ok(&value), Some(false), Some(false), at),
+            json!({"version":1,"state":"indeterminate","heartbeat_age_seconds":null,"reasons":["heartbeat_invalid"]}),
+        );
+    }
+    assert_eq!(
+        health(Err(HealthReason::HeartbeatMissing), None, Some(true), at),
+        json!({"version":1,"state":"indeterminate","heartbeat_age_seconds":null,
+            "reasons":["heartbeat_missing", "flags_unreadable", "rename_pending"]}),
+    );
+}
+
 const PLIST: &str = "/Users/me/Library/LaunchAgents/test.agent-kakao-relay.plist";
 
 fn service(launchd: Launchd, plist: Plist) -> Service {

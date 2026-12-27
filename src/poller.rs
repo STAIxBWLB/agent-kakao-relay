@@ -12,7 +12,7 @@ use crate::config::{ChatConfig, Config};
 use crate::cycle_record::{self, CycleEntry, CycleKind, CycleOutcome, CycleSummary};
 use crate::files::{self, RoomFileUi};
 use crate::kakao::{self, KakaoClient, RawMessage};
-use crate::state::{self, RoomCycleCount, RoomsFailing, RuntimeInfo};
+use crate::state::{self, ManualState, RoomCycleCount, RoomsFailing, RuntimeInfo};
 
 pub(crate) mod filing;
 
@@ -504,6 +504,16 @@ fn poll_once_with_guard(
     runtime.collection_error = None;
     let files_enabled = config.files.enabled && rooms.iter().any(|c| c.enabled && c.files_allowed);
     let files_requested = files_enabled && config.files_download_dir().is_some() && !ui_disabled();
+
+    // Do not touch the chat UI while the folder assignments are unknown.
+    let published = match crate::rooms::read_rooms_file(&sync_root) {
+        Ok(file) => file,
+        Err(error) => {
+            block_collection(&mut report, runtime, state_dir, error);
+            return report;
+        }
+    };
+
     let mut files_on = files_requested;
     // Whether the close path can close a room window: only the driver
     // backend (or a test's file UI) can.
@@ -591,14 +601,26 @@ fn poll_once_with_guard(
         note_unblocked(state_dir, runtime);
         return report;
     }
-    let (ambiguous, scan) = ambiguity_marks(config, client, state_dir);
-    if let Some(scan) = &scan {
-        if let Err(err) = crate::rooms::refresh_activity(&sync_root, config, scan) {
+    let (ambiguous, scan) = ambiguity_marks(config, client, state_dir, published.as_ref());
+    // Recheck after the UI wait. Use the same snapshot for both activity
+    // and filing, and do not derive fresh assignments if it disappeared.
+    let latest = match crate::rooms::read_rooms_file(&sync_root) {
+        Ok(None) if published.is_some() => {
+            block_collection(&mut report, runtime, state_dir, "Cannot load rooms/rooms.json after scanning. Restore the registry before retrying.".into());
+            return report;
+        }
+        Ok(file) => file,
+        Err(error) => {
+            block_collection(&mut report, runtime, state_dir, error);
+            return report;
+        }
+    };
+    let slug_map = assigned_slugs(config, latest.as_ref());
+    if let (Some(scan), Some(file)) = (&scan, latest) {
+        if let Err(err) = crate::rooms::refresh_activity(&sync_root, config, scan, file) {
             state::log_line(state_dir, &format!("cannot refresh room activity: {err}"));
         }
     }
-
-    let slug_map = build_slug_map(config, &sync_root);
 
     let mut rooms_failing = RoomsFailing::load(state_dir);
     // Daily mode retries a blocked run the same day: one cycle per KST date.
@@ -1526,6 +1548,7 @@ fn ambiguity_marks(
     config: &Config,
     client: &KakaoClient,
     state_dir: &Path,
+    published: Option<&crate::rooms::RoomsFile>,
 ) -> (
     std::collections::HashSet<String>,
     Option<crate::rooms::JoinedScan>,
@@ -1569,7 +1592,6 @@ fn ambiguity_marks(
             (marks, Some(scan))
         }
         Err(err) => {
-            let published = crate::rooms::read_rooms_file(&config.sync_root());
             let marks: std::collections::HashSet<String> = published
                 .iter()
                 .flat_map(|file| &file.rooms)
@@ -1944,10 +1966,23 @@ fn occurrence_counts(messages: &[RawMessage]) -> Vec<u32> {
 /// name -> slug for every managed room. Slugs published in rooms.json win
 /// (so envelope `room_slug` matches the bus contract); remaining config
 /// rooms get deterministic slugs that avoid collisions with those.
-pub(crate) fn build_slug_map(config: &Config, sync_root: &Path) -> HashMap<String, String> {
+pub(crate) fn build_slug_map(
+    config: &Config,
+    sync_root: &Path,
+) -> Result<HashMap<String, String>, String> {
+    Ok(assigned_slugs(
+        config,
+        crate::rooms::read_rooms_file(sync_root)?.as_ref(),
+    ))
+}
+
+fn assigned_slugs(
+    config: &Config,
+    published: Option<&crate::rooms::RoomsFile>,
+) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut taken = std::collections::HashSet::new();
-    if let Some(file) = crate::rooms::read_rooms_file(sync_root) {
+    if let Some(file) = published {
         for room in &file.rooms {
             map.insert(room.name.clone(), room.slug.clone());
             taken.insert(room.slug.clone());
@@ -2089,25 +2124,11 @@ pub fn run_loop(
         // schedule check: pause stops the schedule and sending, not an
         // operator asking for messages now, and a manual run never claims or
         // releases the daily run.
-        let pending = runtime.write().unwrap().pending_manual.take();
-        if let Some(names) = pending {
-            mark_cycle_started(&config, &runtime, "manual");
-            match select_rooms(&config, &names).and_then(|rooms| {
-                KakaoClient::resolve(&config)
-                    .map(|client| (rooms, client))
-                    .map_err(|err| err.to_string())
-            }) {
-                Ok((rooms, client)) => {
-                    run_manual_cycle(&config, &rooms, &client, &state_dir, &runtime);
-                }
-                Err(err) => {
-                    mark_cycle_finished(&runtime);
-                    let msg = format!("manual collection not started: {err}");
-                    state::log_line(&state_dir, &msg);
-                    runtime.write().unwrap().push_error(msg);
-                }
-            }
-        }
+        run_pending_manual(&config, &state_dir, &runtime, |rooms| {
+            let client = KakaoClient::resolve(&config).map_err(|err| err.to_string())?;
+            run_manual_cycle(&config, rooms, &client, &state_dir, &runtime);
+            Ok(())
+        });
 
         let now = state::now_kst();
         let elapsed = last_legacy_cycle.map(|last| last.elapsed());
@@ -2238,6 +2259,52 @@ pub fn run_loop(
     }
 }
 
+fn take_pending_manual(rt: &mut RuntimeInfo) -> Option<Vec<String>> {
+    let names = rt.pending_manual.take()?;
+    begin_cycle(rt, "manual");
+    if let Some(op) = rt.manual_active.as_mut() {
+        op.state = ManualState::Running;
+    }
+    Some(names)
+}
+
+fn run_pending_manual(
+    config: &Config,
+    state_dir: &Path,
+    runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
+    collect: impl FnOnce(&[&ChatConfig]) -> Result<(), String>,
+) {
+    // Never expose an idle gap between consuming the queue and resolving.
+    let Some(names) = take_pending_manual(&mut runtime.write().unwrap()) else {
+        return;
+    };
+    let result = select_rooms(config, &names).and_then(|rooms| collect(&rooms));
+    let mut rt = runtime.write().unwrap();
+    // A cycle that started already published its own outcome. A newer
+    // request may even be queued. Only settle an unfinished start here.
+    if rt
+        .manual_active
+        .as_ref()
+        .is_none_or(|op| op.state != ManualState::Running)
+    {
+        return;
+    }
+    let err = result.err().unwrap_or_else(|| {
+        "No manual cycle started. Check collector availability and storage access.".into()
+    });
+    let msg = format!("manual collection not started: {err}");
+    rt.cycle_in_progress = false;
+    rt.last_cycle_finished = Some(state::now_kst_string());
+    if let Some(mut op) = rt.manual_active.take() {
+        op.state = ManualState::FailedToStart;
+        op.error = Some(err);
+        rt.last_manual = Some(op);
+    }
+    rt.push_error(msg.clone());
+    drop(rt);
+    state::log_line(state_dir, &msg);
+}
+
 /// One manual cycle over `rooms`: pause is ignored, the daily claim is never
 /// touched, and the send queue is left to the scheduled path.
 pub fn run_manual_cycle(
@@ -2303,7 +2370,16 @@ fn run_cycle(
         &mut cycle_runtime,
         honor_pause,
         // Fill the dashboard table room by room instead of only at the end.
-        &mut |count| runtime.write().unwrap().room_counts.push(count.clone()),
+        &mut |count| {
+            let mut rt = runtime.write().unwrap();
+            rt.room_counts.push(count.clone());
+            if manual {
+                if let Some(op) = rt.manual_active.as_mut() {
+                    op.attempted += 1;
+                    op.failed += usize::from(count.error.is_some());
+                }
+            }
+        },
     );
     // Every envelope and manifest line of the cycle is on disk; the send
     // queue has not run yet.
@@ -2375,18 +2451,42 @@ fn publish_cycle_record(
         new_messages: report.new_messages,
         files_captured: report.files_captured,
     };
+    // Even a block before the first room has a cycle ID. The last collecting
+    // summary may still belong to an unrelated run.
+    if manual {
+        if let Some(mut op) = runtime.manual_active.take() {
+            op.cycle_id = Some(entry.cycle_id.clone());
+            op.attempted = report.rooms.len();
+            op.failed = rooms_failed;
+            op.state = if report.collection_blocked {
+                // A state failure stops before the probe updates driver detail.
+                op.error = runtime
+                    .collection_error
+                    .clone()
+                    .or_else(|| runtime.kakao_detail.clone());
+                ManualState::Blocked
+            } else if op.failed > 0 || op.attempted != op.selected || report.paused {
+                op.error = report.rooms.iter().find_map(|room| room.error.clone());
+                ManualState::Partial
+            } else {
+                ManualState::Completed
+            };
+            runtime.last_manual = Some(op);
+        }
+    }
+    let rooms_truncated = report.rooms.iter().filter(|room| room.truncated).count();
     // A cycle that attempted no room says nothing about the rooms: the
     // summary stays the last collecting cycle's.
     if !report.rooms.is_empty() {
         runtime.last_cycle_summary = Some(CycleSummary::new(
             &entry,
-            report.rooms.iter().filter(|room| room.truncated).count(),
+            rooms_truncated,
             report.causes.clone(),
             report.files_deferred.clone(),
         ));
     }
     if !manual {
-        if let Err(err) = cycle_record::record_night(state_dir, &entry) {
+        if let Err(err) = cycle_record::record_night(state_dir, &entry, rooms_truncated) {
             state::log_line(
                 state_dir,
                 &format!("cannot add the cycle to the night history: {err}; the collection itself is unaffected; make sure the relay's state directory is readable, writable and has free space"),
@@ -2415,11 +2515,15 @@ fn mark_cycle_started(
 ) {
     let sync_root_writable = state::sync_root_writable(&config.sync_root());
     let mut rt = runtime.write().unwrap();
+    begin_cycle(&mut rt, kind);
+    rt.sync_root_writable = Some(sync_root_writable);
+}
+
+fn begin_cycle(rt: &mut RuntimeInfo, kind: &'static str) {
     rt.last_cycle_started = Some(state::now_kst_string());
     rt.last_cycle_finished = None;
     rt.cycle_in_progress = true;
     rt.cycle_kind = Some(kind);
-    rt.sync_root_writable = Some(sync_root_writable);
 }
 
 fn mark_cycle_finished(runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>) {
@@ -2433,12 +2537,12 @@ fn refresh_runtime_now(
     state_dir: &Path,
     runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
 ) {
-    let mut candidate = runtime.read().unwrap().clone();
-    refresh_schedule_runtime(config, state_dir, &mut candidate);
+    // Update only the schedule. Replacing an earlier read snapshot can
+    // discard a manual request accepted while refreshing the daily claim.
     let snapshot = {
         let mut shared = runtime.write().unwrap();
-        *shared = candidate.clone();
-        candidate
+        refresh_schedule_runtime(config, state_dir, &mut shared);
+        shared.clone()
     };
     if let Err(err) = state::write_heartbeat(config, state_dir, &snapshot) {
         state::log_line(state_dir, &format!("cannot write heartbeat: {err}"));
@@ -2517,7 +2621,7 @@ fn heartbeat_once(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::TimeZone;
 
@@ -2763,7 +2867,7 @@ mod tests {
         assert_eq!(file_message.attachment_names, ["회의자료_초안.pdf"]);
         let envelope = kakao::build_envelope(
             CHAT,
-            &build_slug_map(&config, &bus)[CHAT],
+            &build_slug_map(&config, &bus).unwrap()[CHAT],
             file_message,
             &state::now_kst(),
             1,
@@ -3351,6 +3455,97 @@ esac
     }
 
     #[test]
+    fn unreadable_registry_blocks_filing_until_reverse_assignments_are_restored() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (config, client, driver) = native_rig(dir, &["Lab One", "Lab-One"]);
+        let bus = config.sync_root();
+        let path = bus.join("rooms/rooms.json");
+        let settings = dir.join("config.yaml");
+        config.save(&settings).unwrap();
+        let before = fs::read(&settings).unwrap();
+        let valid = serde_json::to_vec(&serde_json::json!({"updated_at":"x","rooms":[
+            {"name":"Lab-One","slug":"lab-one","managed":true,"send_allowed":false,"priority":"medium"},
+            {"name":"Lab One","slug":"lab-one-old","managed":true,"send_allowed":false,"priority":"medium"}
+        ]})).unwrap();
+        fs::write(&path, &valid).unwrap();
+        let original = build_slug_map(&config, &bus).unwrap();
+        assert_eq!(original["Lab-One"], "lab-one");
+        assert_eq!(original["Lab One"], "lab-one-old");
+        let check_blocked = || {
+            let report = native_cycle(dir, &config, &client, &[]);
+            assert!(report.collection_blocked && report.rooms.is_empty());
+            assert!(build_slug_map(&config, &bus)
+                .unwrap_err()
+                .contains("rooms/rooms.json"));
+            assert!(!driver.with_extension("args").exists());
+            assert_eq!(fs::read_dir(bus.join("messages")).unwrap().count(), 0);
+            assert_eq!(fs::read(&settings).unwrap(), before);
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_err() {
+            check_blocked();
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), valid);
+        // A non-file also fails for privileged test runners.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        check_blocked();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"{").unwrap();
+        check_blocked();
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::write(&path, valid).unwrap();
+        let reloaded = Config::load(&settings).unwrap();
+        let report = native_cycle(dir, &reloaded, &client, &[]);
+        assert!(!report.collection_blocked && report.new_messages > 0);
+        assert_eq!(build_slug_map(&reloaded, &bus).unwrap(), original);
+        for slug in original.values() {
+            assert!(bus.join("messages").join(slug).is_dir());
+        }
+    }
+
+    #[test]
+    fn a_registry_change_during_the_window_guard_cannot_redirect_a_read() {
+        for missing in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let (config, client, driver) = native_rig(dir, &["Lab One"]);
+            let bus = config.sync_root();
+            let path = bus.join("rooms/rooms.json");
+            crate::rooms::write_rooms_file(&bus, &crate::rooms::rooms_file(vec![], 0, 0)).unwrap();
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut RuntimeInfo::default(),
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                |_| {
+                    if missing {
+                        std::fs::remove_file(&path).unwrap()
+                    } else {
+                        std::fs::write(&path, b"{").unwrap()
+                    }
+                    Ok(false)
+                },
+                false,
+                &mut |_| {},
+                Some(Box::new(OneFileUi {
+                    downloads: dir.to_path_buf(),
+                })),
+            );
+            assert!(report.collection_blocked && report.rooms.is_empty());
+            assert!(opens_and_reads(&driver).is_empty());
+            assert_eq!(std::fs::read(&path).ok(), (!missing).then(|| b"{".to_vec()));
+        }
+    }
+
+    #[test]
     fn published_invalid_slug_falls_back_in_the_envelope_slug_map() {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
@@ -3365,7 +3560,7 @@ esac
             "updated_at": "x", "rooms": [{"name": "Work", "slug": "../../outside", "managed": true, "send_allowed": false, "priority": "medium"}]
         })).unwrap();
         crate::atomic_file::write_atomic(&temp.path().join("rooms/rooms.json"), &raw).unwrap();
-        let map = build_slug_map(&config, temp.path());
+        let map = build_slug_map(&config, temp.path()).unwrap();
         assert_eq!(map["Work"], "work");
         assert!(temp
             .path()
@@ -3736,7 +3931,7 @@ esac
             ),
         )
         .unwrap();
-        let slugs = build_slug_map(&config, &config.sync_root());
+        let slugs = build_slug_map(&config, &config.sync_root()).unwrap();
         let room_dir = |room: &str| config.sync_root().join("messages").join(&slugs[room]);
         std::fs::create_dir_all(room_dir(BUDDY)).unwrap();
         let blocked_day = room_dir(BUDDY).join("2026-09-02");
@@ -4712,7 +4907,7 @@ esac
         let dir = tmp.path();
         let (config, client, _driver) = native_rig(dir, &[BUDDY]);
         let mut runtime = RuntimeInfo::default();
-        let manual = december_cycle(dir, &config, &client, &mut runtime, 1, "manual", false);
+        let mut manual = december_cycle(dir, &config, &client, &mut runtime, 1, "manual", false);
         assert!(manual.new_messages > 0);
         assert!(cycle_record::nights(dir).unwrap().is_empty());
         let summary = runtime.last_cycle_summary.as_ref().unwrap();
@@ -4723,7 +4918,18 @@ esac
             "the heartbeat keeps its shape"
         );
         december_cycle(dir, &config, &client, &mut runtime, 1, "scheduled", false);
-        assert_eq!(cycle_record::nights(dir).unwrap().len(), 1);
+        let history = cycle_record::nights(dir).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].peak_rooms_truncated, Some(0));
+        manual.rooms[0].truncated = true;
+        publish_cycle_record(&config, dir, &mut runtime, true, &manual);
+        assert_eq!(cycle_record::nights(dir).unwrap(), history);
+        publish_cycle_record(&config, dir, &mut runtime, false, &manual);
+        assert_eq!(
+            cycle_record::nights(dir).unwrap()[0].peak_rooms_truncated,
+            Some(1)
+        );
+        assert_eq!(runtime.last_cycle_summary.unwrap().rooms_truncated, 1);
     }
 
     /// Scheduled failures only, a blocked night left out, one log line
@@ -4735,7 +4941,7 @@ esac
         let (config, client, driver) = native_rig(dir, &[BUDDY, PAL]);
         set_open_reply(&driver, BUDDY, Some(REFUSED));
         let mut runtime = RuntimeInfo::default();
-        let slug = build_slug_map(&config, &config.sync_root())[BUDDY].clone();
+        let slug = build_slug_map(&config, &config.sync_root()).unwrap()[BUDDY].clone();
         let nights = || RoomsFailing::load(dir).rooms[&slug].nights;
 
         december_cycle(dir, &config, &client, &mut runtime, 1, "scheduled", false);
@@ -4803,7 +5009,10 @@ esac
         config.chats[0].enabled = true;
         let report = cycle(&config, 3);
         assert_eq!((report.rooms.len(), report.new_messages), (2, 0));
-        assert_eq!(build_slug_map(&config, &config.sync_root()), slugs);
+        assert_eq!(
+            build_slug_map(&config, &config.sync_root()).unwrap(),
+            slugs.unwrap()
+        );
     }
 
     /// An unreadable manifest defers every room's files pass; it is one
@@ -4858,6 +5067,184 @@ esac
         assert!(state::is_daily_claimed(dir, today));
         assert!(!should_unclaim_interrupted_daily(&config, &report, dir));
         assert_eq!(runtime.last_error, None);
+    }
+
+    #[test]
+    fn manual_start_failure_keeps_its_id_across_schedule_refresh_and_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, _client, _driver) = native_rig(dir, &["A"]);
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+        assert!(runtime
+            .write()
+            .unwrap()
+            .queue_manual("first".into(), vec!["A".into()]));
+        refresh_runtime_now(&config, dir, &runtime);
+        run_pending_manual(&config, dir, &runtime, |_| {
+            let mut rt = runtime.write().unwrap();
+            assert!(rt.cycle_in_progress && rt.pending_manual.is_none());
+            assert_eq!(
+                rt.manual_active.as_ref().unwrap().state,
+                ManualState::Running
+            );
+            assert!(!rt.queue_manual("second".into(), vec!["A".into()]));
+            Err("driver missing".into())
+        });
+        assert!(!cycle_record::record_path(&config.sync_root()).exists());
+        {
+            let mut rt = runtime.write().unwrap();
+            assert!(!rt.cycle_in_progress && rt.manual_active.is_none());
+            rt.push_error("unrelated".into());
+            let scheduled = CycleReport {
+                rooms: vec![RoomCycleCount::default()],
+                ..Default::default()
+            };
+            publish_cycle_record(&config, dir, &mut rt, false, &scheduled);
+            let op = rt.last_manual.as_ref().unwrap();
+            assert_eq!(op.id, "first");
+            assert_eq!(op.state, ManualState::FailedToStart);
+            assert_eq!((op.selected, op.attempted, op.failed), (1, 0, 0));
+            assert_eq!(op.error.as_deref(), Some("driver missing"));
+            assert!(op.cycle_id.is_none());
+            assert!(rt.queue_manual("third".into(), vec!["removed".into()]));
+            assert_eq!(rt.last_manual.as_ref().unwrap().id, "first");
+        }
+        run_pending_manual(&config, dir, &runtime, |_| panic!("selection must fail"));
+        let rt = runtime.read().unwrap();
+        let op = rt.last_manual.as_ref().unwrap();
+        assert_eq!(op.id, "third");
+        assert_eq!(op.state, ManualState::FailedToStart);
+        assert_eq!(op.attempted, 0);
+    }
+
+    #[test]
+    fn manual_start_requires_a_cycle_outcome_and_never_consumes_the_next_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, _, _) = native_rig(dir, &["A"]);
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+        let queue = |id: &str| {
+            assert!(runtime
+                .write()
+                .unwrap()
+                .queue_manual(id.into(), vec!["A".into()]))
+        };
+        queue("no-cycle");
+        run_pending_manual(&config, dir, &runtime, |_| Ok(()));
+        assert_eq!(
+            runtime.read().unwrap().last_manual.as_ref().unwrap().state,
+            ManualState::FailedToStart
+        );
+        queue("finished");
+        run_pending_manual(&config, dir, &runtime, |_| {
+            let report = CycleReport {
+                rooms: vec![RoomCycleCount::default()],
+                ..Default::default()
+            };
+            publish_cycle_record(&config, dir, &mut runtime.write().unwrap(), true, &report);
+            mark_cycle_finished(&runtime);
+            queue("next");
+            Ok(())
+        });
+        let rt = runtime.read().unwrap();
+        assert_eq!(
+            rt.last_manual.as_ref().unwrap().state,
+            ManualState::Completed
+        );
+        assert_eq!(rt.manual_active.as_ref().unwrap().id, "next");
+    }
+
+    #[test]
+    fn manual_block_reports_the_current_dedupe_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[BUDDY]);
+        std::fs::create_dir(dir.join("dedupe.json")).unwrap();
+        let mut rt = RuntimeInfo {
+            kakao_detail: Some("previous driver block".into()),
+            ..Default::default()
+        };
+        assert!(rt.queue_manual("blocked".into(), vec![BUDDY.into()]));
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(rt));
+        run_pending_manual(&config, dir, &runtime, |rooms| {
+            run_manual_cycle(&config, rooms, &client, dir, &runtime);
+            Ok(())
+        });
+        let rt = runtime.read().unwrap();
+        let op = rt.last_manual.as_ref().unwrap();
+        assert_eq!(op.state, ManualState::Blocked);
+        assert!(rt.manual_active.is_none() && !rt.cycle_in_progress);
+        assert!(driver_args(&driver).is_empty());
+        assert!(rt
+            .collection_error
+            .as_deref()
+            .unwrap()
+            .contains("dedupe.json"));
+        assert_eq!(op.error, rt.collection_error);
+    }
+
+    #[test]
+    fn manual_collection_lock_refusal_ends_the_operation_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[BUDDY]);
+        let _held = state::collection_lock(dir).unwrap();
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+        assert!(runtime
+            .write()
+            .unwrap()
+            .queue_manual("busy".into(), vec![BUDDY.into()]));
+        run_pending_manual(&config, dir, &runtime, |rooms| {
+            run_manual_cycle(&config, rooms, &client, dir, &runtime);
+            Ok(())
+        });
+        let rt = runtime.read().unwrap();
+        let op = rt.last_manual.as_ref().unwrap();
+        assert_eq!(op.id, "busy");
+        assert_eq!(op.state, ManualState::FailedToStart);
+        assert!(rt.manual_active.is_none() && !rt.cycle_in_progress);
+        assert!(op.cycle_id.is_none() && !cycle_record::record_path(&config.sync_root()).exists());
+        assert!(driver_args(&driver).is_empty());
+    }
+
+    #[test]
+    fn manual_result_links_the_actual_cycle_even_when_blocked_before_any_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, _client, _driver) = native_rig(dir, &["A", "B"]);
+        let mut rt = RuntimeInfo::default();
+        for (outcome, attempted, failed) in [
+            (ManualState::Completed, 2, 0),
+            (ManualState::Partial, 2, 1),
+            (ManualState::Blocked, 0, 0),
+        ] {
+            let id = format!("{outcome:?}");
+            assert!(rt.queue_manual(id.clone(), vec!["A".into(), "B".into()]));
+            take_pending_manual(&mut rt).unwrap();
+            let mut report = CycleReport::default();
+            if outcome == ManualState::Blocked {
+                block_collection(&mut report, &mut rt, dir, "driver locked".into());
+            } else {
+                report.rooms = vec![RoomCycleCount::default(); attempted];
+                if failed > 0 {
+                    report.rooms[0].error = Some("read failed".into());
+                }
+            }
+            publish_cycle_record(&config, dir, &mut rt, true, &report);
+            rt.cycle_in_progress = false;
+            assert!(rt.manual_active.is_none());
+            let op = rt.last_manual.as_ref().unwrap();
+            assert_eq!(op.id, id);
+            assert_eq!(op.state, outcome);
+            if outcome == ManualState::Blocked {
+                assert_eq!(op.error.as_deref(), Some("driver locked"));
+            }
+            assert_eq!(
+                (op.selected, op.attempted, op.failed),
+                (2, attempted, failed)
+            );
+            assert_eq!(op.cycle_id, Some(cycle_record(&config).last_ended.cycle_id));
+        }
     }
 
     /// Only a cycle that started is recorded: the bookkeeping `run_loop` does
@@ -4975,7 +5362,10 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let config = Config {
-            send: crate::config::SendConfig { enabled: true },
+            send: crate::config::SendConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut runtime = RuntimeInfo {
@@ -5007,7 +5397,10 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let config = Config {
-            send: crate::config::SendConfig { enabled: true },
+            send: crate::config::SendConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut runtime = RuntimeInfo::default();
@@ -5113,7 +5506,10 @@ esac
         assert_eq!(runtime.errors.len(), 1);
 
         let sending = Config {
-            send: crate::config::SendConfig { enabled: true },
+            send: crate::config::SendConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(!send_queue_due(&sending, &runtime, false, false, None));
@@ -5147,7 +5543,10 @@ esac
         let dir = tmp.path();
         let path = dir.join("config.yaml");
         let sending = Config {
-            send: crate::config::SendConfig { enabled: true },
+            send: crate::config::SendConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let kakao = "KakaoTalk blocked: login form";
@@ -5400,7 +5799,7 @@ esac
 
     /// One cycle over `BUDDY` with a `DialogUi`: its calls, the room's counts
     /// and the runtime.
-    fn dialog_cycle(
+    pub(crate) fn dialog_cycle(
         dir: &Path,
         config: &Config,
         client: &KakaoClient,
@@ -5434,7 +5833,10 @@ esac
     }
 
     /// `native_rig` over `rooms` with files on, saving into `dir/downloads`.
-    fn dialog_rig(dir: &Path, rooms: &[&str]) -> (Config, KakaoClient, std::path::PathBuf) {
+    pub(crate) fn dialog_rig(
+        dir: &Path,
+        rooms: &[&str],
+    ) -> (Config, KakaoClient, std::path::PathBuf) {
         let (mut config, client, _) = native_rig(dir, rooms);
         let downloads = dir.join("downloads");
         std::fs::create_dir_all(&downloads).unwrap();
@@ -5849,7 +6251,7 @@ esac
         let room_dir = config
             .sync_root()
             .join("messages")
-            .join(&build_slug_map(config, &config.sync_root())[RETRY_ROOM]);
+            .join(&build_slug_map(config, &config.sync_root()).unwrap()[RETRY_ROOM]);
         std::fs::create_dir_all(&room_dir).unwrap();
         let blocked = room_dir.join(day);
         std::fs::write(&blocked, b"").unwrap();
@@ -6085,7 +6487,7 @@ esac
         let root = config.sync_root();
         let day = root
             .join("messages")
-            .join(&build_slug_map(&config, &root)[RETRY_ROOM])
+            .join(&build_slug_map(&config, &root).unwrap()[RETRY_ROOM])
             .join("2026-09-01");
         let path = std::fs::read_dir(day)
             .unwrap()
@@ -6134,7 +6536,7 @@ esac
         let root = config.sync_root();
         let room = root
             .join("messages")
-            .join(&build_slug_map(&config, &root)[RETRY_ROOM]);
+            .join(&build_slug_map(&config, &root).unwrap()[RETRY_ROOM]);
         let day = std::fs::read_dir(&room)
             .unwrap()
             .next()
@@ -6299,7 +6701,7 @@ esac
             let output = crate::native::extract_messages(&dump, 30);
             let envelope = kakao::build_envelope(
                 RETRY_ROOM,
-                &build_slug_map(&config, &config.sync_root())[RETRY_ROOM],
+                &build_slug_map(&config, &config.sync_root()).unwrap()[RETRY_ROOM],
                 &output.messages[1],
                 &state::now_kst(),
                 1,
@@ -6776,7 +7178,7 @@ esac
         show_rows(tmp.path(), &rows(1, 46, "09:00", "2026-09-02"));
         let room = retry_cycle(tmp.path(), &config, &client);
         assert_eq!((room.new, room.truncated), (45, true));
-        let slug = &build_slug_map(&config, &config.sync_root())[RETRY_ROOM];
+        let slug = &build_slug_map(&config, &config.sync_root()).unwrap()[RETRY_ROOM];
         assert_eq!(
             state::LastRead::load(tmp.path()).date_of(slug, RETRY_ROOM),
             Some(kst_today())
@@ -8468,7 +8870,7 @@ esac
         let read = crate::native::extract_messages(&dump, config.read_limit);
         kakao::build_envelope(
             LONG_ROOM,
-            &build_slug_map(config, &config.sync_root())[LONG_ROOM],
+            &build_slug_map(config, &config.sync_root()).unwrap()[LONG_ROOM],
             &read.messages[n],
             &state::now_kst(),
             1,

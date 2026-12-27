@@ -30,6 +30,67 @@ test('turning off a room preserves a previously saved send flag', () => {
   assert.deepEqual(state.snapshot().body.rooms[0], { name: 'A', managed: false, send_allowed: true, priority: 'medium' });
 });
 
+const filePayload = (allowed, overrides = {}) => ({
+  ...payload([room('A', { files_allowed: allowed }), room('B', { files_allowed: false })]),
+  files_enabled: true, files_download_dir_configured: true, ...overrides,
+});
+
+test('only an explicit file draft submits consent and unrelated settings never enable files', () => {
+  const state = new RoomState(); state.merge(filePayload(false));
+  assert.equal(state.snapshot().body.rooms.length, 0);
+  state.edit('B', 'priority', 'high');
+  state.edit('A', 'files_allowed', true);
+  assert.equal(state.fileControl(state.rows()[0]).saved, false);
+  assert.equal(state.snapshot().body.rooms[0].files_allowed, undefined);
+  assert.equal(state.snapshot().body.rooms[1].files_allowed, true);
+  assert.equal(state.stopSnapshot('A').body.rooms[0].files_allowed, undefined);
+  state.edit('A', 'managed', false); state.edit('A', 'managed', true);
+  assert.equal(state.rows()[0].files_allowed, false);
+  assert.equal(state.drafts.has('A'), false);
+  state.merge(filePayload(true)); state.edit('A', 'priority', 'low');
+  assert.equal(state.snapshot().body.rooms[1].files_allowed, undefined);
+  assert.equal(state.fileControl(state.rows()[0]).status, 'fileAvailable');
+  state.merge(filePayload(true, { files_download_dir_configured: false }));
+  assert.equal(state.fileControl(state.rows()[0]).status, 'fileNoDirectory');
+});
+
+test('file controls explain unavailable grants, and saved consent remains revocable', () => {
+  const { label } = require('../src/static/dashboard.js');
+  for (const [fields, settings, reason] of [
+    [{}, { files_enabled: false }, 'fileGlobalOff'],
+    [{ managed: false }, {}, 'fileEnableRoom'],
+    [{ ambiguous: true }, {}, 'fileAmbiguous'],
+    [{ configured: false }, {}, 'fileRegister'],
+    [{}, { registry_consistent: false }, 'fileRepair'],
+  ]) {
+    const state = new RoomState();
+    const data = allowed => filePayload(allowed, { ...settings, rooms: [room('A', { files_allowed: allowed, ...fields })] });
+    state.merge(data(false));
+    assert.deepEqual(state.fileControl(state.rows()[0]), { saved: false, disabled: true, status: reason });
+    assert.notEqual(label(reason), label('unknown'));
+    state.edit('A', 'files_allowed', true);
+    assert.equal(state.drafts.size, 0);
+    if (fields.configured === false || settings.registry_consistent === false) continue;
+    state.merge(data(true));
+    assert.deepEqual(state.fileControl(state.rows()[0]), { saved: true, disabled: false, status: reason });
+    state.edit('A', 'files_allowed', false);
+    assert.equal(state.snapshot().body.rooms[0].files_allowed, false);
+    state.discard();
+    assert.equal(state.rows()[0].files_allowed, true);
+  }
+});
+
+test('a pending grant can be cancelled while its save is in flight', () => {
+  const state = new RoomState(); state.merge(filePayload(false));
+  state.edit('A', 'files_allowed', true);
+  const sent = state.snapshot(); state.start('save', null);
+  state.edit('A', 'managed', false);
+  state.publish(filePayload(true, { revision: 'r2' }), sent); state.finish();
+  assert.equal(state.confirmed.get('A').files_allowed, true);
+  assert.equal(state.snapshot().body.rooms[0].files_allowed, false);
+  state.discard(); assert.equal(state.rows()[0].files_allowed, true);
+});
+
 test('only captured field versions are acknowledged, later edits stay dirty without false conflict', () => {
   const state = new RoomState(); state.merge(payload([room('A'), room('B')]));
   state.edit('A', 'priority', 'high'); state.edit('A', 'managed', false);
@@ -543,6 +604,45 @@ test('discard restores the saved permission in the rendered room rows', () => {
   get('discard-room-drafts').click();
   assert.equal(vm.runInContext('roomsData[0].send_allowed', page), true);
   assert.equal(vm.runInContext('roomState.drafts.size', page), 0);
+});
+
+test('the disabled file control has a keyboard-reachable saved state and reason for its room', () => {
+  const { page } = roomPage();
+  const data = filePayload(false, { files_enabled: false });
+  page.mergeRooms(data);
+  const node = () => ({ dataset: {}, setAttribute(name, value) { this[name] = value; } });
+  const input = node(), note = node();
+  const tr = { querySelector: selector => selector === "[data-k='files_allowed']" ? input : note };
+  page.renderFilePermission(tr, data.rooms[0], 0);
+  assert.equal(input.disabled, true);
+  assert.equal(input['aria-describedby'], note.id);
+  assert.equal(note.tabIndex, 0);
+  assert.match(note['aria-label'], /^A .*파일 다운로드 허용.*차단.*전체 다운로드 꺼짐/);
+});
+
+test('the Rooms page only posts explicit file changes to save, with refresh and discard restoring consent', async () => {
+  const { page, get } = roomPage();
+  const posts = [];
+  page.api = async () => filePayload(false);
+  page.apiPost = async (url, body) => {
+    posts.push({ url, body });
+    return filePayload(true, { revision: 'r2' });
+  };
+  await page.loadRooms();
+  vm.runInContext("roomState.edit('A', 'files_allowed', true)", page);
+  assert.equal(posts.length, 0);
+  await get('save-rooms').click();
+  assert.deepEqual(posts.map(post => post.url), ['/api/rooms/save']);
+  assert.equal(posts[0].body.rooms.length, 1);
+  assert.equal(posts[0].body.rooms[0].files_allowed, true);
+  assert.equal(posts[0].body.revision, 'r1');
+  assert.equal(vm.runInContext('roomState.drafts.size', page), 0);
+  vm.runInContext("roomState.edit('A', 'files_allowed', false); roomsData = roomState.rows()", page);
+  get('discard-room-drafts').click();
+  assert.equal(vm.runInContext('roomsData[0].files_allowed', page), true);
+  await page.loadRooms();
+  assert.equal(vm.runInContext('roomsData[0].files_allowed', page), false);
+  assert.equal(posts.length, 1);
 });
 
 async function renameRefusal(detail, action) {
