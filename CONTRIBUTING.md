@@ -82,3 +82,23 @@ Put into the list the names of your rooms and the people in them, your account n
 - Change `README.md` and `README.ko.md` together.
 - [REVIEW.md](REVIEW.md) lists what reviewers look for.
 - Contributions are accepted under the [MIT License](LICENSE).
+
+## Before publishing a build
+
+Run the source checks and prepare the license file in a new staging directory after building with the locked dependencies.
+
+```bash
+bash tests/driver-isolation.sh publication_
+stage=$(mktemp -d)
+python3 -I scripts/release_notices.py --output "$stage/DEPENDENCY_LICENSES.txt"
+```
+
+The tests compare documented defaults in both languages, reporting links, issue templates, vendored file hashes and the source inventory. The offline script collects the license and notice files from the locked Apple silicon dependency graph, including build dependencies. It rejects missing or unlisted declarations and checks additional required files for dependencies with multiple notices.
+
+A maintainer still needs to record the following decisions against the candidate before publication.
+
+- Inspect the actual executables, resources and linked libraries against [the inventory](THIRD_PARTY_NOTICES.md). Check redistribution rights, attribution and any modified files. Include the generated text, both project and vendored licenses, the inventory and the lockfile. Review new third-party code and artwork separately.
+- Check the product name, identifier, setup notice and screenshots in both languages. Use an independent project name, plain text references to the official app and no vendor artwork. Keep the affiliation disclaimer, account risk and uncertainty about personal archiving visible. Hold publication if naming or rights remain unresolved.
+- Complete the [private reporting check](SECURITY.md#private-reporting-check) and record only the result and date. Keep reports and identifying details private.
+
+For changes to message IDs, state or send recovery, run the [synthetic migration and rollback rehearsal](docs/migration.md) before considering a handoff.
