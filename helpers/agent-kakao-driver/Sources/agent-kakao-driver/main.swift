@@ -2215,7 +2215,7 @@ func commandSetupInfo() {
             activate(running)
             let app = appElement(running, timeout: nativeMessagingTimeout)
             info = waitForSetupInfo(waitFor: waitFor) {
-                setupWindowInfo(app: app, read: probeAttrs)
+                setupWindowInfo(app: app, read: strictAttrs)
             }
         } else {
             info.reason = .inspectionFailed
@@ -2226,14 +2226,14 @@ func commandSetupInfo() {
     emit(reply)
 }
 
+func strictAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
+    try? readAttrs(element, names, strict: true).get()
+}
+
 // MARK: - status
 
 func probeAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
-    guard let attrs = try? readAttrs(element, names, strict: true).get() else { return nil }
-    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
-        guard value is String else { return nil }
-    }
-    return attrs
+    strictAttrs(element, names).flatMap(validatedProbeAttributes)
 }
 
 /// Unlike the diagnostic snapshot, the probe must preserve read failures.

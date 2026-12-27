@@ -168,7 +168,8 @@ func refused(_ decision: InputDecision) -> Bool {
     // successful read may omit an optional value. A failed read returns nil.
     func inspect(
         windows: [String] = ["window"], children: [String] = ["label"],
-        value: String = "Chats", title: String? = nil, failure: String? = nil, absent: String? = nil
+        value: String = "Chats", title: String? = nil, failure: String? = nil, absent: String? = nil,
+        override: (key: String, value: AnyObject)? = nil
     ) -> SetupInfoReason {
         let nodes: [String: [String: AnyObject]] = [
             "app": ["AXWindows": windows as NSArray],
@@ -184,6 +185,9 @@ func refused(_ decision: InputDecision) -> Bool {
             if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
             var attrs = nodes[node] ?? [:]
             if node == "label" { attrs["AXTitle"] = title as NSString? }
+            if let override, let key = keys.first(where: { "\(node).\($0)" == override.key }) {
+                attrs[key] = override.value
+            }
             return attrs.filter { keys.contains($0.key) && "\(node).\($0.key)" != absent }
         }.reason
     }
@@ -208,6 +212,17 @@ func refused(_ decision: InputDecision) -> Bool {
         #expect(inspect(absent: key) == .chatsLabelNotFound)
     }
     #expect(inspect(title: "채팅", absent: "label.AXValue") == .ready)
+
+    // AX multi-attribute replies can contain CFNull in place of an omitted key.
+    #expect(inspect(title: "Chats", override: ("label.AXValue", kCFNull!)) == .ready)
+    #expect(inspect(value: "채팅", override: ("label.AXTitle", NSNull())) == .ready)
+    #expect(inspect(override: ("label.AXValue", NSNull())) == .chatsLabelNotFound)
+    #expect(inspect(override: ("window.AXTitle", NSNull())) == .noMainWindow)
+    #expect(inspect(override: ("window.AXChildren", NSNull())) == .chatsLabelNotFound)
+    #expect(inspect(title: "Chats", override: ("label.AXValue", NSNumber(value: 1))) == .inspectionFailed)
+    #expect(inspect(override: ("window.AXChildren", "wrong" as NSString)) == .inspectionFailed)
+    #expect(validatedProbeAttributes(["AXTitle": NSNull()]) == nil)
+
     #expect(inspect(windows: []) == .noMainWindow)
     #expect(inspect(windows: ["other"]) == .noMainWindow)
     #expect(inspect(children: []) == .chatsLabelNotFound)

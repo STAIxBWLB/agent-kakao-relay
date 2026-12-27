@@ -168,11 +168,28 @@ public func waitForSetupInfo(
     return info
 }
 
+/// The caller checks the element lists. Every other requested attribute
+/// must be a string when present.
+public func validatedProbeAttributes(_ attrs: [String: AnyObject]) -> [String: AnyObject]? {
+    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
+        guard value is String else { return nil }
+    }
+    return attrs
+}
+
 /// A failed read leaves the answer open unless another readable element
 /// establishes an exact match. Never combine observations across retries.
 public func setupWindowInfo<Element>(
-    app: Element, read: (Element, [String]) -> [String: AnyObject]?
+    app: Element, read strictRead: (Element, [String]) -> [String: AnyObject]?
 ) -> (reason: SetupInfoReason, language: String) {
+    func read(_ element: Element, _ keys: [String]) -> [String: AnyObject]? {
+        guard let attrs = strictRead(element, keys) else { return nil }
+        // AX multi-attribute reads can represent unsupported attributes as
+        // CFNull. Omit those slots before validating the remaining labels
+        // so a missing AXValue still allows the AXTitle fallback.
+        return validatedProbeAttributes(attrs.filter { !($0.value is NSNull) })
+    }
+
     let failed = (SetupInfoReason.inspectionFailed, "unknown")
     guard let windows: [Element] = elementList(read(app, ["AXWindows"]), key: "AXWindows") else { return failed }
     var incomplete = false
