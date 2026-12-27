@@ -795,10 +795,26 @@ pub fn canonical_time_key(raw: &str) -> String {
     }
 }
 
-/// SHA-256 hex of `chat|time_key|sender|text`. Exact minutes include
-/// the date. Legacy keys omit it so a moving estimate does not change
-/// the id. Photo counts and repeat ordinals belong to the time key.
+/// Keep the published input unless a pipe can shift the sender/text boundary.
 pub fn message_hash(chat: &str, time_key: &str, sender: &str, text: &str) -> String {
+    if !needs_framing(sender, text) {
+        return legacy_message_hash(chat, time_key, sender, text);
+    }
+    let mut hasher = Sha256::new();
+    // A leading 0xff cannot occur in the older UTF-8 input.
+    hasher.update([u8::MAX]);
+    for field in [chat, time_key, sender, text] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn needs_framing(sender: &str, text: &str) -> bool {
+    sender.contains('|') || text.contains('|')
+}
+
+pub(crate) fn legacy_message_hash(chat: &str, time_key: &str, sender: &str, text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(chat.as_bytes());
     hasher.update(b"|");
@@ -874,18 +890,17 @@ pub(crate) fn identity_time_key(raw: &RawMessage, sent: Option<&str>) -> String 
     }
 }
 
-pub(crate) fn identity_hash(
-    chat: &str,
-    raw: &RawMessage,
-    mut time: String,
-    occurrence: u32,
-) -> String {
+pub(crate) fn numbered_time(mut time: String, occurrence: u32) -> String {
     if occurrence > 1 {
         time.push_str(&format!("#{occurrence}"));
     }
+    time
+}
+
+pub(crate) fn identity_hash(chat: &str, raw: &RawMessage, time: String, occurrence: u32) -> String {
     message_hash(
         chat,
-        &time,
+        &numbered_time(time, occurrence),
         &normalize_hash_input(&raw.author),
         &normalize_hash_input(&raw.body),
     )
@@ -945,11 +960,12 @@ pub fn build_envelope(
 
 /// First 8 hex chars of the envelope hash, used in the envelope filename.
 pub fn hash8(envelope: &Envelope) -> &str {
-    envelope
-        .message
-        .id
-        .strip_prefix("sha256:")
-        .unwrap_or(&envelope.message.id)
+    id_prefix(&envelope.message.id)
+}
+
+pub(crate) fn id_prefix(id: &str) -> &str {
+    id.strip_prefix("sha256:")
+        .unwrap_or(id)
         .get(..8)
         .unwrap_or("00000000")
 }
@@ -1511,6 +1527,55 @@ mod tests {
         let back: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(back["message"]["text"].as_str().unwrap(), raw.body);
         assert_eq!(back["message"]["sender"], "소식봇");
+    }
+
+    #[test]
+    fn pipe_free_hashes_keep_the_published_encoding() {
+        for (minute, sender, text, expected) in [
+            (
+                "09:25",
+                "A",
+                "B",
+                "2eb212d1a76f11739677b25dee9dc5e1dab91f9d591729c8ffd731e5d31198d8",
+            ),
+            (
+                "2026-09-11T09:25",
+                "A",
+                "B",
+                "45c5fc18b1dc09296562f226b9ca745cd1968b135d1f79e00b42c79f4f72df91",
+            ),
+            (
+                "photo:2:09:25#2",
+                "A",
+                "",
+                "2d7fc61c00b1b9352a96f9cff4d91fd254bd019940918a7aa8855ef1cf2a2dc0",
+            ),
+            (
+                "09:25#2",
+                "열매",
+                "봄",
+                "0e1822f75ccc3e2a974c0e67aa11a1af0efe8934142bd189e9b8ce20d670721c",
+            ),
+        ] {
+            assert_eq!(message_hash("Orchard", minute, sender, text), expected);
+        }
+    }
+
+    #[test]
+    fn pipe_hashes_preserve_the_sender_boundary() {
+        let hash = |sender, text| message_hash("Orchard", "2026-09-11T09:25", sender, text);
+        assert_eq!(
+            hash("A|B", "C"),
+            "984299ecfd61fdda3834b7972e1dd5f51f1c262767637f9f182cf9042b45e752"
+        );
+        assert_eq!(
+            hash("A", "B|C"),
+            "3076f4b709a47904dbae9c05936bba68df68693f3ed181f7c14eb491cecc5e25"
+        );
+        assert_eq!(
+            hash("열매", "봄|밤"),
+            "6c8e6f63cd40c57b87598eac9f160a84d9c0f5ff413123d3ad68de0c1d094434"
+        );
     }
 
     #[test]
