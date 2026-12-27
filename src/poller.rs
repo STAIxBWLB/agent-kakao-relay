@@ -1782,6 +1782,15 @@ impl BlockBackoff {
     }
 }
 
+fn idle_probe(config: &Config, config_path: &Path, dir: &Path, driver: &Path) -> bool {
+    config.send.enabled
+        && kakao::idle_ready(driver, || {
+            crate::send_queue::has_pending_send(config, dir)
+                && config.check_disk(config_path).is_ok()
+                && !crate::send_queue::dispatch_held(dir)
+        })
+}
+
 /// A blocked manual attempt or yesterday's daily run can otherwise hold
 /// sends until the next scheduled collection. No runtime lock spans I/O.
 #[derive(Default)]
@@ -1808,7 +1817,7 @@ impl IdleRecovery {
             *self = Self::default();
             return;
         };
-        if state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if crate::send_queue::dispatch_held(dir) {
             return;
         }
         if self.retry.is_none() {
@@ -1819,7 +1828,7 @@ impl IdleRecovery {
             return;
         }
         self.retry = Some(now + self.backoff.next_delay());
-        if !probe() || state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if !probe() || crate::send_queue::dispatch_held(dir) {
             return;
         }
         let mut rt = runtime.write().unwrap();
@@ -2335,8 +2344,9 @@ pub fn run_loop(
                 let Ok(_workflow) = kakao::WORKFLOW.try_lock() else {
                     return false;
                 };
-                KakaoClient::resolve(&config)
-                    .is_ok_and(|client| kakao::passive_ready(client.driver()))
+                KakaoClient::resolve(&config).is_ok_and(|client| {
+                    idle_probe(&config, &config_path, &state_dir, client.driver())
+                })
             });
         } else {
             recovery = IdleRecovery::default();
@@ -3239,7 +3249,12 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
-  probe) cat "$0.probe" ;;
+  probe)
+    reply="$0.probe"
+    if [ "$2" = "--activate" ]; then reply="$0.activate"; fi
+    [ -f "$reply.pause" ] && : > "$(dirname "$0")/paused"
+    [ -f "$reply.rename" ] && : > "$(dirname "$0")/room-rename.json"
+    cat "$reply" ;;
   status)
     reply="$0.status"
     if [ -f "$reply" ]; then cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0; fi
@@ -5614,12 +5629,12 @@ esac
                 )
             };
             let calls = driver_args(&driver).len();
-            let probe = || kakao::passive_ready(&driver);
+            let probe = || kakao::idle_ready(&driver, || panic!("ordinary reply"));
             recovery.check(dir, &rt, now, || panic!("wait for backoff"));
             assert!(!due());
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":false}"#,
+                r#"{"ok":true,"ready":false,"background_empty":false}"#,
             )
             .unwrap();
             recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
@@ -5630,7 +5645,7 @@ esac
             });
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":true}"#,
+                r#"{"ok":true,"ready":true,"background_empty":false}"#,
             )
             .unwrap();
             state::set_paused(dir, true).unwrap();
@@ -5650,6 +5665,131 @@ esac
     }
 
     #[test]
+    fn idle_queue_activation_requires_a_pending_send_and_a_checked_empty_background() {
+        for case in [
+            "ready",
+            "empty",
+            "off",
+            "changed",
+            "paused",
+            "rename",
+            "legacy",
+            "unreadable",
+            "still-empty",
+            "pause-on-probe",
+            "rename-on-probe",
+            "pause-on-activation",
+            "rename-on-activation",
+            "invalid",
+            "not-allowed",
+            "done",
+            "in-flight",
+            "attachment",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, _, driver) = native_rig(dir, &["Fixture"]);
+            config.send.enabled = case != "off";
+            config.chats[0].send_allowed = case != "not-allowed";
+            let settings = dir.join("config.yaml");
+            config.save(&settings).unwrap();
+            let config = Config::load(&settings).unwrap();
+            if case == "changed" {
+                let mut changed = config.clone();
+                changed.send.enabled = false;
+                changed.save(&settings).unwrap();
+            }
+            let pending = config.sync_root().join("outbox/pending/example.json");
+            let request = match case {
+                "invalid" => "{}",
+                "attachment" => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample","attachment":{}}"#
+                }
+                _ => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample"}"#
+                }
+            };
+            if case == "done" {
+                std::fs::write(config.sync_root().join("outbox/done/example.json"), "{}").unwrap();
+            }
+            if case == "in-flight" {
+                std::fs::create_dir(dir.join("send-inflight")).unwrap();
+                std::fs::write(dir.join("send-inflight/example.json"), request).unwrap();
+            }
+            if case != "empty" {
+                std::fs::write(&pending, request).unwrap();
+                std::fs::File::open(&pending)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                    .unwrap();
+            }
+            let background = r#"{"ok":true,"ready":false,"background_empty":true}"#;
+            let ready = r#"{"ok":true,"ready":true,"background_empty":false}"#;
+            let reply = match case {
+                "legacy" => r#"{"ok":true,"ready":true}"#,
+                "unreadable" => r#"{"ok":true,"ready":false,"background_empty":false}"#,
+                _ => background,
+            };
+            std::fs::write(driver.with_extension("probe"), reply).unwrap();
+            std::fs::write(
+                driver.with_extension("activate"),
+                if case == "still-empty" {
+                    background
+                } else {
+                    ready
+                },
+            )
+            .unwrap();
+            match case {
+                "paused" => state::set_paused(dir, true).unwrap(),
+                "rename" => std::fs::write(dir.join(crate::room_rename::JOURNAL), "{}").unwrap(),
+                "pause-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.pause"), "").unwrap()
+                }
+                "rename-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.rename"), "").unwrap()
+                }
+                "pause-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.pause"), "").unwrap()
+                }
+                "rename-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.rename"), "").unwrap()
+                }
+                _ => {}
+            }
+            let rt = std::sync::RwLock::new(RuntimeInfo {
+                driver_block: Some("blocked".into()),
+                block_logged: Some("blocked".into()),
+                ..Default::default()
+            });
+            let mut recovery = IdleRecovery::default();
+            let now = std::time::Instant::now();
+            let probe = || idle_probe(&config, &settings, dir, &driver);
+            recovery.check(dir, &rt, now, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, || {
+                panic!("no duplicate activation")
+            });
+            let calls = driver_args(&driver);
+            match case {
+                "off" | "paused" | "rename" => assert!(calls.is_empty(), "{case}"),
+                "ready" | "still-empty" | "pause-on-activation" | "rename-on-activation" => {
+                    assert_eq!(calls, ["probe", "probe --activate"], "{case}")
+                }
+                _ => assert_eq!(calls, ["probe"], "{case}"),
+            }
+            assert_eq!(
+                rt.read().unwrap().block_logged.is_none(),
+                case == "ready",
+                "{case}"
+            );
+            if case != "empty" {
+                assert_eq!(std::fs::read_to_string(&pending).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
     fn idle_queue_rejects_unknown_replies_and_unrelated_blocks() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -5657,11 +5797,12 @@ esac
         for raw in [
             "",
             "{}",
-            r#"{"ok":false,"ready":true}"#,
-            r#"{"ok":true,"ready":"yes"}"#,
+            r#"{"ok":false,"ready":true,"background_empty":false}"#,
+            r#"{"ok":true,"ready":true,"background_empty":true}"#,
+            r#"{"ok":true,"ready":"yes","background_empty":false}"#,
         ] {
             std::fs::write(driver.with_extension("probe"), raw).unwrap();
-            assert!(!kakao::passive_ready(&driver));
+            assert!(!kakao::idle_ready(&driver, || panic!("invalid reply")));
         }
         let mut rt = RuntimeInfo::default();
         registry_blocked(
