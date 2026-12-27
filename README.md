@@ -105,19 +105,21 @@ The last command places the driver beside `target/release/agent-kakao-relay` so 
 
 Read [Risks](#risks) first. Use a new account or a Mac without an existing relay profile. Stop any older relay and its login job first. Never run two relays against one outbox. The installer preserves existing profiles and does no migration.
 
-1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Install Rust and the Xcode command line tools, then clone the repository as shown above. From its root, run the following commands.
+1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Choose the installer for your copy.
+
+   - **Source checkout.** Install Rust and the Xcode command line tools. Clone the repository as shown above and run `./deploy/setup.sh` from its root. Source builds use a reusable signing identity in your login keychain.
+   - **Reviewed Apple silicon candidate.** Compare the archive SHA-256 with the reviewed [candidate record](REVIEW.md#release-candidates) before extracting it. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
+
+   Type `yes` to install the programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. Declining leaves the installation unchanged. Neither installer starts a service or installs KakaoTalk. For an existing installation, follow the upgrade steps below. After installation, run these commands.
 
    ```sh
-   ./deploy/setup.sh
    export PATH="$HOME/.local/bin:$PATH"
    akakao permissions
    ```
 
-   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. Repeating this step checks the existing files. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
+   Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
 
-   An Apple silicon release candidate includes both programs. Check the archive SHA-256 against the reviewed candidate record before running its `setup.sh`. The installer verifies the Developer ID team, identifiers and notarization. It keeps both signatures and quarantine attributes intact and needs no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac. See the [candidate checklist](REVIEW.md#release-candidates).
-
-2. Check both grants in the JSON below. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
+2. Check both grants in the JSON output. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
 
    ```sh
    osascript -e 'tell application "System Events" to count processes'
@@ -126,9 +128,9 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
    Reopen the invoking app after changing grants if necessary. If a grant remains denied or unknown, stop and review the app identity. The full `doctor` can start KakaoTalk, request permission and write diagnostics. Use `permissions` for a passive check.
 
-3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter one exact, unique room title with a visible message. Check the printed destination and title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
+3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter the exact title of a uniquely named room with at least one message shown in full. Check the printed destination and title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
 
-4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves its last visible message under the printed `messages/` folder. Opening can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 KST schedule for this one room and preserves any existing configuration on repeat.
+4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves the latest message shown in full under the printed `messages/` folder. Setup skips long previews so the next collection can expand them. If only previews are visible, setup saves nothing. Choose another room or wait for a shorter message and try again. Opening the room can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 KST schedule for this one room and preserves any existing configuration on repeat.
 
 5. Answer the **separate** startup question. Enter skips automatic startup. Confirming writes a LaunchAgent for the next login. To run now, start `akakao` in the foreground. Stop it with Ctrl+C. After about a minute use `akakao status --lang en` in another terminal. For the local page, follow [Local access](#local-access). Review the service's own status after logging in.
 
@@ -143,6 +145,15 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
 
 **Verified support matrix.** No OS, CPU and KakaoTalk language combination has yet been verified end to end for this setup. Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
+
+### Upgrading an existing installation
+
+Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. Identical programs stay in place. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
+
+- **Missing command link.** After verifying the programs and receipt, setup offers to restore only the missing `akakao` link. Confirm to restore it, then rerun setup to upgrade. A different command at that path stays untouched.
+- **Profile left after removal.** If both `bin` and `bin.previous` are absent, confirm a fresh installation to add the programs and link. Existing settings, state, UI token and unrelated files stay in place. Review the settings before starting.
+- **No receipt on an older installation with a bin folder.** Keep the stopped profile as a private backup outside the install path. Install into the empty location. Before starting, restore only your trusted configuration, state and UI token. Keep the new `bin` intact. Leave modified programs or unexpected links untouched until you can verify their origin.
+- **Interrupted upgrade.** Stop the relay. If `bin` is missing, verify the files in `bin.previous` against its receipt and rename that folder back to `bin`. If both folders exist, verify the new pair and move the backup out of the profile before retrying. Never combine files from the two folders.
 
 ### Removal
 
@@ -205,7 +216,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |

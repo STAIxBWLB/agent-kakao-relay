@@ -64,6 +64,14 @@ pub fn parse_rfc3339(raw: &str) -> Option<Timestamp> {
     raw.parse().ok()
 }
 
+/// Apply the same offset and fractional-second rules to stored JSON times.
+pub(crate) fn deserialize_rfc3339<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Timestamp, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    parse_rfc3339(&raw).ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
+}
+
 pub fn now_kst_string() -> String {
     fmt_kst(&now_kst())
 }
