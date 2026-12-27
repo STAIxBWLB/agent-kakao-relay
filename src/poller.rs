@@ -331,7 +331,7 @@ fn guard_with_retry(
     loop {
         match guard(close_strays) {
             Ok(v) => return Ok(v),
-            Err(err) if crate::kakao_window::after_tab_press(&err) => return Err(err),
+            Err(err) if crate::kakao_window::tab_refused(&err) => return Err(err),
             Err(err) if attempt < GUARD_ATTEMPTS => {
                 if !quiet {
                     state::log_line(
@@ -438,6 +438,7 @@ fn poll_rooms(
     honor_pause: bool,
     on_room: &mut dyn FnMut(&RoomCycleCount),
 ) -> CycleReport {
+    let mut guard = crate::kakao_window::chats_tab_guard(client, &crate::kakao_window::OsaScript);
     poll_once_with_guard(
         config,
         rooms,
@@ -450,11 +451,7 @@ fn poll_rooms(
             if ui_disabled() {
                 Ok(false)
             } else {
-                crate::kakao_window::ensure_chats_tab(
-                    client,
-                    &crate::kakao_window::OsaScript,
-                    close_strays,
-                )
+                guard(close_strays)
             }
         },
         honor_pause,
@@ -3274,7 +3271,7 @@ pub(crate) mod tests {
                 &mut runtime,
                 Duration::ZERO,
                 &NO_FOCUS_WAIT,
-                |close| crate::kakao_window::ensure_chats_tab(&client, &NoUi, close),
+                crate::kakao_window::chats_tab_guard(&client, &NoUi),
                 true,
                 &mut |_| {},
                 None,
@@ -3284,6 +3281,66 @@ pub(crate) mod tests {
             let calls = driver_args(&driver);
             assert!(calls[0].starts_with("status "));
             assert_eq!(&calls[1..], ["tab", "tab"]);
+        }
+    }
+
+    #[test]
+    fn transient_tab_failures_retry_reads_without_extra_input() {
+        use std::cell::Cell;
+        #[derive(Default)]
+        struct CountPresses(Cell<usize>);
+        impl crate::kakao_window::ScriptRunner for CountPresses {
+            fn run_osascript(&self, script: &str) -> Result<String, String> {
+                if script.contains("chatrooms") {
+                    self.0.set(self.0.get() + 1);
+                }
+                Ok("0".into())
+            }
+        }
+
+        let chats = r#"{"tab":"chats"}"#;
+        let other = r#"{"tab":"other"}"#;
+        let failed = r#"{"error":"private inspection detail"}"#;
+        for (replies, expected_presses, blocked) in [
+            (vec![failed, chats, chats], 0, false),
+            (vec![chats, failed, failed, chats], 0, false),
+            (vec![other, failed, chats, chats], 1, false),
+            (vec![failed, failed, failed], 0, true),
+            (vec![other, failed, failed, failed], 1, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, driver) = native_rig(dir, &["Sample Club"]);
+            std::fs::write(driver.with_extension("tab.seq"), replies.join("\n") + "\n").unwrap();
+            let mut runtime = RuntimeInfo::default();
+            let runner = CountPresses::default();
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut runtime,
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                crate::kakao_window::chats_tab_guard(&client, &runner),
+                true,
+                &mut |_| {},
+                None,
+            );
+            let calls = driver_args(&driver);
+            assert_eq!(runner.0.get(), expected_presses, "{calls:?}");
+            assert_eq!(
+                calls.iter().filter(|s| *s == "tab").count(),
+                replies.len(),
+                "{calls:?}"
+            );
+            assert_eq!(report.collection_blocked, blocked, "{calls:?}");
+            assert_eq!(opens_of(&driver, "Sample Club"), usize::from(!blocked));
+            if blocked {
+                let reason = runtime.block_logged.as_deref().unwrap();
+                assert!(reason.contains("driver"), "{reason}");
+                assert!(!reason.contains("private"), "{reason}");
+            }
         }
     }
 
@@ -3657,7 +3714,13 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
-  tab) cat "$0.tab" ;;
+  tab)
+    reply="$0.tab"
+    if [ -s "$reply.seq" ]; then
+      line=$(head -n 1 "$reply.seq")
+      tail -n +2 "$reply.seq" > "$reply.seq.t"; mv "$reply.seq.t" "$reply.seq"
+      printf '%s\n' "$line"; case "$line" in *'"error"'*) exit 1 ;; esac
+    else cat "$reply"; fi ;;
   probe)
     reply="$0.probe"
     if [ "$2" = "--activate" ]; then reply="$0.activate"; fi

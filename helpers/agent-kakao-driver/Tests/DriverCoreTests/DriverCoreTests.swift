@@ -304,6 +304,7 @@ private func reader(
         let info = source.setupWindowInfo(app: "app")
         let direct = source.inspect(window: "window")
         #expect(info.tab == direct.info.tab)
+        #expect(info.tabReply == (info.reason == .inspectionFailed ? nil : info.tab))
         return (info, direct.table)
     }
     for korean in [false, true] {
@@ -402,6 +403,18 @@ private func reader(
     #expect(inspect(value: "Friends", title: "Chats") == .chatsLabelNotFound)
     #expect(inspect(value: "", title: "채팅") == .ready)
     #expect(inspect() == .ready)
+}
+
+@Test func tabReplyDistinguishesReadFailureFromAnUnknownLayout() {
+    let failed = reader { _, _ in nil }
+    let missing = reader { _, _ in ["AXWindows": [] as NSArray] }
+    #expect(failed.setupWindowInfo(app: "app").tabReply == nil)
+    #expect(missing.setupWindowInfo(app: "app").tabReply == nil)
+    let unknown = chatTab(children: [], firstListRole: .absent)
+    #expect(unknown.tabReply == .unknown)
+    let header = TabChild(role: .present("AXButton"), description: .present("OpenChat"))
+    #expect(chatTab(children: [header], firstListRole: .absent).tabReply == .unknown)
+    #expect(chatTab(children: [TabChild(role: .failed)], firstListRole: .absent).tabReply == nil)
 }
 
 @Test func setupRetriesUntilReadyOrReportsTheLastObservation() {

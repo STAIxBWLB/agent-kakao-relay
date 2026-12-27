@@ -1069,11 +1069,9 @@ func commandCloseStrays() {
 
 /// A passive check. Never return window titles, labels or raw errors.
 func commandTab() {
-    var tab = ChatTab.unknown
-    if AXIsProcessTrusted(), let running = runningKakao() {
-        let app = appElement(running, timeout: nativeMessagingTimeout)
-        tab = tabReader.setupWindowInfo(app: app).tab
-    }
+    guard AXIsProcessTrusted(), let running = runningKakao() else { fail("inspection_failed") }
+    let app = appElement(running, timeout: nativeMessagingTimeout)
+    guard let tab = tabReader.setupWindowInfo(app: app).tabReply else { fail("inspection_failed") }
     emit(["tab": tab.rawValue])
 }
 

@@ -460,6 +460,12 @@ pub(crate) enum DriverTab {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabReadError {
+    Failed,
+    InvalidReply,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DriverTabReply<'a> {
@@ -1087,22 +1093,21 @@ impl KakaoClient {
         &self.driver
     }
 
-    /// Read the selected main-window tab. Invalid or failed replies are
-    /// deliberately generic so driver output cannot escape into UI errors.
-    pub(crate) fn tab(&self) -> DriverTab {
-        let Ok(raw) = run_driver(&self.driver, &["tab"], DRIVER_TAB_TIMEOUT) else {
-            return DriverTab::Unknown;
-        };
-        // Serde can also decode a struct from a positional array. Only a
-        // JSON object with the fixed tab field confirms a list.
+    /// Only a successful inspection can report a tab. Never propagate
+    /// driver output, including the labels returned by older drivers.
+    pub(crate) fn tab(&self) -> Result<DriverTab, TabReadError> {
+        let raw = crate::files::run_driver(&self.driver, &["tab"], DRIVER_TAB_TIMEOUT)
+            .map_err(|_| TabReadError::Failed)?;
+        // Serde also decodes structs from positional arrays.
         if !raw.starts_with('{') {
-            return DriverTab::Unknown;
+            return Err(TabReadError::InvalidReply);
         }
         match serde_json::from_str::<DriverTabReply>(&raw).map(|reply| reply.tab) {
-            Ok("chats") => DriverTab::Chats,
-            Ok("open_chat") => DriverTab::OpenChat,
-            Ok("other") => DriverTab::Other,
-            _ => DriverTab::Unknown,
+            Ok("chats") => Ok(DriverTab::Chats),
+            Ok("open_chat") => Ok(DriverTab::OpenChat),
+            Ok("other") => Ok(DriverTab::Other),
+            Ok("unknown") => Ok(DriverTab::Unknown),
+            _ => Err(TabReadError::InvalidReply),
         }
     }
 
@@ -2127,26 +2132,25 @@ esac
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\ncat \"$0.reply\"\n",
         );
         let client = KakaoClient::new(driver.clone());
+        let invalid = Err(TabReadError::InvalidReply);
         let replies = [
-            (r#"{"tab":"chats"}"#, DriverTab::Chats),
-            (r#"{"tab":"open_chat"}"#, DriverTab::OpenChat),
-            (r#"{"tab":"other"}"#, DriverTab::Other),
-            (r#"{"tab":"unknown"}"#, DriverTab::Unknown),
-            (
-                r#"{"tab":"chats","labels":["private"]}"#,
-                DriverTab::Unknown,
-            ),
-            (r#"{"tab":{"chats":null}}"#, DriverTab::Unknown),
-            (r#"["chats"]"#, DriverTab::Unknown),
-            (r#"{"tab":"friends"}"#, DriverTab::Unknown),
-            ("{}", DriverTab::Unknown),
+            (r#"{"tab":"chats"}"#, Ok(DriverTab::Chats)),
+            (r#"{"tab":"open_chat"}"#, Ok(DriverTab::OpenChat)),
+            (r#"{"tab":"other"}"#, Ok(DriverTab::Other)),
+            (r#"{"tab":"unknown"}"#, Ok(DriverTab::Unknown)),
+            (r#"{"tab":"chats","labels":["private"]}"#, invalid),
+            (r#"{"labels":["Chats"]}"#, invalid),
+            (r#"{"tab":{"chats":null}}"#, invalid),
+            (r#"["chats"]"#, invalid),
+            (r#"{"tab":"friends"}"#, invalid),
+            ("{}", invalid),
         ];
         for (reply, expected) in replies {
             std::fs::write(driver.with_extension("reply"), reply).unwrap();
             assert_eq!(client.tab(), expected);
         }
         std::fs::remove_file(driver.with_extension("reply")).unwrap();
-        assert_eq!(client.tab(), DriverTab::Unknown);
+        assert_eq!(client.tab(), Err(TabReadError::Failed));
         assert_eq!(recorded_args(&driver), vec!["tab"; replies.len() + 1]);
     }
 

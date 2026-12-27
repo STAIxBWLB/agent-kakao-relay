@@ -358,8 +358,18 @@ fn every_status_finding_fits_its_source() {
             false,
         ),
         (
-            "KakaoTalk is still not on the Chats tab after pressing it",
-            "Open the KakaoTalk chat list",
+            "Cannot read the KakaoTalk tab. Check the driver and its Accessibility permission, then retry.",
+            "Check the driver and its Accessibility permission",
+            false,
+        ),
+        (
+            "Unrecognized tab reply. Check the driver version and update the relay and driver together.",
+            "Check the driver version",
+            false,
+        ),
+        (
+            "KakaoTalk is still not on the Chats tab after pressing it. Select Chats in KakaoTalk and retry.",
+            "Select Chats in KakaoTalk",
             false,
         ),
         (

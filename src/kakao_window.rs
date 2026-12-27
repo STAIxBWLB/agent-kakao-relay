@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::command_output::{self, OutputLimits};
-use crate::kakao::{DriverTab, KakaoClient};
+use crate::kakao::{DriverTab, KakaoClient, TabReadError};
 
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const OSASCRIPT_OUTPUT_LIMITS: OutputLimits = OutputLimits::new(4096, 4096);
@@ -210,8 +210,20 @@ const UNKNOWN_TAB: &str = "Cannot identify the regular chat list. Select Chats i
 const OTHER_TAB: &str = "KakaoTalk is still not on the Chats tab after pressing it. Select Chats in KakaoTalk and retry.";
 const PRESS_FAILED: &str = "Could not switch tabs. Select Chats in KakaoTalk and retry.";
 
-/// The guard has already attempted a press. Only retry failures before it.
-pub(crate) fn after_tab_press(reason: &str) -> bool {
+const READ_FAILED: &str =
+    "Cannot read the KakaoTalk tab. Check the driver and its Accessibility permission, then retry.";
+const INVALID_REPLY: &str =
+    "Unrecognized tab reply. Check the driver version and update the relay and driver together.";
+
+fn read_tab(client: &KakaoClient) -> Result<DriverTab, String> {
+    client.tab().map_err(|error| match error {
+        TabReadError::Failed => READ_FAILED.into(),
+        TabReadError::InvalidReply => INVALID_REPLY.into(),
+    })
+}
+
+/// A completed refusal or an uncertain press is final for this guard.
+pub(crate) fn tab_refused(reason: &str) -> bool {
     matches!(reason, OPEN_CHAT | UNKNOWN_TAB | OTHER_TAB | PRESS_FAILED)
 }
 
@@ -226,20 +238,38 @@ pub fn ensure_chats_tab(
     runner: &dyn ScriptRunner,
     close_strays: bool,
 ) -> Result<bool, String> {
-    ensure_main_window(runner)?;
-    close_stray_windows(runner, close_strays)?;
-    if client.tab() == DriverTab::Chats {
-        return Ok(false);
-    }
-    runner
-        .run_osascript(PRESS_CHATS_SCRIPT)
-        .map_err(|_| PRESS_FAILED.to_string())?;
-    std::thread::sleep(PRESS_SETTLE);
-    match client.tab() {
-        DriverTab::Chats => Ok(true),
-        DriverTab::OpenChat => Err(OPEN_CHAT.into()),
-        DriverTab::Unknown => Err(UNKNOWN_TAB.into()),
-        DriverTab::Other => Err(OTHER_TAB.into()),
+    chats_tab_guard(client, runner)(close_strays)
+}
+
+/// Keep the pending confirmation across the poller's bounded retries.
+/// After a press, a failed tab read permits only another read. A completed
+/// confirmation starts the next room with its own window checks.
+pub(crate) fn chats_tab_guard<'a>(
+    client: &'a KakaoClient,
+    runner: &'a dyn ScriptRunner,
+) -> impl FnMut(bool) -> Result<bool, String> + 'a {
+    let mut confirming = false;
+    move |close_strays| {
+        if !confirming {
+            ensure_main_window(runner)?;
+            close_stray_windows(runner, close_strays)?;
+            if read_tab(client)? == DriverTab::Chats {
+                return Ok(false);
+            }
+            runner
+                .run_osascript(PRESS_CHATS_SCRIPT)
+                .map_err(|_| PRESS_FAILED.to_string())?;
+            confirming = true;
+            std::thread::sleep(PRESS_SETTLE);
+        }
+        let tab = read_tab(client)?;
+        confirming = false;
+        match tab {
+            DriverTab::Chats => Ok(true),
+            DriverTab::OpenChat => Err(OPEN_CHAT.into()),
+            DriverTab::Unknown => Err(UNKNOWN_TAB.into()),
+            DriverTab::Other => Err(OTHER_TAB.into()),
+        }
     }
 }
 
@@ -363,9 +393,6 @@ printf '%s\n' "$*" >> "$0.args"
         for (reply, expected) in [
             (r#"{"tab":"open_chat"}"#, OPEN_CHAT),
             (r#"{"tab":"unknown"}"#, UNKNOWN_TAB),
-            (r#"{"labels":["private-label"]}"#, UNKNOWN_TAB),
-            (r#"{"tab":"unexpected"}"#, UNKNOWN_TAB),
-            ("private driver detail", UNKNOWN_TAB),
             (OTHER, OTHER_TAB),
         ] {
             let (_temp, client) = tab_client(reply, reply);
@@ -373,7 +400,7 @@ printf '%s\n' "$*" >> "$0.args"
                 FakeRunner::new(vec![Ok(String::new()), Ok("0".into()), Ok(String::new())]);
             let error = ensure_chats_tab(&client, &runner, true).unwrap_err();
             assert_eq!(error, expected);
-            assert!(after_tab_press(&error));
+            assert!(tab_refused(&error));
             assert_eq!(
                 runner.calls.borrow().as_slice(),
                 [
@@ -386,6 +413,21 @@ printf '%s\n' "$*" >> "$0.args"
                 std::fs::read_to_string(client.driver().with_extension("args")).unwrap(),
                 "tab\ntab\n"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_tab_replies_give_driver_guidance_without_a_press_or_raw_output() {
+        for reply in [
+            r#"{"labels":["private-label"]}"#,
+            r#"{"tab":"unexpected"}"#,
+            "private driver detail",
+        ] {
+            let (_temp, client) = tab_client(reply, CHATS);
+            let runner = FakeRunner::new(vec![Ok(String::new()), Ok("0".into())]);
+            let error = ensure_chats_tab(&client, &runner, true).unwrap_err();
+            assert_eq!(error, INVALID_REPLY);
+            assert_eq!(runner.calls.borrow().len(), 2);
         }
     }
 

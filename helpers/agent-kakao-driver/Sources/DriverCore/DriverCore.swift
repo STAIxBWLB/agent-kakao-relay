@@ -223,6 +223,15 @@ public struct TabInspection {
     public let reason: SetupInfoReason
 
     static let failed = TabInspection(tab: .unknown, language: "unknown", reason: .inspectionFailed)
+
+    /// A missing window or failed read warrants another observation. Only
+    /// a completed inspection can report an unrecognized layout.
+    public var tabReply: ChatTab? {
+        switch reason {
+        case .notRunning, .noMainWindow, .inspectionFailed: return nil
+        case .ready, .openChat, .chatsLabelNotFound, .unknownTab: return tab
+        }
+    }
 }
 
 struct TabChild {
