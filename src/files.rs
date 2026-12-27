@@ -387,11 +387,8 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
             sender: last_sender.clone(),
             time_raw: nearest_time(&times, position).map(str::to_string),
             name: remaining[name_pos].trim().to_string(),
-            expiry: row
-                .texts
-                .iter()
-                .filter(|text| text.as_str() != remaining[name_pos])
-                .find_map(|text| parse_expiry(text)),
+            // Complete expiry labels were already excluded from the filename candidates.
+            expiry: row.texts.iter().find_map(|text| parse_expiry(text)),
             size_label,
             size_bytes,
         });
@@ -3654,6 +3651,41 @@ pub(crate) mod tests {
             row(2, true, &["second.pdf"]),
         ]);
         assert_eq!(older[1].sender, None);
+    }
+
+    #[test]
+    fn an_extensionless_filename_can_equal_a_separate_sender_label() {
+        let save = |index: usize, texts: &[&str]| {
+            let mut items: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    serde_json::json!({
+                        "role": "AXStaticText", "value": text,
+                        "frame": {"x": 70, "y": 120, "w": 140, "h": 32}
+                    })
+                })
+                .collect();
+            items.push(serde_json::json!({"role": "AXButton", "title": "Save"}));
+            serde_json::json!({
+                "index": index, "message_index": index, "has_save": true,
+                "transcript": {"x": 0, "y": 0, "w": 600, "h": 700},
+                "texts": texts, "items": items
+            })
+            .to_string()
+        };
+        let raw = [
+            save(0, &["Brook", "first.pdf"]),
+            save(1, &["Reed", "Reed"]),
+            save(2, &["Sprout"]),
+        ]
+        .join("\n");
+        let files = parse_rows(&parse_helper_rows(&raw, &mut BTreeSet::new()));
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].sender.as_deref(), Some("Brook"));
+        assert_eq!(files[1].name, "Reed");
+        assert_eq!(files[1].sender.as_deref(), Some("Reed"));
+        assert_eq!(files[2].name, "Sprout");
+        assert_eq!(files[2].sender.as_deref(), Some("Reed"));
     }
 
     #[test]

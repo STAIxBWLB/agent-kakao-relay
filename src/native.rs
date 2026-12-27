@@ -1127,8 +1127,8 @@ fn extract_with_row_times(
         // without an extension. Use its frame for side detection and keep
         // it out of the sender chain. Published message IDs still depend
         // on the original name and side rules.
-        let file_item = if for_files && has_attachment {
-            labels.iter().rfind(|(_, text)| {
+        let file_label = if for_files && has_attachment {
+            labels.iter().rposition(|(_, text)| {
                 !crate::files::is_row_noise(text)
                     && !is_time_text(text)
                     && !is_date_like(text)
@@ -1139,16 +1139,21 @@ fn extract_with_row_times(
         } else {
             None
         };
-        let named = statics.iter().copied().find(|text| {
-            !is_time_text(text)
-                && !crate::kakao::is_unread_count(text)
-                && !crate::kakao::is_ui_label(text)
-                && !is_date_like(text)
-                && !is_attachment_metadata(text)
-                && !(has_attachment && looks_like_filename(text))
-                && !(for_files && has_attachment && crate::files::is_row_noise(text))
-                && file_item.is_none_or(|(_, name)| name != text)
-        });
+        // A sender label and the filename can have identical text.
+        let named = statics
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != file_label)
+            .map(|(_, text)| *text)
+            .find(|text| {
+                !is_time_text(text)
+                    && !crate::kakao::is_unread_count(text)
+                    && !crate::kakao::is_ui_label(text)
+                    && !is_date_like(text)
+                    && !is_attachment_metadata(text)
+                    && !(has_attachment && looks_like_filename(text))
+                    && !(for_files && has_attachment && crate::files::is_row_noise(text))
+            });
         let standalone = body_item.is_none() && !has_attachment;
         let mut photos: Vec<&Frame> = row
             .items
@@ -1166,21 +1171,21 @@ fn extract_with_row_times(
         // A row without a text area (a file bubble) takes its side from the
         // bubble's own content, the filename else the largest photo: the
         // full-width row frame sits mid-transcript and reads as left.
-        let content_frame = file_item
-            .and_then(|(item, _)| item.frame.as_ref())
-            .or_else(|| {
-                row.items
-                    .iter()
-                    .filter(|item| item.role == STATIC_TEXT)
-                    .find(|item| filenames.first() == Some(&item.text().trim()))
-                    .and_then(|item| item.frame.as_ref())
-            })
-            .or_else(|| {
-                photos
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
-            });
+        let content_frame = match file_label {
+            Some(index) => labels[index].0.frame.as_ref(),
+            None => row
+                .items
+                .iter()
+                .filter(|item| item.role == STATIC_TEXT)
+                .find(|item| filenames.first() == Some(&item.text().trim()))
+                .and_then(|item| item.frame.as_ref()),
+        }
+        .or_else(|| {
+            photos
+                .iter()
+                .copied()
+                .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        });
         let side = side_of(
             &row.items,
             body_frame.as_ref(),
