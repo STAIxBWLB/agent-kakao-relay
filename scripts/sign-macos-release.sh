@@ -89,7 +89,8 @@ for program in agent-kakao-relay agent-kakao-driver; do
   if [[ "$program" == agent-kakao-driver ]]; then identifier="$service.driver"; fi
   for build in first second; do
     binary="$root/$build/$program"
-    [[ -f "$binary" && ! -L "$binary" ]]
+    [[ -f "$binary" && ! -L "$binary" ]] ||
+      { echo "Expected a regular file for $program. Rebuild the unsigned candidate." >&2; exit 1; }
     chmod 755 "$binary"
     codesign --keychain "$keychain" --force --options runtime --timestamp \
       --identifier "$identifier" --sign "$identity" "$binary"

@@ -199,7 +199,7 @@ echo 'new driver' > "$HOME/swift-bin/$helper"
 : > "$HOME/calls"
 expect_exit 0 "$test_deploy/setup.sh" <<< no
 unchanged
-[[ ! -s "$HOME/calls" ]]
+[[ ! -s "$HOME/calls" ]] || exit 1
 
 # Do not replace a busy installation, other files, links or a modified binary.
 (
@@ -215,7 +215,7 @@ for file in "$relay" "$helper" installed.sha256; do
   mv "$bin/$file" "$root/actual"
   ln -s "$root/actual" "$bin/$file"
   expect_exit 1 "$test_deploy/setup.sh" <<< yes
-  [[ -L "$bin/$file" ]]
+  [[ -L "$bin/$file" ]] || exit 1
   rm "$bin/$file"
   mv "$root/actual" "$bin/$file"
 done
@@ -242,7 +242,7 @@ touch "$HOME/fail-publish"
 expect_exit 1 "$test_deploy/setup.sh" <<< yes
 rm "$HOME/fail-publish"
 unchanged
-[[ ! -e "$profile/bin.previous" ]]
+[[ ! -e "$profile/bin.previous" ]] || exit 1
 expect_exit 0 "$test_deploy/setup.sh" <<< yes
 grep -q 'Upgraded' "$root/output"
 cmp "$root/target/release/$relay" "$bin/$relay"
@@ -251,7 +251,7 @@ cmp "$HOME/swift-bin/$helper" "$bin/$helper"
 for file in config.yaml ui.token state/dedupe.json keep.dat; do
   cmp "$profile/$file" "$root/old/${file##*/}"
 done
-[[ "$(readlink "$link")" == "$bin/$relay" && ! -e "$profile/bin.previous" ]]
+[[ "$(readlink "$link")" == "$bin/$relay" && ! -e "$profile/bin.previous" ]] || exit 1
 if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
 
 # A missing command link is repairable only for a verified installed pair,
@@ -276,7 +276,7 @@ rm "$link"
   perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die' <&8
   expect_exit 1 "$test_deploy/setup.sh" <<< yes
   grep -q 'busy' "$root/output"
-  [[ ! -e "$link" && ! -L "$link" ]]
+  [[ ! -e "$link" && ! -L "$link" ]] || exit 1
 )
 echo tampered > "$bin/$helper"
 expect_exit 1 "$test_deploy/setup.sh" <<< yes
@@ -304,8 +304,8 @@ expect_exit 0 "$test_deploy/setup.sh" <<< yes
 for file in config.yaml ui.token state/dedupe.json keep.dat; do
   cmp "$profile/$file" "$root/old/${file##*/}"
 done
-[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" ]]
+[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" ]] || exit 1
 (cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - "$receipt")
-[[ ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]]
+[[ ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]] || exit 1
 if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
 echo "sign.sh: synthetic signing, setup, upgrade and recovery checks passed"
