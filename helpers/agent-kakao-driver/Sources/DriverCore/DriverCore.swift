@@ -324,8 +324,66 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
         && deadItems == 0
 }
 
+/// A successful strict read can omit AXChildren for a leaf, including
+/// the final transcript row. A failed read or malformed value is unsafe.
+public func rowChildren<Element>(
+    _ attributes: [String: AnyObject]?, as _: Element.Type
+) -> [Element]? {
+    guard let attributes else { return nil }
+    guard let children = attributes["AXChildren"] else { return [] }
+    return children as? [Element]
+}
+
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).
 public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
+
+/// The row number alone is unsafe: an older driver must also reject the new
+/// invocation before touching the UI. Its parser requires a bare integer.
+public func checkedSaveIndex(_ token: String) -> Int? {
+    guard token.hasPrefix("v2:"), let index = Int(token.dropFirst(3)), index >= 0 else { return nil }
+    return index
+}
+
+/// The last non-metadata label owns the filename, even when the sender
+/// looks like a file. Keep these rules paired with files::parse_rows via
+/// tests/fixtures/save-labels.json.
+public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bool {
+    guard !name.isEmpty, !size.isEmpty else { return false }
+    let clock = #"^(?:[0-9]+\s*\n\s*)?(?:오전|오후)?\s*[0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm|오전|오후)?$"#
+    // expiry_parts permits a trailing separator and counts only nonempty parts.
+    let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[./-]*[0-9]+(?:[./-]+[0-9]+){2}[./-]*$"#
+    var filename: String?
+    var sizeLabel: String?
+    for text in texts {
+        let label = nfc(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if label.isEmpty || label == "·" || isUnreadCount(label)
+            || label.range(of: clock, options: .regularExpression) != nil
+            || label.range(of: expiry, options: .regularExpression) != nil
+        { continue }
+        var value = label
+        if let colon = label.firstIndex(of: ":") {
+            let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            if header.lowercased() == "size" || header == "크기" {
+                value = label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if value != label || isBareFileSize(value) {
+            guard sizeLabel == nil else { return false }
+            sizeLabel = value
+        } else {
+            filename = label
+        }
+    }
+    return filename == nfc(name) && sizeLabel == nfc(size)
+}
+
+private func isBareFileSize(_ text: String) -> Bool {
+    guard let unit = text.firstIndex(where: { $0.isASCII && $0.isLetter }),
+        ["B", "KB", "MB", "GB"].contains(text[unit...].uppercased()),
+        let number = Double(text[..<unit].trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return false }
+    return number.isFinite && number >= 0
+}
 
 /// Whether a transcript row counts as readable in `read`'s viewport counts:
 /// a non-empty text area (a message body) or a Save-family button.

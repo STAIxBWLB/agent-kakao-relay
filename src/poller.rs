@@ -556,6 +556,30 @@ fn poll_once_with_guard(
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
 
+    // Check file storage before the first driver call. A file outage
+    // defers just the file pass. Pending confirmations protect windows
+    // from the chats-tab guard even when capture is disabled.
+    let mut file_ring = files::FileRing::load(state_dir);
+    let unavailable = file_ring.read_error.clone().or_else(|| {
+        config
+            .files_download_dir()
+            .filter(|_| files_requested)
+            .and_then(|dir| files::dir_snapshot(&dir).err())
+    });
+    if unavailable != runtime.files_preflight_logged {
+        if let Some(reason) = &unavailable {
+            let error = format!("files: no file saved: {reason}");
+            state::log_line(state_dir, &error);
+            runtime.push_error(error);
+        }
+        runtime.files_preflight_logged.clone_from(&unavailable);
+    }
+    if unavailable.is_some() {
+        report.files_deferred = unavailable;
+        files_on = false;
+        files_requested = false;
+    }
+
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
     // also blocks on a missing or ungranted driver.
@@ -570,25 +594,6 @@ fn poll_once_with_guard(
     if let Some(reason) = probe.block {
         driver_blocked(&mut report, runtime, state_dir, reason);
         return report;
-    }
-    // Before the first guard: an awaiting Save confirmation turns off its
-    // stray-window close.
-    let mut file_ring = files::FileRing::load(state_dir);
-    // Check shared storage once per cycle, before reconciling or pressing
-    // anything. A file outage must not interrupt the message pass.
-    let unavailable = file_ring.read_error.clone().or_else(|| {
-        config
-            .files_download_dir()
-            .filter(|_| files_requested)
-            .and_then(|dir| files::dir_snapshot(&dir).err())
-    });
-    if let Some(reason) = unavailable {
-        let error = format!("files: no file saved: {reason}");
-        state::log_line(state_dir, &error);
-        runtime.push_error(error);
-        report.files_deferred = Some(reason);
-        files_on = false;
-        files_requested = false;
     }
     // An unavailable main window is a blocked collection, not 49 unrelated
     // room failures. Do not consume the daily run while recovery is needed.
@@ -2954,6 +2959,7 @@ pub(crate) mod tests {
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["박마루", "회의자료_초안.pdf", "Size: 1.0KB", "오후 3:13"]
                     .map(String::from)
                     .to_vec(),
@@ -2961,7 +2967,11 @@ pub(crate) mod tests {
             }])
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             std::fs::write(self.downloads.join("회의자료_초안.pdf"), [b'x'; 1024])
                 .map(|_| files::PressReply::default())
                 .map_err(|err| err.to_string())
@@ -6094,7 +6104,11 @@ esac
             Ok(Vec::new())
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             Ok(files::PressReply::default())
         }
 
@@ -6233,6 +6247,7 @@ esac
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["Hana Seo", "agenda.pdf", "Size: 1.0KB"]
                     .map(String::from)
                     .to_vec(),
@@ -6240,7 +6255,11 @@ esac
             }])
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             self.calls.borrow_mut().push("save".to_string());
             if let Some(err) = &self.press_error {
                 return Err(err.clone());
@@ -6330,6 +6349,73 @@ esac
     }
 
     #[test]
+    fn file_preflight_precedes_even_a_blocking_driver_status() {
+        for cause in ["download folder", "files.json", "file-receipts.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+            if cause == "download folder" {
+                std::fs::remove_dir(downloads).unwrap();
+            } else {
+                std::fs::create_dir(dir.join(cause)).unwrap();
+            }
+            set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+            let mut runtime = RuntimeInfo::default();
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            assert!(report
+                .files_deferred
+                .as_deref()
+                .is_some_and(|e| e.contains(cause)));
+        }
+    }
+
+    #[test]
+    fn blocked_retries_report_file_preflight_once_until_it_changes_or_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+        set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+        let mut runtime = RuntimeInfo::default();
+        let mut cycle = |reason: Option<&str>, logged: usize| {
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            match reason {
+                Some(cause) => assert!(report
+                    .files_deferred
+                    .as_deref()
+                    .is_some_and(|s| s.contains(cause))),
+                None => assert!(report.files_deferred.is_none()),
+            }
+            let prefix = "files: no file saved:";
+            assert_eq!(log_count(dir, prefix), logged);
+            assert_eq!(
+                runtime.errors.iter().filter(|e| e.contains(prefix)).count(),
+                logged
+            );
+        };
+
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 1);
+        cycle(Some("download folder"), 1);
+        let ring = dir.join("files.json");
+        std::fs::create_dir(&ring).unwrap();
+        cycle(Some("files.json"), 2);
+        cycle(Some("files.json"), 2);
+        std::fs::remove_dir(&ring).unwrap();
+        cycle(Some("download folder"), 3);
+        std::fs::create_dir(&downloads).unwrap();
+        cycle(None, 3);
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 4);
+        assert_eq!(log_count(dir, "collection blocked:"), 1);
+    }
+
+    #[test]
     fn unavailable_download_folder_defers_once_without_losing_messages() {
         use std::os::unix::fs::PermissionsExt;
         for missing in [true, false] {
@@ -6348,7 +6434,7 @@ esac
                     .unwrap();
             }
             assert!(room.read > 0 && runtime.room_counts.len() == 2);
-            assert!(!calls.iter().any(|call| call == "save"));
+            assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
             let needle = format!("cannot read download folder {}", downloads.display());
             assert_eq!(
                 runtime
@@ -6375,7 +6461,7 @@ esac
         let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(room.read > 0);
-        assert!(!calls.iter().any(|call| call == "save"));
+        assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
         assert_eq!(
             runtime
                 .errors
@@ -6469,7 +6555,11 @@ esac
             Ok(Vec::new())
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             Ok(files::PressReply::default())
         }
 
@@ -9049,6 +9139,7 @@ esac
                 .map(|index| files::RowSnapshot {
                     index,
                     native_sender: None,
+                    save_error: None,
                     texts: vec![
                         "Hana Seo".to_string(),
                         format!("notes-{index}.pdf"),
@@ -9060,7 +9151,12 @@ esac
                 .collect())
         }
 
-        fn press_save(&self, _room: &str, row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
+            let row_index = file.index;
             std::fs::write(
                 self.downloads.join(format!("notes-{row_index}.pdf")),
                 [b'x'; 1024],

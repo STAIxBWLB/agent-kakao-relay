@@ -10,6 +10,7 @@
 - `setup.sh` installs the programs and command link only. It no longer installs KakaoTalk, registers a LaunchAgent, runs `doctor` or accepts `--with-pmset`. Guided setup asks separately about login startup.
 - After confirmation, setup can upgrade a verified relay and driver together while preserving configuration, state and UI credentials. Stop the relay first. Setup leaves the service stopped.
 
+- File saves now check the filename and size at the selected row. The relay refreshes shifted rows at most twice per room. Update both the driver and relay before collecting files.
 - Resuming immediately after a pause lets the relay retry a daily run that stopped early. A day stays claimed once every enabled room has been attempted. If the relay cannot record a daily claim, it logs the error once and retries after one minute, doubling the delay up to 15 minutes. A schedule refresh preserves queued manual requests.
 - Collection and offline recovery now distinguish messages whose sender or text contains `|` even when the old IDs were identical. Existing files keep their IDs. Messages without a pipe in either field keep the same ID rule.
 

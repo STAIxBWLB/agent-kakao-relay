@@ -11,8 +11,8 @@
 // prints a single `{"error": "..."}` object and exits non-zero.
 //
 //   agent-kakao-driver rows <window title> [--last N]
-//   agent-kakao-driver press-save <window title> <row index> [--snapshot-dir DIR]
-//                                [--accept-nonfriend-warning]
+//   agent-kakao-driver press-save <window title> v2:<row index> [--snapshot-dir DIR]
+//                                [--accept-nonfriend-warning] < JSON {name,size_label}
 //   agent-kakao-driver scroll-bottom <window title>
 //   agent-kakao-driver close <window title>
 //   agent-kakao-driver close-strays
@@ -553,58 +553,72 @@ func flattenRows(_ element: AXUIElement, depth: Int = 0) -> [AXUIElement] {
 struct RowInfo {
     var texts: [String] = []
     var buttons: [String] = []
-    var hasSave = false
+    var saveButtons: [AXUIElement] = []
+    var complete = true
     var image = false
+
+    var saveButton: AXUIElement? {
+        complete && saveButtons.count == 1 ? saveButtons.first : nil
+    }
 }
 
 /// Collect one row's own texts and buttons. A nested row is skipped: it is its
 /// own entry in the flattened list and owns its texts and its Save button, so
 /// crediting them to the parent too would double-count the attachment.
-func collect(_ element: AXUIElement, into info: inout RowInfo, depth: Int = 0) {
-    if depth > 6 { return }
-    for child in children(element) {
-        switch role(child) {
-        case "AXRow":
-            continue
-        case "AXStaticText":
-            if let value = text(child, "AXValue") ?? text(child, "AXTitle") {
-                info.texts.append(value)
-            }
-        case "AXButton":
-            let title = text(child, "AXTitle")
-            let description = text(child, "AXDescription")
-            if let label = title ?? description { info.buttons.append(label) }
-            // `Save As` opens a panel and is never pressed; only an exact
-            // `Save` counts.
-            if title == "Save" || description == "Save" { info.hasSave = true }
-        case "AXImage":
-            info.image = true
-        default:
-            break
-        }
-        collect(child, into: &info, depth: depth + 1)
-    }
-}
-
 func rowInfo(_ row: AXUIElement) -> RowInfo {
     var info = RowInfo()
-    collect(row, into: &info)
-    return info
-}
-
-func firstSaveButton(in element: AXUIElement, depth: Int = 0) -> AXUIElement? {
-    if depth > 6 { return nil }
-    for child in children(element) {
-        let childRole = role(child)
-        if childRole == "AXRow" { continue }
-        if childRole == "AXButton",
-            text(child, "AXTitle") == "Save" || text(child, "AXDescription") == "Save"
-        {
-            return child
+    let names = ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"]
+    func walk(_ elements: [AXUIElement], depth: Int) {
+        if depth > 6 {
+            if !elements.isEmpty { info.complete = false }
+            return
         }
-        if let found = firstSaveButton(in: child, depth: depth + 1) { return found }
+        for child in elements {
+            // A missing filename could put a matching sender immediately
+            // before the size. Never press from a partial row.
+            guard let attrs = try? readAttrs(child, names, strict: true).get(),
+                let role = attrs["AXRole"] as? String
+            else {
+                info.complete = false
+                continue
+            }
+            func label(_ key: String) -> String? {
+                guard let value = attrs[key] as? String, !value.isEmpty else { return nil }
+                return value
+            }
+            switch role {
+            case "AXRow":
+                continue
+            case "AXStaticText":
+                // A successfully read blank label is decoration. A failed
+                // attribute read above still makes the row unsafe to press.
+                if let value = label("AXValue") ?? label("AXTitle") {
+                    info.texts.append(value)
+                }
+            case "AXButton":
+                if let title = label("AXTitle") ?? label("AXDescription") {
+                    info.buttons.append(title)
+                    if title == "Save" { info.saveButtons.append(child) }
+                }
+            case "AXImage":
+                info.image = true
+            default:
+                break
+            }
+            guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
+                info.complete = false
+                continue
+            }
+            walk(kids, depth: depth + 1)
+        }
     }
-    return nil
+    let attrs = try? readAttrs(row, ["AXChildren"], strict: true).get()
+    guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
+        info.complete = false
+        return info
+    }
+    walk(kids, depth: 0)
+    return info
 }
 
 // MARK: - Subcommands
@@ -632,7 +646,8 @@ func commandRows(_ args: Args) {
                 "index": index,
                 "texts": info.texts,
                 "buttons": info.buttons,
-                "has_save": info.hasSave,
+                "has_save": !info.saveButtons.isEmpty,
+                "complete": info.complete,
                 "image": info.image,
                 "message_index": messageIndex,
                 "items": items,
@@ -645,8 +660,16 @@ func commandRows(_ args: Args) {
 }
 
 func commandPressSave(_ args: Args) {
-    guard args.positional.count >= 2, let index = Int(args.positional[1]), index >= 0 else {
-        fail("press-save needs a window title and a row index")
+    struct ExpectedFile: Decodable {
+        let name: String
+        let size_label: String
+    }
+    guard args.positional.count == 2, let index = checkedSaveIndex(args.positional[1]),
+        let expected = try? JSONDecoder().decode(
+            ExpectedFile.self, from: FileHandle.standardInput.readDataToEndOfFile()),
+        !expected.name.isEmpty, !expected.size_label.isEmpty
+    else {
+        fail("[REFUSED] press-save requires v2:INDEX and file name and size on stdin. Update the relay.")
     }
     let title = nfc(args.title())
     let app = kakaoElement()
@@ -659,22 +682,24 @@ func commandPressSave(_ args: Args) {
         fail("[REFUSED] \(problem) ('\(title)')")
     }
     let window = titled[0]
-    let rows = flattenRows(messageTable(window))
-    guard index < rows.count else { fail("row \(index) is gone") }
-    guard let button = firstSaveButton(in: rows[index]) else {
-        fail("row \(index) has no Save button")
-    }
     let main = mainWindow(in: app)
     let mainHadSheet = main.map { sheet(of: $0) != nil } ?? false
+    let rows = flattenRows(messageTable(window))
+    let changed = "[SAVE_ROW_CHANGED] file row no longer matches"
+    guard index < rows.count else { fail(changed) }
+    let info = rowInfo(rows[index])
+    guard let button = info.saveButton,
+        matchesSaveTarget(texts: info.texts, name: expected.name, size: expected.size_label)
+    else { fail(changed) }
     if let problem = dialogGuard(window, in: app) { fail("[REFUSED] \(problem) ('\(title)')") }
     // The last read before the Save: a room window read with no sheet, so
     // any sheet seen after the press is new (the warning's precondition).
     if let problem = dialogRefusal(roomHasSheet: sheetState(of: window), windows: []) {
         fail("[REFUSED] \(problem) ('\(title)')")
     }
-    guard AXUIElementPerformAction(button, "AXPress" as CFString) == .success else {
-        fail("pressing Save on row \(index) failed")
-    }
+    let result = AXUIElementPerformAction(button, "AXPress" as CFString)
+    if result == .cannotComplete { fail("[TIMEOUT] Save may have been pressed") }
+    guard result == .success else { fail("pressing Save on row \(index) failed") }
     // A Save on a file from a non-friend can open a confirmation dialog,
     // observed as a sheet on the room's window; a new window `isModal`
     // accepts counts too. Any other new window, or a new sheet on the main

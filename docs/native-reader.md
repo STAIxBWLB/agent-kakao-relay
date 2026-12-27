@@ -144,7 +144,11 @@ A change to the rules for time, sender or text can therefore give an old message
 
 ## What the driver may press
 
-- `press-save` presses the `Save` button of one file. If the exact English warning about people who are not on the friends list appears, it presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
+- `rows` reports whether it found an exact `Save` button in `has_save`. The separate `complete` flag is false if the driver could not inspect the whole row. Empty labels from a successful read are harmless. An incomplete row, multiple exact `Save` buttons, a missing filename or a missing or ambiguous size leave the pass incomplete. The relay reports the affected row and continues with the other files.
+- `press-save TITLE v2:INDEX [--snapshot-dir DIR] [--accept-nonfriend-warning]` reads `{"name":"sample.pdf","size_label":"4 KB"}` on stdin. `INDEX` is the flattened index from `rows`. The driver requires a complete row with exactly one `Save` button. It compares the name and size in NFC. Both sides use the last label left after removing separators, clocks, unread counts, expiry dates and sizes. A size can appear alone or after `Size:` or `크기:`. The sender may look like a filename or have the same name.
+- A missing, unreadable or changed target returns `[SAVE_ROW_CHANGED]` before input. The relay refreshes the listing at most twice per room and checks only outstanding files from the original list. If the same file is still at the same index with the same size, the relay reports it and moves on. Repeated movement can end the pass. A refusal leaves no pending request, receipt or claim. A timeout during the press keeps the request pending and prevents a second press.
+- An older driver requires an integer and rejects `v2:INDEX` before accessing KakaoTalk. Update both binaries together. There is no fallback to a numeric index alone.
+- After `Save`, if the exact English warning about people who are not on the friends list appears, the driver presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
 - A window that shows a dialog, or whose last press is uncertain, is never closed by the relay.
 - Input goes only to the expected KakaoTalk window. If another app is in front, the driver stops with `[NOT_FRONTMOST]`.
 - `send` checks the room and the result. An uncertain result is `[SEND_UNVERIFIED]` and is never repeated.
