@@ -547,6 +547,8 @@ pub struct FileRing {
     // Separate bounds keep both the legacy rollback window and the full
     // stable window. Pending aliases are removed with their original press.
     stable: HashMap<String, VecDeque<String>>,
+    // Stable occurrence -> legacy occurrence, both keyed by the room's origin.
+    stable_owners: HashMap<String, String>,
     pending_aliases: HashMap<String, String>,
     seeded: bool,
     /// room name -> presses whose file has not arrived yet.
@@ -572,6 +574,8 @@ struct FileRingFile {
     rings: HashMap<String, Vec<String>>,
     #[serde(default)]
     stable: HashMap<String, VecDeque<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stable_owners: HashMap<String, String>,
     #[serde(default)]
     pending_aliases: HashMap<String, String>,
     #[serde(default)]
@@ -639,10 +643,16 @@ impl FileRing {
         for keys in stable.values_mut() {
             keys.truncate(FILE_RING_CAPACITY);
         }
+        // Ignore links that outlived their stable entry, including a
+        // snapshot saved with a larger capacity.
+        let mut owners = file.stable_owners;
+        let retained: HashSet<_> = stable.values().flatten().collect();
+        owners.retain(|alias, _| retained.contains(alias));
         let mut ring = Self {
             origins: file.origins,
             rings,
             stable,
+            stable_owners: owners,
             pending_aliases: file.pending_aliases,
             pending: HashMap::new(),
             seeded: file.seeded,
@@ -669,6 +679,7 @@ impl FileRing {
                 .map(|(room, ring)| (room.clone(), ring.iter().cloned().collect()))
                 .collect(),
             stable: self.stable.clone(),
+            stable_owners: self.stable_owners.clone(),
             pending_aliases: self.pending_aliases.clone(),
             seeded: self.seeded,
             pending: self.pending.clone(),
@@ -745,21 +756,55 @@ impl FileRing {
                 (file, key, base, matched)
             })
             .collect();
+        // An exact legacy match can reserve only its own stable occurrence.
+        // In particular an earlier press without an expiry has no alias.
+        let mut exact: HashSet<_> = rows
+            .iter()
+            .filter(|row| row.3)
+            .map(|row| row.1.as_str())
+            .collect();
+        let settled = self
+            .stable
+            .get(room)
+            .into_iter()
+            .flatten()
+            .map(|alias| (alias, self.stable_owners.get(alias)));
+        let pending = self.pending_for(room).iter().filter_map(|p| {
+            self.pending_aliases
+                .get(&p.key)
+                .map(|alias| (alias, Some(&p.key)))
+        });
         let mut available: HashMap<&str, usize> = HashMap::new();
-        for key in self.stable.get(room).into_iter().flatten().chain(
-            self.pending_for(room)
-                .iter()
-                .filter_map(|p| self.pending_aliases.get(&p.key)),
-        ) {
-            let base = key.split_once('#').map_or(key.as_str(), |(base, _)| base);
-            *available.entry(base).or_default() += 1;
+        let mut unlinked: HashMap<&str, usize> = HashMap::new();
+        for (alias, owner) in settled.chain(pending) {
+            if owner.is_some_and(|key| exact.remove(key.as_str())) {
+                continue;
+            }
+            let base = alias
+                .split_once('#')
+                .map_or(alias.as_str(), |(base, _)| base);
+            if owner.is_none() {
+                *unlinked.entry(base).or_default() += 1;
+            } else {
+                *available.entry(base).or_default() += 1;
+            }
         }
-        for (_, _, base, matched) in &rows {
-            if *matched {
-                if let Some(count) = base.as_ref().and_then(|b| available.get_mut(b.as_str())) {
+        // A pending press without an alias cannot own a settled entry.
+        for press in self.pending_for(room) {
+            exact.remove(press.key.as_str());
+        }
+        // Older files.json snapshots stored the two rings without links.
+        // Preserve their conservative reservation only for those entries,
+        // so a single old capture cannot hide a genuinely new second file.
+        for (_, key, base, _) in &rows {
+            if exact.contains(key.as_str()) {
+                if let Some(count) = base.as_ref().and_then(|b| unlinked.get_mut(b.as_str())) {
                     *count = count.saturating_sub(1);
                 }
             }
+        }
+        for (base, count) in unlinked {
+            *available.entry(base).or_default() += count;
         }
         let mut next = HashMap::new();
         for (_, _, stable, matched) in &mut rows {
@@ -820,17 +865,14 @@ impl FileRing {
         // Restart the numbering each KST day. Inserting a key twice is
         // idempotent, so only the largest same-day multiplicity survives.
         let mut nights: HashMap<_, u32> = HashMap::new();
+        let mut legacy_counts: HashMap<_, u32> = HashMap::new();
         for line in reader.split(b'\n') {
             let Ok(entry) = serde_json::from_slice::<Captured>(&line?) else {
-                continue;
-            };
-            let Some(expiry) = entry.expiry.as_deref() else {
                 continue;
             };
             if entry.schema != MANIFEST_SCHEMA
                 || entry.saved_path.is_empty()
                 || entry.name.trim().is_empty()
-                || !expiry.parse::<NaiveDate>().is_ok_and(|date| date >= today)
             {
                 continue;
             }
@@ -853,6 +895,17 @@ impl FileRing {
                 &entry.size_label,
             );
             let day = time.with_timezone(&state::kst()).date_naive();
+            // Every legacy row counts, even without an expiry. Only live
+            // stable entries get their own separate ordinal.
+            let legacy_count = legacy_counts.entry((day, legacy.clone())).or_default();
+            *legacy_count += 1;
+            let mut legacy_ordinal = *legacy_count;
+            let Some(expiry) = entry.expiry.as_deref() else {
+                continue;
+            };
+            if !expiry.parse::<NaiveDate>().is_ok_and(|date| date >= today) {
+                continue;
+            }
             let base = stable_key(origin, &entry.name, &entry.size_label, expiry);
             let count = nights.entry((day, base.clone())).or_default();
             *count += 1;
@@ -870,19 +923,24 @@ impl FileRing {
                             continue;
                         };
                         ordinal = *n;
+                        legacy_ordinal = *n;
                     }
                 }
             }
-            self.record(&room, &numbered(base, ordinal));
+            let alias = numbered(base, ordinal);
+            self.record(&room, &alias);
+            self.stable_owners
+                .entry(alias)
+                .or_insert_with(|| numbered(legacy, legacy_ordinal));
         }
         Ok(())
     }
 
     fn settle(&mut self, room: &str, key: &str, stable: Option<&str>) {
-        if let Some(alias) = self.pending_aliases.remove(key) {
-            self.record(room, &alias);
-        } else if let Some(alias) = stable {
+        let pending = self.pending_aliases.remove(key);
+        if let Some(alias) = pending.as_deref().or(stable) {
             self.record(room, alias);
+            self.stable_owners.insert(alias.to_owned(), key.to_owned());
         }
         self.remove_pending(room, key);
         self.record(room, key);
@@ -1000,7 +1058,10 @@ impl FileRing {
             return;
         }
         ring.push_front(key.to_string());
-        ring.truncate(FILE_RING_CAPACITY);
+        if ring.len() > FILE_RING_CAPACITY {
+            let evicted = ring.pop_back().expect("over capacity");
+            self.stable_owners.remove(&evicted);
+        }
     }
 
     pub fn ring_len(&self, room: &str) -> usize {
@@ -3960,6 +4021,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn legacy_only_match_leaves_the_identical_stable_file_available() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "garden.pdf";
+        let key = |time| file_key("", None, Some(time), name, "1.0KB");
+        let stable = stable_key("", name, "1.0KB", "2027-06-03");
+        let mut ring = FileRing::load(state.path());
+        // The first file originally had no expiry. Only the second has
+        // both keys, and its displayed time changes on the next open.
+        ring.settle("", &key("1:00 PM"), None);
+        ring.settle("", &key("1:01 PM"), Some(&stable));
+        ring.persist().unwrap();
+
+        let rows = ["1:00 PM", "1:02 PM"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, time)| {
+                row(
+                    i as u32,
+                    true,
+                    &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", time],
+                )
+            })
+            .collect();
+        let ui = FakeUi::new(downloads.path(), rows).with_save(1, name, 1024);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(state.path()),
+            &files_config(downloads.path()),
+            "",
+            "",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert_eq!((report.skipped, report.captured), (2, 0));
+        assert!(manifest_lines(sync.path()).is_empty());
+    }
+
+    #[test]
+    fn one_stable_occurrence_cannot_hide_a_genuinely_new_file() {
+        let name = "garden.pdf";
+        let legacy = file_key("", None, Some("1:01 PM"), name, "1.0KB");
+        let alias = stable_key("", name, "1.0KB", "2027-06-03");
+        let rows = |time| {
+            parse_rows(&[
+                row(
+                    0,
+                    true,
+                    &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", "1:02 PM"],
+                ),
+                row(1, true, &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", time]),
+            ])
+        };
+        let check = |ring: &FileRing| {
+            let pass = ring.match_pass("", rows("1:01 PM"));
+            assert!(!pass[0].3 && pass[1].3);
+            assert_eq!(pass[0].2, Some(format!("{alias}#2")));
+        };
+        let mut ring = FileRing::default();
+        ring.add_pending("", pending_entry(&legacy, name, 1024, &now_kst_string()));
+        check(&ring);
+        ring.record("", &file_key("", None, Some("1:00 PM"), name, "1.0KB"));
+        assert!(ring.match_pass("", rows("1:00 PM")).iter().all(|r| r.3));
+        ring.settle("", &legacy, None);
+        check(&ring);
+        assert!(ring.match_pass("", rows("1:00 PM")).iter().all(|r| r.3));
+        // Before owner links, this pair of keys could be one capture.
+        ring.stable_owners.clear();
+        check(&ring);
+
+        // A pending press without an expiry cannot own even an old,
+        // unlinked stable entry. Its file has not settled yet.
+        let mut pending = FileRing::default();
+        let mut entry = pending_entry(&legacy, name, 1024, &now_kst_string());
+        entry.expiry = None;
+        pending.add_pending("", entry);
+        pending.record("", &alias);
+        assert!(pending.match_pass("", rows("1:01 PM")).iter().all(|r| r.3));
+    }
+
+    #[test]
     fn migration_reserves_the_seed_for_the_later_legacy_match() {
         let downloads = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
@@ -4099,6 +4246,17 @@ pub(crate) mod tests {
         assert!(!sparse.contains("", &stable));
         assert!(sparse.contains("", &format!("{stable}#2")));
 
+        // Only the second of two legacy occurrences had an expiry.
+        let mut mixed = FileRing::default();
+        mixed.record("", &original);
+        mixed.record("", &format!("{original}#2"));
+        let with_expiry = serde_json::to_string(&entry).unwrap();
+        entry.expiry = None;
+        let without_expiry = serde_json::to_string(&entry).unwrap();
+        let lines = format!("{without_expiry}\n{with_expiry}\n");
+        mixed.seed_lines(lines.as_bytes(), today()).unwrap();
+        assert_eq!(mixed.stable_owners[&stable], format!("{original}#2"));
+
         entry.expiry = Some("2026-09-01".into());
         append_manifest(sync.path(), &entry).unwrap();
         entry.expiry = None;
@@ -4176,13 +4334,13 @@ pub(crate) mod tests {
     fn aliases_do_not_displace_legacy_history() {
         let mut ring = FileRing::default();
         for n in 0..FILE_RING_CAPACITY {
-            ring.record("", &n.to_string());
-            ring.record("", &format!("v2:{n}"));
+            ring.settle("", &n.to_string(), Some(&format!("v2:{n}")));
         }
         assert!(ring.contains("", "0") && ring.contains("", "v2:0"));
         ring.record("", "next");
         ring.record("", "v2:next");
         assert!(!ring.contains("", "0") && !ring.contains("", "v2:0"));
+        assert!(!ring.stable_owners.contains_key("v2:0"));
     }
 
     #[test]
