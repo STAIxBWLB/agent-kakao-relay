@@ -2082,25 +2082,24 @@ fn driver_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// One name, looked for in `dirs` and then on PATH.
-fn driver_named(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter()
-        .map(|dir| dir.join(name))
-        .find(|path| crate::cli_path::is_executable(path))
-        .or_else(|| crate::cli_path::resolve_program(name))
-}
-
-/// Only the current name: a legacy `axhelper` has no `status`, and the
-/// driver in use must have it.
+/// Only search the supplied directories. Tests can use synthetic drivers
+/// here without consulting the machine's PATH.
 fn find_driver(dirs: &[PathBuf]) -> Option<PathBuf> {
-    driver_named(DRIVER_NAME, dirs)
+    dirs.iter()
+        .map(|dir| dir.join(DRIVER_NAME))
+        .find(|path| crate::cli_path::is_executable(path))
 }
 
 /// The driver to run: `agent-kakao-driver` next to the relay, in
 /// `~/.agent-kakao-relay/bin` or on PATH. An ungranted one is run anyway: its
 /// `status` reports the missing grant, and every other command fails with it.
 pub fn driver_path() -> Option<PathBuf> {
-    find_driver(&driver_dirs())
+    // Unit tests inject their own clients and file UIs. Falling back to
+    // an installed driver here can close a real window after a fake read.
+    if cfg!(test) {
+        return None;
+    }
+    find_driver(&driver_dirs()).or_else(|| crate::cli_path::resolve_program(DRIVER_NAME))
 }
 
 /// Resolve `files.helper` to the driver, or disable file UI collection.
@@ -6648,14 +6647,8 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
         fake_helper(&legacy_dir, LEGACY_DRIVER_NAME, "#!/bin/sh\nexit 0\n");
         fake_helper(&both_dir, LEGACY_DRIVER_NAME, "#!/bin/sh\nexit 0\n");
 
-        // PATH may hold a real driver on this machine; never the legacy one.
-        let found = find_driver(std::slice::from_ref(&legacy_dir));
-        assert!(
-            found
-                .as_ref()
-                .is_none_or(|path| !path.ends_with(LEGACY_DRIVER_NAME)),
-            "{found:?}"
-        );
+        assert_eq!(find_driver(std::slice::from_ref(&legacy_dir)), None);
+        assert_eq!(driver_path(), None);
 
         fake_helper(&both_dir, DRIVER_NAME, "#!/bin/sh\nexit 0\n");
         assert_eq!(
@@ -6666,8 +6659,6 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
 
     #[test]
     fn files_helper_accepts_current_and_legacy_driver_names() {
-        // Whether a driver is installed on this machine decides which arm
-        // comes back; what must never happen is the "unknown value" arm.
         for alias in [
             "auto",
             "",
@@ -6679,13 +6670,13 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
                 helper: alias.to_string(),
                 ..FilesConfig::default()
             };
-            match resolve_ax_helper(&cfg) {
-                FileUiBackend::AxHelper(_) => {}
-                FileUiBackend::Disabled(warning) => assert!(
-                    warning.contains(&format!("no {DRIVER_NAME} binary found")),
-                    "{alias:?}: {warning}"
-                ),
-            }
+            let FileUiBackend::Disabled(warning) = resolve_ax_helper(&cfg) else {
+                panic!("unit tests must not resolve an installed driver");
+            };
+            assert!(
+                warning.contains(&format!("no {DRIVER_NAME} binary found")),
+                "{alias:?}: {warning}"
+            );
         }
     }
 

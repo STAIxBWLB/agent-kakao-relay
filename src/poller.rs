@@ -456,24 +456,32 @@ fn poll_once_with_guard(
             "files: enabled but files.download_dir is not set; skipping",
         );
     }
-    let file_ui: Box<dyn RoomFileUi> =
-        file_ui.unwrap_or_else(|| match files::resolve_ax_helper(&config.files) {
-            files::FileUiBackend::AxHelper(binary) => Box::new(files::AxHelperUi {
-                binary,
-                snapshot_dir: Some(state_dir.join("snapshots")),
-                accept_nonfriend_warning: config.files.accept_nonfriend_warning,
-            }),
-            files::FileUiBackend::Disabled(reason) => {
-                if files_on {
-                    files::log_disabled_backend_once(state_dir, &reason);
-                }
-                files_on = false;
-                can_close = false;
-                Box::new(files::SystemEventsUi {
-                    runner: &crate::kakao_window::OsaScript,
-                })
+    // Integration tests link the normal library. In a no-UI cycle, skip
+    // driver discovery itself as well as the UI calls.
+    let backend = || {
+        if ui_disabled() {
+            files::FileUiBackend::Disabled("UI disabled".into())
+        } else {
+            files::resolve_ax_helper(&config.files)
+        }
+    };
+    let file_ui: Box<dyn RoomFileUi> = file_ui.unwrap_or_else(|| match backend() {
+        files::FileUiBackend::AxHelper(binary) => Box::new(files::AxHelperUi {
+            binary,
+            snapshot_dir: Some(state_dir.join("snapshots")),
+            accept_nonfriend_warning: config.files.accept_nonfriend_warning,
+        }),
+        files::FileUiBackend::Disabled(reason) => {
+            if files_on {
+                files::log_disabled_backend_once(state_dir, &reason);
             }
-        });
+            files_on = false;
+            can_close = false;
+            Box::new(files::SystemEventsUi {
+                runner: &crate::kakao_window::OsaScript,
+            })
+        }
+    });
 
     // An expansion needs the window its read kept open, and only the
     // close path closes that window, so it needs a backend that can close.
@@ -7868,7 +7876,8 @@ esac
                 name: name.to_string(),
                 size_bytes: Some(1024),
                 size_label: "1.0KB".to_string(),
-                expiry: Some("2027-06-03".to_string()),
+                // These tests age the press itself, independent of the calendar.
+                expiry: None,
                 pressed_at: state::fmt_kst(&(state::now_kst() - chrono::Duration::days(days_ago))),
                 message_id: None,
                 awaiting: None,
@@ -7876,6 +7885,18 @@ esac
             },
         );
         ring.save(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recent_pending_press_survives_after_the_old_fixture_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, _, downloads) = dialog_rig(dir, &["Quiet"]);
+        seed_pending(dir, "late.pdf", 0);
+        let mut ring = files::FileRing::load(dir);
+        let later = chrono::NaiveDate::from_ymd_opt(2028, 6, 5).unwrap();
+        let report = files::reconcile_pending(&mut ring, &downloads, &config.sync_root(), later);
+        assert_eq!((report.still_pending, report.expired), (1, 0));
     }
 
     fn seed_last_read(dir: &Path) {
