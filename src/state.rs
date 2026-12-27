@@ -815,6 +815,12 @@ where
 }
 
 impl RuntimeInfo {
+    pub(crate) fn kakao_block<'a>(&'a self, photo_review: Option<&'a str>) -> Option<&'a str> {
+        photo_review
+            .or(self.block_logged.as_deref())
+            .or(self.collection_error.as_deref())
+    }
+
     pub fn queue_manual(&mut self, id: String, names: Vec<String>) -> bool {
         if self.cycle_in_progress || self.pending_manual.is_some() || self.manual_active.is_some() {
             return false;
@@ -928,6 +934,7 @@ struct KakaoHeartbeat<'a> {
     ready: Option<bool>,
     detail: Option<&'a str>,
     driver: Option<&'a str>,
+    block: Option<&'a str>,
 }
 
 /// Write `status/relay.json` on the bus. Called by the independent heartbeat
@@ -1000,6 +1007,7 @@ pub fn write_heartbeat(
             ready: runtime.kakao_ready,
             detail: runtime.kakao_detail.as_deref(),
             driver: runtime.kakao_driver.as_deref(),
+            block: runtime.kakao_block(crate::files::photo_review(state_dir)),
         },
         send_enabled: config.send.enabled,
         sync_root: sync_root.display().to_string(),

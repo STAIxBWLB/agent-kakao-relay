@@ -1085,6 +1085,13 @@ fn poll_once_with_guard(
                         .get(&slug)
                         .and_then(|room| room.blocker.as_ref())
                         .is_some_and(|b| b.cause == kakao::BlockerCause::MessageStorageFailed);
+                // A partial first batch may have advanced high_water. Its
+                // resume point keeps the original empty mark until retry.
+                let first_collection = !dedupe.high_water.contains_key(&chat.name)
+                    || dedupe
+                        .resume
+                        .get(&chat.name)
+                        .is_some_and(|point| point.mark.is_empty());
                 // A partial dump can omit the failed row. Filing a later row
                 // would anchor the next read past it, even if we kept the point.
                 // Keep a pending resume out of the planner until the next
@@ -1096,9 +1103,6 @@ fn poll_once_with_guard(
                     dedupe.resume.remove(&chat.name)
                 };
                 count.read = output.messages.len();
-                // Only the first read needs a cutoff for historical photos.
-                // Later batches already use the room mark in should_write.
-                let first_collection = !dedupe.high_water.contains_key(&chat.name);
                 let plan = filing::filing_plan(
                     &output.messages,
                     config.read_limit as usize,
@@ -7353,6 +7357,59 @@ esac
         TEST_READ_CLOCK.set(None);
         TEST_TODAY.with(|day| day.set(prior));
         report
+    }
+
+    #[test]
+    fn partial_first_collection_keeps_the_photo_cutoff_through_a_write_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = night_photo_rig(dir, false, true);
+        let driver = client.driver();
+        let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+            BUDDY,
+            &[
+                ("Ari", "photo", "20:00", Some("2026-10-07")),
+                ("Ari", "middle", "07:30", Some("2026-10-08")),
+                ("Ari", "photo", "21:00", None),
+            ],
+        )))
+        .unwrap();
+        dump["photo_sha256"] = "a".repeat(64).into();
+        std::fs::write(
+            format!("{}.read.{BUDDY}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        let room = config.sync_root().join("messages").join("sample-buddy");
+        std::fs::create_dir_all(&room).unwrap();
+        let blocked = room.join("2026-10-08");
+        std::fs::write(&blocked, "fixture").unwrap();
+
+        let first = night_photo_cycle(dir, &config, &client);
+        assert_eq!(first.new_messages, 1);
+        assert!(first.rooms[0].error.is_some());
+        let marks = DedupeStore::load(dir).unwrap();
+        assert!(marks.high_water.contains_key(BUDDY));
+        assert!(marks.resume[BUDDY].mark.is_empty());
+
+        std::fs::remove_file(blocked).unwrap();
+        let retry = night_photo_cycle(dir, &config, &client);
+        assert_eq!(
+            (retry.new_messages, retry.files_captured, retry.files_failed),
+            (2, 0, 0)
+        );
+        assert!(retry.rooms[0].error.is_none());
+        assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
+        assert_eq!(
+            log_count(dir, "1 photo skipped (outside first collection day)"),
+            2
+        );
+        assert_eq!(night_photo_cycle(dir, &config, &client).new_messages, 0);
+        assert_eq!(filed(&config, "id").len(), 3);
+        assert!(!driver_args(driver)
+            .iter()
+            .any(|call| call.starts_with("download-photo ")));
+        assert!(!config.sync_root().join("media/captured.jsonl").exists());
     }
 
     #[test]

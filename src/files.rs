@@ -88,6 +88,7 @@ pub const AWAITING_PRESS_UNKNOWN: &str = "press-result-unknown";
 /// The driver's refusal while the room's window has a dialog on it.
 const DIALOG_OPEN: &str = "a dialog is open on the room's window";
 const SAVE_ROW_CHANGED: &str = "[SAVE_ROW_CHANGED] file row no longer matches";
+const OUTDATED_DRIVER: &str = "[OUTDATED_DRIVER]";
 const MAX_ROW_RELISTS: usize = 2;
 /// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
@@ -577,6 +578,17 @@ struct FileReceipt {
 
 type Receipts = HashMap<String, Vec<FileReceipt>>;
 
+fn receipt_hash(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn save_receipts(dir: &Path, receipts: &Receipts) -> Result<(), String> {
+    let bytes = serde_json::to_vec(receipts).map_err(|err| err.to_string())?;
+    crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(|err| {
+        format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
+    })
+}
+
 fn load_receipts(dir: &Path) -> Result<Receipts, String> {
     match crate::atomic_file::open_regular(&dir.join(RECEIPTS)) {
         Ok(file) => serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| {
@@ -756,6 +768,14 @@ impl FileRing {
             dropped: file.dropped,
             state_dir: Some(state_dir.to_path_buf()),
         };
+        let open_requests: HashSet<_> = file
+            .pending
+            .values()
+            .flatten()
+            .map(|entry| receipt_hash(&entry.key))
+            .collect();
+        let photo_pending = photos::pending(state_dir);
+        let before = ring.receipts.len();
         // Retain the previous identity as evidence for an older-mtime
         // replacement. path_claimed excludes only the same occupant.
         ring.claimed_paths
@@ -764,8 +784,29 @@ impl FileRing {
                     ring.claimed_files.entry(path.clone()).or_insert(identity);
                     true
                 }
-                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Only a durable claim for the latest receipt proves that
+                    // the append finished. A lost ring update may leave just
+                    // an older claim, or no claim at all, even for adoption.
+                    let slot = receipt_hash(path);
+                    if !photo_pending
+                        && ring.receipts.get(&slot).is_some_and(|history| {
+                            history.last().is_some_and(|last| {
+                                ring.claimed_files.get(path) == Some(&last.identity)
+                            }) && !history.iter().any(|r| open_requests.contains(&r.request))
+                        })
+                    {
+                        ring.receipts.remove(&slot);
+                    }
+                    false
+                }
+                Err(_) => true,
             });
+        if ring.receipts.len() != before {
+            if let Err(error) = save_receipts(state_dir, &ring.receipts) {
+                state::log_line(state_dir, &error);
+            }
+        }
         ring.claimed_files
             .retain(|path, _| ring.claimed_paths.contains(path));
         for (room, entries) in file.pending {
@@ -870,10 +911,11 @@ impl FileRing {
             .collect();
         // An exact legacy match can reserve only its own stable occurrence.
         // In particular an earlier press without an expiry has no alias.
-        let mut exact: HashSet<_> = rows
+        let mut exact: HashMap<_, _> = rows
             .iter()
-            .filter(|row| row.3)
-            .map(|row| row.1.as_str())
+            .enumerate()
+            .filter(|(_, row)| row.3)
+            .map(|(index, row)| (row.1.clone(), index))
             .collect();
         let owners = self.stable_owners.get(room);
         let settled = self
@@ -890,17 +932,27 @@ impl FileRing {
         let mut available: HashMap<&str, usize> = HashMap::new();
         let mut unlinked: HashMap<&str, usize> = HashMap::new();
         for (alias, owner) in settled.chain(pending) {
-            if owner.is_some_and(|key| exact.remove(key.as_str())) {
-                continue;
-            }
             let base = alias
                 .split_once('#')
                 .map_or(alias.as_str(), |(base, _)| base);
-            if owner.is_none() {
+            let Some(key) = owner else {
                 *unlinked.entry(base).or_default() += 1;
-            } else {
-                *available.entry(base).or_default() += 1;
+                continue;
+            };
+            if let Some(&index) = exact.get(key) {
+                // The date-free key already fixes the name and size. A different
+                // stable base proves a different expiry. Leave that occurrence
+                // available in case its sender or displayed time has changed.
+                let (_, _, wanted, matched) = &mut rows[index];
+                *matched = wanted
+                    .as_deref()
+                    .is_none_or(|expiry_key| expiry_key == base);
+                if *matched {
+                    exact.remove(key);
+                    continue;
+                }
             }
+            *available.entry(base).or_default() += 1;
         }
         // A pending press without an alias cannot own a settled entry.
         for press in self.pending_for(room) {
@@ -909,8 +961,8 @@ impl FileRing {
         // Older files.json snapshots stored the two rings without links.
         // Preserve their conservative reservation only for those entries,
         // so a single old capture cannot hide a genuinely new second file.
-        for (_, key, base, _) in &rows {
-            if exact.contains(key.as_str()) {
+        for (_, key, base, matched) in &rows {
+            if *matched && exact.contains_key(key) {
                 if let Some(count) = base.as_ref().and_then(|b| unlinked.get_mut(b.as_str())) {
                     *count = count.saturating_sub(1);
                 }
@@ -920,7 +972,7 @@ impl FileRing {
             *available.entry(base).or_default() += count;
         }
         let mut next = HashMap::new();
-        for (_, _, stable, matched) in &mut rows {
+        for (_, key, stable, matched) in &mut rows {
             if *matched {
                 continue;
             }
@@ -929,6 +981,17 @@ impl FileRing {
                 *count -= 1;
                 *matched = true;
                 continue;
+            }
+            // A new press must not overwrite a pending press's key or alias.
+            // Start beyond all occurrences in this listing and keep stored keys.
+            if self.contains(room, key) {
+                let legacy = key
+                    .split_once('#')
+                    .map_or(key.as_str(), |(base, _)| base)
+                    .to_owned();
+                while self.contains(room, key) {
+                    *key = occurrence(&mut occurrences, legacy.clone());
+                }
             }
             let mut alias = occurrence(&mut next, base.clone());
             while self.contains(room, &alias) {
@@ -1507,8 +1570,8 @@ fn append_capture(
     let identity = file_identity(saved).map_err(|err| {
         format!("cannot identify downloaded file: {err}. Check the download and retry.")
     })?;
-    let slot = format!("{:x}", Sha256::digest(entry.saved_path.as_bytes()));
-    let request = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let slot = receipt_hash(&entry.saved_path);
+    let request = receipt_hash(key);
     let (last, reused) = latest_capture(&path, &entry.saved_path)?;
     let receipts = ring.receipts.entry(slot).or_default();
     // Keep the last committed receipt until its successor actually appears
@@ -1567,12 +1630,7 @@ fn append_capture(
             request,
         });
         if let Some(dir) = &ring.state_dir {
-            let bytes = serde_json::to_vec(&ring.receipts).map_err(|err| err.to_string())?;
-            crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(
-                |err| {
-                    format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
-                },
-            )?;
+            save_receipts(dir, &ring.receipts)?;
         }
         write()?;
     }
@@ -2449,7 +2507,7 @@ impl RoomFileUi for AxHelperUi {
         .map_err(|error| {
             if error.ends_with("press-save needs a window title and a row index") {
                 format!(
-                    "[REFUSED] outdated {DRIVER_NAME}. Update the driver for checked file saves"
+                    "{OUTDATED_DRIVER} outdated {DRIVER_NAME}. Update the driver for checked file saves"
                 )
             } else if error == format!("{DRIVER_NAME} press-save: {SAVE_ROW_CHANGED}") {
                 SAVE_ROW_CHANGED.to_string()
@@ -2593,8 +2651,8 @@ pub struct CaptureReport {
     /// Rows left for a later cycle by `per_cycle_limit`, also counted
     /// in `skipped`.
     pub capped: u32,
-    /// Why this pass could save nothing: the ring still has to be
-    /// seeded from the capture manifest and that failed. Also in
+    /// Why capture stopped, for example an unreadable download folder,
+    /// file state, receipt file or capture manifest. Also in
     /// `errors`.
     pub deferred: Option<String>,
     /// Why this room saved no file when the ring seeded from the manifest
@@ -3008,6 +3066,14 @@ pub fn capture_room(
                                         "press Save for {:?} in {room}: {err}",
                                         file.name
                                     ));
+                                    break 'pass;
+                                }
+                                // The old driver rejected the argument before
+                                // touching the window. Stop this pass, but let
+                                // normal room cleanup close the window.
+                                Err(err) if err.starts_with(OUTDATED_DRIVER) => {
+                                    report.failed += 1;
+                                    report.errors.push(err);
                                     break 'pass;
                                 }
                                 // Refused before any input (not exactly one
@@ -4337,7 +4403,10 @@ pub(crate) mod tests {
                 return Err(err.clone());
             }
             if let Some((name, len)) = self.saves.get(&row_index) {
-                fs::write(self.download_dir.join(name), vec![b'x'; *len]).unwrap();
+                let mut saved = fs::File::create(self.download_dir.join(name)).unwrap();
+                saved.write_all(&vec![b'x'; *len]).unwrap();
+                // A coarse filesystem clock can otherwise predate this press.
+                saved.set_modified(SystemTime::now()).unwrap();
             }
             Ok(self.replies.get(&row_index).cloned().unwrap_or_default())
         }
@@ -4683,6 +4752,178 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read(&source).unwrap(), b"saved");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    // A fresh load on every pass exercises both pending and settled records.
+    fn expiry_pass(
+        downloads: &Path,
+        sync: &Path,
+        state: &Path,
+        expiry: &str,
+        saved: &str,
+    ) -> (CaptureReport, Vec<String>) {
+        let rows = vec![row(
+            0,
+            true,
+            &["orchard.pdf", expiry, "Size: 1.0KB", "1:00 PM"],
+        )];
+        let ui = FakeUi::new(downloads, rows).with_save(0, saved, 1024);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(state),
+            &files_config(downloads),
+            "Orchard",
+            "orchard",
+            sync,
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        (report, ui.calls())
+    }
+
+    #[test]
+    fn different_expiry_saves_once_per_date_across_restarts() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass = |expiry, saved| {
+            let (report, calls) =
+                expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            (report.captured, calls)
+        };
+        for (expiry, saved) in [
+            ("Expiry : ~6/3/2027", name),
+            ("Expiry : ~6/4/2027", "orchard (1).pdf"),
+        ] {
+            let (captured, calls) = pass(expiry, saved);
+            assert_eq!(calls, ["scroll", "list", "save:0"]);
+            assert_eq!(captured, 1);
+            assert_eq!(pass(expiry, saved).1, ["scroll", "list"]);
+        }
+        assert_eq!(pass("Expiry : ~6/3/2027", name).1, ["scroll", "list"]);
+        let dates: Vec<_> = manifest_lines(sync.path())
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Captured>(line)
+                    .unwrap()
+                    .expiry
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(dates, ["2027-06-03", "2027-06-04"]);
+
+        // An upgrade with only the date-free key cannot prove a different expiry.
+        let mut legacy = FileRing {
+            seeded: true,
+            ..FileRing::default()
+        };
+        legacy.record(
+            "Orchard",
+            &file_key("Orchard", None, Some("1:00 PM"), name, "1.0KB"),
+        );
+        legacy.save(state.path()).unwrap();
+        let before = fs::read(state.path().join("files.json")).unwrap();
+        assert_eq!(
+            pass("Expiry : ~6/4/2027", "orchard (2).pdf").1,
+            ["scroll", "list"]
+        );
+        assert_eq!(fs::read(state.path().join("files.json")).unwrap(), before);
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn different_expiry_retry_keeps_both_dates_without_another_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass =
+            |expiry, saved| expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
+        let first = "Expiry : ~6/3/2027";
+        let second = "Expiry : ~6/4/2027";
+        let copy = "orchard (1).pdf";
+        let (saved, calls) = pass(first, name);
+        assert_eq!(saved.captured, 1);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+
+        // The second download lands but the manifest cannot be appended.
+        let manifest = sync.path().join("media/captured.jsonl");
+        let backup = sync.path().join("first.jsonl");
+        fs::rename(&manifest, &backup).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let (failed, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+        assert_eq!((failed.captured, failed.failed), (0, 1));
+        assert!(
+            failed
+                .errors
+                .iter()
+                .any(|error| error.contains("manifest line for")),
+            "{:?}",
+            failed.errors
+        );
+        let ring = FileRing::load(state.path());
+        let pending = ring.pending_for("Orchard");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].expiry.as_deref(), Some("2027-06-04"));
+        assert!(ring.path_claimed(&downloads.path().join(name)));
+
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&backup, &manifest).unwrap();
+        let (retried, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list"]);
+        assert_eq!(retried.captured, 1, "{:?}", retried.errors);
+        assert!(FileRing::load(state.path())
+            .pending_for("Orchard")
+            .is_empty());
+        assert_eq!(pass(first, name).1, ["scroll", "list"]);
+        assert_eq!(pass(second, copy).1, ["scroll", "list"]);
+        let entries = manifest_values(sync.path());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["expiry"], "2027-06-03");
+        assert_eq!(entries[1]["expiry"], "2027-06-04");
+        for (entry, file) in entries.iter().zip([name, copy]) {
+            assert_eq!(
+                entry["saved_path"],
+                downloads.path().join(file).display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn different_expiry_preserves_an_earlier_pending_press_and_its_alias() {
+        let name = "orchard.pdf";
+        let key = file_key("", None, Some("1:00 PM"), name, "1.0KB");
+        let mut ring = FileRing::default();
+        ring.add_pending("", pending_entry(&key, name, 1024, &now_local_string()));
+        let first_alias = ring.pending_aliases[&key].clone();
+        let rows = parse_rows(&[
+            row(
+                0,
+                true,
+                &[name, "Expiry : ~6/4/2027", "Size: 1.0KB", "1:00 PM"],
+            ),
+            row(
+                1,
+                true,
+                &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", "1:01 PM"],
+            ),
+        ]);
+        let pass = ring.match_pass("", rows.clone());
+        assert!(!pass[0].3 && pass[1].3);
+        assert_ne!(pass[0].1, key);
+        let mut added = pending_entry(&pass[0].1, name, 1024, &now_local_string());
+        added.expiry = Some("2027-06-04".into());
+        ring.pending_aliases
+            .insert(added.key.clone(), pass[0].2.clone().unwrap());
+        ring.add_pending("", added);
+        assert_eq!(ring.pending_for("").len(), 2);
+        assert_eq!(ring.pending_aliases[&key], first_alias);
+        assert!(ring.match_pass("", rows).iter().all(|row| row.3));
     }
 
     #[test]
@@ -7058,6 +7299,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn receipt_retirement_requires_a_missing_settled_claim_and_no_open_request() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
+        let names = ["gone.pdf", "here.pdf", "pending.pdf", "retry.pdf"];
+        for name in names {
+            fs::write(downloads.path().join(name), [0; 1024]).unwrap();
+            ring.add_pending("Garden", pending_entry(name, name, 1024, &pressed));
+        }
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!(report.promoted, 4, "{:?}", report.errors);
+
+        // A pending press or a replacement whose append outlived the ring
+        // update must still be identifiable if the download returns.
+        let saved = |name: &str| downloads.path().join(name).display().to_string();
+        ring.add_pending(
+            "Garden",
+            pending_entry("pending.pdf", "pending.pdf", 1024, &pressed),
+        );
+        ring.claimed_files
+            .insert(saved("retry.pdf"), "previous".into());
+        ring.persist().unwrap();
+        for name in ["gone.pdf", "pending.pdf", "retry.pdf"] {
+            fs::remove_file(saved(name)).unwrap();
+        }
+        let journal = state.path().join("photo-pending.json");
+        fs::write(&journal, "unreadable journal").unwrap();
+        assert_eq!(FileRing::load(state.path()).receipts.len(), 4);
+        fs::remove_file(journal).unwrap();
+
+        let restarted = FileRing::load(state.path());
+        assert_eq!(restarted.receipts.len(), 3);
+        let disk = load_receipts(state.path()).unwrap();
+        assert_eq!(disk.len(), 3);
+        for name in names {
+            assert_eq!(
+                disk.contains_key(&receipt_hash(&saved(name))),
+                name != "gone.pdf"
+            );
+        }
+        assert_eq!(manifest_lines(sync.path()).len(), 4);
+    }
+
+    #[test]
     fn a_failed_receipt_write_leaves_no_line_and_retries_without_a_press() {
         let downloads = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
@@ -8226,9 +8513,18 @@ esac
             temp.path(),
             "legacy-driver",
             r#"#!/bin/sh
-case "$3" in
-  *[!0-9]*) echo '{"error":"press-save needs a window title and a row index"}'; exit 1 ;;
-  *) touch "$0.pressed"; echo '{"ok":true}' ;;
+case "$1" in
+  scroll-bottom) echo '{"ok":true}' ;;
+  rows)
+    echo '{"index":4,"texts":["one.pdf","Size: 4 B"],"has_save":true}'
+    echo '{"index":5,"texts":["two.pdf","Size: 4 B"],"has_save":true}' ;;
+  press-save)
+    cat > /dev/null
+    echo "$3" >> "$0.attempts"
+    case "$3" in
+      *[!0-9]*) echo '{"error":"press-save needs a window title and a row index"}'; exit 1 ;;
+      *) touch "$0.pressed"; echo '{"ok":true}' ;;
+    esac ;;
 esac
 "#,
         );
@@ -8237,9 +8533,35 @@ esac
             snapshot_dir: None,
             accept_nonfriend_warning: false,
         };
-        let error = ui.press_save("Garden", &save_target(4)).unwrap_err();
-        assert!(error.contains("outdated") && error.contains("Update the driver"));
+        let mut ring = FileRing::default();
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(temp.path()),
+            "Garden",
+            "garden",
+            temp.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(report.failed, 1);
+        assert!(!report.keep_windows && !report.complete());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.starts_with(OUTDATED_DRIVER)
+                    && error.contains("Update the driver"))
+        );
+        assert_eq!(
+            fs::read_to_string(binary.with_extension("attempts")).unwrap(),
+            "v2:4\n"
+        );
         assert!(!binary.with_extension("pressed").exists());
+        assert!(ring.pending_for("Garden").is_empty());
+        assert!(ring.receipts.is_empty() && ring.claimed_paths.is_empty());
     }
 
     #[cfg(unix)]

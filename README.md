@@ -148,7 +148,7 @@ macOS may attribute access to the app starting the check. The program and identi
 
 ### Upgrading an existing installation
 
-Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. Identical programs stay in place. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
+Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. The installer leaves both programs in place when both signed files match byte for byte. Rebuilding the same version with a different signing time can change those bytes and trigger replacement. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
 
 - **Missing command link.** After verifying the programs and receipt, setup offers to restore only the missing `akakao` link. Confirm to restore it, then rerun setup to upgrade. A different command at that path stays untouched.
 - **Profile left after removal.** If both `bin` and `bin.previous` are absent, confirm a fresh installation to add the programs and link. Existing settings, state, UI token and unrelated files stay in place. Review the settings before starting.
@@ -157,7 +157,7 @@ Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately
 
 ### Removal
 
-Stop foreground runs. Review any pending send or rename before proceeding. Run `akakao uninstall --lang en`, read the confirmation and type `yes` only to proceed. Removal checks the installation receipt and login definition, unloads an owned service, then removes the installed programs, matching link, configuration, UI token and known local state. An ownership conflict or an uncertain send stops removal. Unrelated files, collected data, downloads, keychain identities and macOS grant settings are retained. For deliberate deletion follow [Removing records](#removing-records).
+Stop foreground runs. Review any pending send or rename before proceeding. Run `akakao uninstall --lang en`, read the confirmation and type `yes` only to proceed. Removal checks the installation receipt and login definition, unloads an owned service, then removes the installed programs, matching link, configuration, UI token and known local state. This includes the relay's own `dedupe.json.corrupt-*` and `files.json.corrupt-*` backups, which can contain room titles and pending filenames. An ownership conflict or an uncertain send stops removal. Unrelated files, collected data, downloads, keychain identities and macOS grant settings are retained. For deliberate deletion follow [Removing records](#removing-records).
 
 ## Configuration
 
@@ -228,7 +228,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If collection is blocked, a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
@@ -298,7 +298,7 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 Reading an enabled room records photo placeholders. The relay ignores `media.cache_dirs`. Experimental single-photo downloads require both `files.photos_enabled: true` and `photos_allowed: true` on the room in addition to the ordinary file settings below. Both photo settings default to false. Restart after editing the configuration. Use a private download folder with no competing writers. A single unrelated arrival can look like the requested download.
 
-A photo is eligible for download only if it is the sole content of a newly recorded message within the last `read_limit` messages. On the first collection of a room, it skips photos dated outside the collection day and logs the count without recording a failure. Undated photos can still qualify. Once the room has a saved message timestamp, a 03:00 run can also download new photos from the previous evening. The relay links each accepted image to its message ID.
+A photo is eligible for download only if it is the sole content of a newly recorded message within the last `read_limit` messages. On the first collection of a room, it skips photos dated outside the collection day and logs the count without recording a failure. The same limit applies when resuming that first collection after a write failure. Undated photos can still qualify. On subsequent collections, a 03:00 run can also download new photos from the previous evening. The relay links each accepted image to its message ID.
 
 The room budget limits when a new download may start. After the driver replies, the relay waits up to 60 seconds for one new file to stay unchanged for 3 seconds. Only the last photo in a room can extend the pass beyond the budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including unavailable or deferred file capture, an incomplete transcript, photos outside the read window, the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
 
@@ -316,7 +316,7 @@ A pending `Save` request accepts only a file modified at or after the start of t
 
 After three days or past the file's expiry date, the relay logs any request that still has no match. It drops an ordinary request and can reconsider the row if it is still eligible. If a confirmation dialog was declined, closed or left unanswered, save the file manually. The relay will not press `Save` again for that request. If the result of the press is unknown, the request stays pending and protected against another press until a matching file arrives.
 
-Before appending a manifest line, the relay saves its fractional-second `captured_at` and hashes of the path, file identity and request in `state/file-receipts.json`. In either folder layout, a retry checks this record against the manifest. If the relay cannot tell a replacement from a retry, it reports the problem and leaves the request open. Check the file and manifest before retrying.
+Before appending a manifest line, the relay saves its fractional-second `captured_at` and hashes of the path, file identity and request in `state/file-receipts.json`. In either folder layout, a retry checks this record against the manifest. If the relay cannot tell a replacement from a retry, it reports the problem and leaves the request open. Check the file and manifest before retrying. When a download disappears, the relay removes its receipt only if the saved claim matches the latest receipt and no open request needs it. A pending photo review suspends this cleanup.
 
 If the download folder, `state/files.json` or `state/file-receipts.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore access or recover a damaged receipt file from backup before retrying. Malformed `files.json` is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
 

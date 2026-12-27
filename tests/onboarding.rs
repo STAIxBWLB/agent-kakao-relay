@@ -1,6 +1,6 @@
 //! All processes run under an invented HOME. Only the sibling mock driver
 //! can be called and no command can query or change a real launchd domain.
-use agent_kakao_relay::{cli_views::service_id, config::Config};
+use agent_kakao_relay::{cli_views::service_id, config::Config, state};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -159,12 +159,17 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     for (grants, input) in [
         (("denied", "granted"), yes),
         (("granted", "unknown"), yes),
-        (GRANTED, ""),
-        (GRANTED, "\n\n"),
-        (GRANTED, "\nSample Buddy\nno\n"),
+        (GRANTED, "\nBad\tTitle\n"),
         (GRANTED, "~/Documents\nSample Buddy\nyes\n"),
     ] {
         run(home, &setup, grants, input, 1);
+        assert!(!calls.exists() && !config.exists() && !profile.join("state").exists());
+        assert!(!data.exists() && !home.join("Library").exists());
+    }
+    for input in ["", "\n\n", "\nSample Buddy\nno\n"] {
+        let cancelled = run(home, &setup, GRANTED, input, 0);
+        assert!(String::from_utf8_lossy(&cancelled.stdout).contains("취소했습니다"));
+        assert!(cancelled.stderr.is_empty());
         assert!(!calls.exists() && !config.exists() && !profile.join("state").exists());
         assert!(!data.exists() && !home.join("Library").exists());
     }
@@ -228,6 +233,76 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
 }
 
 #[test]
+fn uninstall_removes_generated_dedupe_and_file_backups_only() {
+    for snapshot in ["dedupe.json", "files.json"] {
+        let tmp = rig();
+        let home = tmp.path();
+        let state = home.join(".agent-kakao-relay/state");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join(snapshot), r#"{"rings":{"Sample Room":"#).unwrap();
+        if snapshot == "dedupe.json" {
+            agent_kakao_relay::poller::DedupeStore::load(&state).unwrap();
+        } else {
+            agent_kakao_relay::files::FileRing::load(&state);
+        }
+        let prefix = format!("{snapshot}.corrupt-");
+        let backup = fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .unwrap()
+            .path();
+        let other = state.join(format!("{prefix}2003-05-16T081752-0400-12"));
+        fs::write(&other, "fixture").unwrap();
+        let keep = [
+            format!("{prefix}notes"),
+            format!("{prefix}2003-04-31T081752+0900-0"),
+            format!("{prefix}2003-05-16T081752+0900-01"),
+            format!("{prefix}2003-05-16T081752+0900-0.txt"),
+            "other.json.corrupt-2003-05-16T081752+0900-1".to_string(),
+        ];
+        for name in &keep {
+            fs::write(state.join(name), "unrelated").unwrap();
+        }
+        let link = state.join(format!("{prefix}2003-05-16T081752+0900-3"));
+        symlink(state.join(&keep[0]), &link).unwrap();
+        run(home, &["uninstall"], GRANTED, "no\n", 0);
+        assert!(backup.exists() && other.exists());
+        run(home, &["uninstall"], GRANTED, "yes\n", 0);
+        assert!(!backup.exists() && !other.exists(), "{snapshot}");
+        assert!(link.is_symlink());
+        for name in keep {
+            assert_eq!(fs::read_to_string(state.join(name)).unwrap(), "unrelated");
+        }
+    }
+}
+
+#[test]
+fn uninstall_removes_generated_dumps_but_keeps_unrelated_files() {
+    let tmp = rig();
+    let home = tmp.path();
+    let state = home.join(".agent-kakao-relay/state");
+    let dumps = [
+        "snapshots/status-20261125-120000-123.json",
+        "snapshots/dialog-20261125-120000-124.json",
+        "stale-dumps/20261125-120000-123-sample-room.json",
+        "would-skip-dumps/20261125-120000-123456789.json",
+    ];
+    for name in dumps {
+        let file = state.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "{}").unwrap();
+    }
+    let unrelated = state.join("snapshots/status-notes.json");
+    fs::write(&unrelated, "keep").unwrap();
+    run(home, &["uninstall"], GRANTED, "yes\n", 0);
+    for name in dumps {
+        assert!(!state.join(name).exists(), "{name}");
+    }
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
 fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
     let tmp = rig();
     let home = tmp.path();
@@ -283,19 +358,39 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         "sync_root: ~/bus\n",
     )
     .unwrap();
-    fs::create_dir_all(home.join("bus/status")).unwrap();
-    for (ready, failing) in [(false, false), (true, true), (false, true), (true, false)] {
-        let rooms = if failing {
-            json!([{"slug":"fixture-room","count":2}])
-        } else {
-            json!([])
-        };
-        let heartbeat = json!({
-            "state":"running", "heartbeat_at": jiff::Timestamp::now().to_string(),
-            "kakao":{"ready":ready,"detail":"fixture-detail"}, "rooms_failing":rooms
-        });
-        fs::write(home.join("bus/status/relay.json"), heartbeat.to_string()).unwrap();
-        let code = i32::from(!ready || failing);
+    let dir = home.join(".agent-kakao-relay/state");
+    let config = Config {
+        sync_root: home.join("bus").display().to_string(),
+        timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
+        ..Config::default()
+    };
+    state::ensure_bus_dirs(&config.sync_root()).unwrap();
+    let mut runtime = state::RuntimeInfo {
+        kakao_detail: Some("fixture-detail".into()),
+        ..Default::default()
+    };
+    for (ready, failing, blocked) in [
+        (true, false, true),
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+    ] {
+        let mut rooms = state::RoomsFailing::default();
+        if failing {
+            rooms.rooms.entry("fixture-room".into()).or_default().count = 2;
+        }
+        rooms.save(&dir).unwrap();
+        runtime.kakao_ready = Some(ready);
+        runtime.collection_error = blocked.then(|| "fixture-state-error".to_string());
+        state::write_heartbeat(&config, &dir, &runtime).unwrap();
+        let heartbeat: Value =
+            serde_json::from_slice(&fs::read(home.join("bus/status/relay.json")).unwrap()).unwrap();
+        assert_eq!(
+            heartbeat["kakao"].get("block"),
+            Some(&json!(runtime.collection_error))
+        );
+        let code = i32::from(!ready || failing || blocked);
         for (lang, kakao, room, ok) in [
             (
                 "en",
@@ -307,6 +402,12 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         ] {
             let out = run(home, &["status", "--lang", lang], GRANTED, "", code);
             let text = String::from_utf8(out.stdout).unwrap();
+            let step = if lang == "ko" {
+                "대시보드"
+            } else {
+                "dashboard"
+            };
+            assert_eq!(text.contains(step), blocked);
             assert_eq!(text.contains(kakao), !ready);
             assert_eq!(text.contains(room), failing);
             assert_eq!(text.contains("akakao status"), failing);
@@ -315,8 +416,16 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         }
         let out = run(home, &["status", "--health"], GRANTED, "", 0);
         let health: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(health["state"], "running");
-        assert_eq!(health["reasons"], json!([]));
+        assert!(health["heartbeat_age_seconds"].is_i64());
+        assert_eq!(
+            health,
+            json!({
+                "version": 1,
+                "state": "running",
+                "heartbeat_age_seconds": health["heartbeat_age_seconds"],
+                "reasons": [],
+            })
+        );
     }
 }
 

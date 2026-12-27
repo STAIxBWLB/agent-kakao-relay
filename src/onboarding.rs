@@ -116,14 +116,19 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
     let l = Language(lang == "ko");
     let photo_review = agent_kakao_relay::files::photo_review(&state::default_state_dir());
     let unready = heartbeat["kakao"]["ready"] == false;
+    // A state or lock error blocks collection even when the chat UI is ready.
+    let blocked = heartbeat["kakao"]["block"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty());
     let failing = heartbeat["rooms_failing"]
         .as_array()
         .is_some_and(|rooms| !rooms.is_empty())
         || heartbeat["rooms"]
             .as_array()
             .is_some_and(|rooms| rooms.iter().any(|room| room["error"].is_string()));
+    let needs_attention = photo_review.is_some() || unready || blocked || failing;
     let label = match report["state"].as_str() {
-        Some("running") if photo_review.is_some() || unready || failing => {
+        Some("running") if needs_attention => {
             l.t("Collection needs attention", "수집 상태 확인 필요")
         }
         Some("running") => l.t("Running", "실행 중"),
@@ -185,6 +190,11 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             "KakaoTalk is not ready. Check your login and open the Chats tab.",
             "카카오톡이 준비되지 않았습니다. 로그인 상태를 확인하고 채팅 탭을 여세요.",
         ));
+    } else if blocked {
+        output::line(l.t(
+            "Collection is blocked. Check the dashboard for the reason and review access to the state folder.",
+            "수집이 차단됐습니다. 대시보드에서 원인을 확인하고 상태 폴더 접근 권한을 점검하세요.",
+        ));
     }
     if failing {
         output::line(l.t(
@@ -192,7 +202,7 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             "일부 방의 수집에 실패했습니다. akakao status로 해당 방을 확인하세요.",
         ));
     }
-    if report["state"] == "running" && photo_review.is_none() && !unready && !failing {
+    if report["state"] == "running" && !needs_attention {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -310,16 +320,21 @@ fn setup(l: Language) -> Result<(), &'static str> {
         ));
     }
     grants(l)?;
-    let cancelled = l.t(
-        "Cancelled. No room was read.",
-        "취소했습니다. 방을 읽지 않았습니다.",
-    );
+    let cancel = || {
+        output::line(l.t(
+            "Cancelled. No room was read.",
+            "취소했습니다. 방을 읽지 않았습니다.",
+        ));
+        Ok(())
+    };
     output::line(l.t(
         "New data folder (absolute path or ~/..., Enter for default)",
         "새 데이터 폴더(절대 경로 또는 ~/..., 기본값은 Enter)",
     ));
     output::line(SETUP_SYNC_ROOT);
-    let folder = answer().ok_or(cancelled)?;
+    let Some(folder) = answer() else {
+        return cancel();
+    };
     let root = config::expand_tilde(if folder.is_empty() {
         SETUP_SYNC_ROOT
     } else {
@@ -345,14 +360,20 @@ fn setup(l: Language) -> Result<(), &'static str> {
         "Open Chats in KakaoTalk. Enter one exact title, or leave blank to cancel.",
         "카카오톡의 채팅 탭을 열고 방 이름 하나를 정확히 입력하세요. 빈칸은 취소입니다.",
     ));
-    let title = rooms::nfc(&answer().ok_or(cancelled)?);
-    if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
-        return Err(cancelled);
+    let title = rooms::nfc(&answer().unwrap_or_default());
+    if title.is_empty() {
+        return cancel();
+    }
+    if title.chars().count() > 200 || title.chars().any(char::is_control) {
+        return Err(l.t(
+            "Enter a title of at most 200 characters without control characters.",
+            "제어 문자를 제외하고 방 이름을 200자 이내로 입력하세요.",
+        ));
     }
     output::line(&format!("{title} → {}", root.display()));
     if !l.confirm("Open this room and save the latest message shown in full as plain text? It may mark the room as read. Type yes to confirm.",
         "이 방을 열고 전문이 보이는 가장 최근 메시지 한 건을 평문으로 저장할까요? 읽음으로 표시될 수 있습니다. 동의하면 예를 입력하세요.") {
-        return Err(cancelled);
+        return cancel();
     }
     let info = inspect("setup-info").unwrap_or_default();
     let version = info["app_version"].as_str().unwrap_or_default();
@@ -469,6 +490,25 @@ fn remove_empty(path: &Path) -> io::Result<()> {
     }
 }
 
+// Match only the local timestamp and collision counter written by
+// atomic_file::load_snapshot. The prefix alone could name a user's file.
+fn snapshot_backup(name: &str) -> bool {
+    let Some((stamp, counter)) = name
+        .strip_prefix("dedupe.json.corrupt-")
+        .or_else(|| name.strip_prefix("files.json.corrupt-"))
+        .and_then(|suffix| suffix.rsplit_once('-'))
+    else {
+        return false;
+    };
+    const FORMAT: &str = "%Y-%m-%dT%H%M%S%z";
+    stamp.len() == 22
+        && counter
+            .parse::<u32>()
+            .is_ok_and(|n| n.to_string() == counter)
+        && jiff::ZonedDateTime::strptime(FORMAT, stamp)
+            .is_ok_and(|time| time.strftime(FORMAT).to_string() == stamp)
+}
+
 fn generated_dump(dir: &str, name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".json") else {
         return false;
@@ -515,6 +555,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
             });
         if kind.is_file()
             && (daily
+                || snapshot_backup(&name)
                 || matches!(
                     name.as_str(),
                     "collection.lock"
