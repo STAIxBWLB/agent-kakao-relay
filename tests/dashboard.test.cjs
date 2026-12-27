@@ -142,6 +142,10 @@ test('each relay blocker retains its code and explains the next step in Korean',
   assert.equal(View.causeText('FUTURE_CODE'), 'FUTURE_CODE');
   assert.equal(View.diagnostic('[FUTURE_CODE] technical detail'), '[FUTURE_CODE] technical detail');
   assert.match(View.causeText('rename_pending'), /재시작/);
+  const raw = 'cannot verify existing message: another message occupies the same path';
+  const storage = View.diagnostic(raw, 'message_storage_failed');
+  assert.match(storage, /저장.*권한.*공간/);
+  assert.ok(storage.endsWith('\n' + raw));
 });
 
 test('page labels and scripted copy all have catalog entries', () => {
