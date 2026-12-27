@@ -64,6 +64,7 @@ struct Capture {
 #[derive(serde::Deserialize)]
 struct CapturedMessage {
     id: String,
+    #[serde(deserialize_with = "crate::state::deserialize_rfc3339")]
     sent_at: Timestamp,
     sender: String,
     text: String,
@@ -411,6 +412,25 @@ pub(crate) fn filing_plan(
 #[cfg(test)]
 mod phase_two_model {
     use super::*;
+
+    #[test]
+    fn published_capture_accepts_ten_digit_fractions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.json");
+        let mut data = serde_json::json!({
+            "schema": kakao::ENVELOPE_SCHEMA,
+            "message": {"id": "sample", "sender": "A", "text": "B",
+                        "sent_at": "2026-09-11T09:25:00.1234567899+09:00"}
+        });
+        fs::write(&path, data.to_string()).unwrap();
+        assert_eq!(
+            capture(&path).unwrap().sent_at,
+            crate::state::parse_rfc3339("2026-09-11T09:25:00.123456789+09:00").unwrap()
+        );
+        data["message"]["sent_at"] = "2026-09-11T09:25:00.1234567899".into();
+        fs::write(&path, data.to_string()).unwrap();
+        assert!(capture(&path).is_err());
+    }
 
     fn cycle_with_limit(
         dir: &std::path::Path,

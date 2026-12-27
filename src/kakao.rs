@@ -447,6 +447,29 @@ pub struct DriverStatus {
     pub snapshot: Option<String>,
 }
 
+/// Old or malformed replies cannot release the queue. Never fall back to
+/// status, which may launch the app. An active retry cannot request another.
+pub(crate) fn idle_ready(driver: &Path, may_activate: impl FnOnce() -> bool) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        ok: bool,
+        ready: bool,
+        background_empty: bool,
+    }
+    let probe = |args: &[&str]| {
+        let raw = crate::files::run_driver(driver, args, DRIVER_STATUS_TIMEOUT).ok()?;
+        let reply: Reply = serde_json::from_str(&raw).ok()?;
+        reply.ok.then_some((reply.ready, reply.background_empty))
+    };
+    match probe(&["probe"]) {
+        Some((true, false)) => true,
+        Some((false, true)) if may_activate() => {
+            probe(&["probe", "--activate"]) == Some((true, false))
+        }
+        _ => false,
+    }
+}
+
 /// `agent-kakao-driver status`, saving any snapshot under `snapshot_dir`.
 pub fn driver_status(driver: &Path, snapshot_dir: &Path) -> Result<DriverStatus, String> {
     let dir = snapshot_dir.to_string_lossy();

@@ -64,6 +64,14 @@ pub fn parse_rfc3339(raw: &str) -> Option<Timestamp> {
     raw.parse().ok()
 }
 
+/// Apply the same offset and fractional-second rules to stored JSON times.
+pub(crate) fn deserialize_rfc3339<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Timestamp, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    parse_rfc3339(&raw).ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
+}
+
 pub fn now_kst_string() -> String {
     fmt_kst(&now_kst())
 }
@@ -270,10 +278,23 @@ impl Drop for StateLock {
     }
 }
 
+pub const COLLECTION_BUSY: &str = "another collector or room rename is using this state folder. Wait for it to finish or stop the extra relay, then retry.";
+
+pub(crate) fn refresh_contention(state_dir: &Path, runtime: &std::sync::RwLock<RuntimeInfo>) {
+    if runtime.read().unwrap().collection_error.as_deref() == Some(COLLECTION_BUSY)
+        && collection_lock(state_dir).is_ok()
+    {
+        let mut rt = runtime.write().unwrap();
+        if rt.collection_error.as_deref() == Some(COLLECTION_BUSY) {
+            rt.collection_error = None;
+        }
+    }
+}
+
 /// A rename and its recovery replace the same files as a collection.
 pub(crate) fn collection_lock(state_dir: &Path) -> Result<StateLock, String> {
     try_state_lock(state_dir, "collection.lock", "collection")?
-        .ok_or_else(|| "another collector or room rename is using this state folder. Wait for it to finish or stop the extra relay, then retry.".to_owned())
+        .ok_or_else(|| COLLECTION_BUSY.to_owned())
 }
 
 /// The lock file is stable and intentionally never removed: unlinking it
@@ -752,6 +773,9 @@ pub struct RuntimeInfo {
     /// A driver, rename or configuration block also stops the send queue.
     #[serde(skip)]
     pub block_logged: Option<String>,
+    /// Only this reason may be cleared by a passive driver probe.
+    #[serde(skip)]
+    pub driver_block: Option<String>,
     /// The block a config that would not load replaced: back in force once
     /// the config loads, since only a cycle that runs unblocked ends it.
     #[serde(skip)]

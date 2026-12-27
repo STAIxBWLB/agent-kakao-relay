@@ -421,6 +421,16 @@ impl Default for UiConfig {
 }
 
 impl Config {
+    pub(crate) fn check_disk(&self, path: &Path) -> Result<(), String> {
+        let disk = Config::load(path).map_err(|e| e.to_string())?;
+        if serde_yaml::to_value(&disk).map_err(|e| e.to_string())?
+            != serde_yaml::to_value(self).map_err(|e| e.to_string())?
+        {
+            return Err("Config changed on disk. Reload the relay".into());
+        }
+        Ok(())
+    }
+
     /// Clamp/normalize values after loading or editing.
     pub fn normalize(&mut self) {
         if self.poll_interval_seconds < MIN_POLL_INTERVAL_SECONDS {
