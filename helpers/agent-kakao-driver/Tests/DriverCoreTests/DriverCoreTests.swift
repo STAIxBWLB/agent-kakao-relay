@@ -148,6 +148,21 @@ func refused(_ decision: InputDecision) -> Bool {
     }
 }
 
+@Test func setupInfoOnlyAcceptsExactChatsLabels() {
+    for (running, labels, code, language) in [
+        (false, nil, "not_running", "unknown"),
+        (true, nil, "no_main_window", "unknown"),
+        (true, [], "chats_label_not_found", "unknown"),
+        (true, ["Friends", "Garden Club", "Chats (1)", "chats", "채팅방"], "chats_label_not_found", "unknown"),
+        (true, ["Garden Club", "Chats"], "ready", "en"),
+        (true, ["채팅"], "ready", "ko"),
+    ] as [(Bool, [String]?, String, String)] {
+        let info = setupInfo(running: running, mainLabels: labels)
+        #expect(info.reason.rawValue == code)
+        #expect(info.language == language)
+    }
+}
+
 /// On the Friends tab a 1:1 title can match a friend row.
 @Test func refusesOffTheChatsTab() {
     for input in [ChatListInput.select, .returnKey] {

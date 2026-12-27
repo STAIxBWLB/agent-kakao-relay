@@ -50,7 +50,17 @@ case "$1" in
     [ "$#" -eq 1 ] || exit 1
     printf '{"accessibility":"%s","automation":"%s","extra":"fixture-secret"}' "$AX" "$AE"
     exit 0 ;;
-  setup-info) echo '{"os_major":15,"app_version":"1.2.3","ui_language":"ko"}' ;;
+  setup-info)
+    echo setup-info >> "$HOME/calls"
+    if [ -f "$HOME/setup-info" ]; then
+      echo 'private-helper-detail' >&2
+      if [ -f "$HOME/timeout" ]; then exec /bin/sleep 30; fi
+      /bin/cat "$HOME/setup-info"
+      if [ -f "$HOME/fail" ]; then exit 1; fi
+    else
+      echo '{"reason":"ready","os_major":27,"app_version":"26.11.0","ui_language":"ko"}'
+    fi
+    exit 0 ;;
   open)
     if [ "$2" = Refused ]; then echo '{"error":"[AMBIGUOUS]"}'; echo refused >> "$HOME/calls"; exit 1; fi
     echo '{"ok":true,"title":"Sample Buddy","opened":true}' ;;
@@ -147,6 +157,99 @@ fn permissions_report_invocation_only_without_prompts_launch_or_writes() {
 }
 
 #[test]
+fn setup_reports_safe_environment_failures_before_opening_a_room() {
+    let tmp = rig();
+    let home = tmp.path();
+    let profile = home.join(".agent-kakao-relay");
+    let calls = home.join("calls");
+    let reply = home.join("setup-info");
+    let title = "Synthetic Room";
+    let input = format!("\n{title}\nyes\n");
+    let unknown = ("Cannot verify setup", "설정 환경을 확인할 수 없습니다");
+    let failure = ("Driver check failed", "드라이버 확인에 실패했습니다");
+    let ready = json!({
+        "reason":"ready", "os_major":27, "app_version":"26.11.0", "ui_language":"en",
+        "title":"private-window", "labels":["private-label"]
+    });
+    let mut missing = ready.clone();
+    missing.as_object_mut().unwrap().remove("reason");
+    let with = |field: &str, value: Value| {
+        let mut info = ready.clone();
+        info[field] = value;
+        info
+    };
+    for (info, mode, (en, ko)) in [
+        (
+            json!({"reason":"not_running","os_major":27}),
+            "",
+            ("Start KakaoTalk", "카카오톡을 실행하고"),
+        ),
+        (
+            json!({"reason":"no_main_window","os_major":27,"app_version":"26.11.0"}),
+            "",
+            ("Show the main window", "기본 창을 여세요"),
+        ),
+        (
+            with("reason", json!("chats_label_not_found")),
+            "",
+            ("Select the Chats tab", "채팅 탭을 선택하세요"),
+        ),
+        (
+            with("os_major", json!(12)),
+            "",
+            ("Use macOS 13", "macOS 13 이상"),
+        ),
+        (with("reason", json!("private-reason")), "", unknown),
+        (missing, "", unknown),
+        (with("app_version", json!("private-version")), "", unknown),
+        (with("ui_language", json!("private-label")), "", unknown),
+        (with("reason", json!("inspection_failed")), "", failure),
+        (ready.clone(), "invalid", failure),
+        (ready.clone(), "fail", failure),
+        (
+            ready.clone(),
+            "timeout",
+            (
+                "Driver check timed out",
+                "드라이버 응답 시간이 초과됐습니다",
+            ),
+        ),
+    ] {
+        let body = if mode == "invalid" {
+            "private-invalid".to_owned()
+        } else {
+            info.to_string()
+        };
+        fs::write(&reply, body).unwrap();
+        if matches!(mode, "fail" | "timeout") {
+            fs::write(home.join(mode), "").unwrap();
+        }
+        for (lang, expected) in [("en", en), ("ko", ko)] {
+            let out = run(home, &["setup", "--lang", lang], GRANTED, &input, 1);
+            let diagnostic = String::from_utf8(out.stderr).unwrap();
+            let message = diagnostic.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(message.contains(expected), "{message}");
+            for text in [String::from_utf8(out.stdout).unwrap(), diagnostic] {
+                assert!(
+                    !text.contains("private-") && !text.contains(title),
+                    "{text}"
+                );
+            }
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "setup-info\n");
+            fs::remove_file(&calls).unwrap();
+            for file in ["config.yaml", "state", "ui.token"] {
+                assert!(!profile.join(file).exists());
+            }
+            assert!(!home.join("Documents/agent-kakao-relay").exists());
+            assert!(!home.join("Library").exists());
+        }
+        if matches!(mode, "fail" | "timeout") {
+            fs::remove_file(home.join(mode)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     let temp = rig();
     let home = temp.path();
@@ -180,7 +283,9 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     assert!(!data.exists() && !config.exists());
     fs::remove_file(&calls).unwrap();
     let saved = run(home, &setup, GRANTED, yes, 0);
-    assert!(String::from_utf8_lossy(&saved.stdout).contains("메시지 1건"));
+    let text = String::from_utf8_lossy(&saved.stdout);
+    assert!(text.contains("메시지 1건") && text.contains("KakaoTalk 26.11.0"));
+    assert!(!text.contains("Sample Buddy"));
     assert!(!home.join("Library").exists());
     let read = fs::read_to_string(&calls).unwrap();
     assert_eq!(

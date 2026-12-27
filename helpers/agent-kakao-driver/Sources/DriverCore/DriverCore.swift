@@ -137,6 +137,23 @@ public func onChatsTab(_ mainLabels: [String]) -> Bool {
     mainLabels.contains { $0 == "Chats" || $0 == "채팅" }
 }
 
+public enum SetupInfoReason: String {
+    case notRunning = "not_running"
+    case noMainWindow = "no_main_window"
+    case chatsLabelNotFound = "chats_label_not_found"
+    case inspectionFailed = "inspection_failed"
+    case ready
+}
+
+/// A missing window and a window without the exact label require different
+/// next steps. Never pass the observed labels to the caller.
+public func setupInfo(running: Bool, mainLabels: [String]?) -> (reason: SetupInfoReason, language: String) {
+    guard running else { return (.notRunning, "unknown") }
+    guard let labels = mainLabels else { return (.noMainWindow, "unknown") }
+    guard onChatsTab(labels) else { return (.chatsLabelNotFound, "unknown") }
+    return (.ready, labels.contains("채팅") ? "ko" : "en")
+}
+
 /// What `open` does once the chat list is scanned.
 public enum OpenPlan: Equatable {
     /// Not exactly one row to act on (several rows, a row whose kind cannot
