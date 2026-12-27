@@ -547,8 +547,9 @@ pub struct FileRing {
     // Separate bounds keep both the legacy rollback window and the full
     // stable window. Pending aliases are removed with their original press.
     stable: HashMap<String, VecDeque<String>>,
-    // Stable occurrence -> legacy occurrence, both keyed by the room's origin.
-    stable_owners: HashMap<String, String>,
+    // Current room -> stable occurrence -> legacy occurrence. The hashes
+    // alone cannot distinguish a renamed room from one reusing its old title.
+    stable_owners: HashMap<String, HashMap<String, String>>,
     pending_aliases: HashMap<String, String>,
     seeded: bool,
     /// room name -> presses whose file has not arrived yet.
@@ -575,7 +576,7 @@ struct FileRingFile {
     #[serde(default)]
     stable: HashMap<String, VecDeque<String>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    stable_owners: HashMap<String, String>,
+    stable_owners: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
     pending_aliases: HashMap<String, String>,
     #[serde(default)]
@@ -598,6 +599,7 @@ pub(crate) fn renamed_files(dir: &Path, old: &str, new: &str) -> Result<String, 
     let mut file: FileRingFile = read(&dir.join("files.json"))?;
     move_key(&mut file.rings, old, new)?;
     move_key(&mut file.stable, old, new)?;
+    move_key(&mut file.stable_owners, old, new)?;
     move_key(&mut file.pending, old, new)?;
     move_origin(&mut file.origins, old, new)?;
     if file.dropped.contains(new) {
@@ -646,8 +648,14 @@ impl FileRing {
         // Ignore links that outlived their stable entry, including a
         // snapshot saved with a larger capacity.
         let mut owners = file.stable_owners;
-        let retained: HashSet<_> = stable.values().flatten().collect();
-        owners.retain(|alias, _| retained.contains(alias));
+        owners.retain(|room, links| {
+            let Some(aliases) = stable.get(room) else {
+                return false;
+            };
+            let retained: HashSet<_> = aliases.iter().collect();
+            links.retain(|alias, _| retained.contains(alias));
+            !links.is_empty()
+        });
         let mut ring = Self {
             origins: file.origins,
             rings,
@@ -763,12 +771,13 @@ impl FileRing {
             .filter(|row| row.3)
             .map(|row| row.1.as_str())
             .collect();
+        let owners = self.stable_owners.get(room);
         let settled = self
             .stable
             .get(room)
             .into_iter()
             .flatten()
-            .map(|alias| (alias, self.stable_owners.get(alias)));
+            .map(|alias| (alias, owners.and_then(|links| links.get(alias))));
         let pending = self.pending_for(room).iter().filter_map(|p| {
             self.pending_aliases
                 .get(&p.key)
@@ -930,6 +939,8 @@ impl FileRing {
             let alias = numbered(base, ordinal);
             self.record(&room, &alias);
             self.stable_owners
+                .entry(room)
+                .or_default()
                 .entry(alias)
                 .or_insert_with(|| numbered(legacy, legacy_ordinal));
         }
@@ -940,7 +951,10 @@ impl FileRing {
         let pending = self.pending_aliases.remove(key);
         if let Some(alias) = pending.as_deref().or(stable) {
             self.record(room, alias);
-            self.stable_owners.insert(alias.to_owned(), key.to_owned());
+            self.stable_owners
+                .entry(room.to_owned())
+                .or_default()
+                .insert(alias.to_owned(), key.to_owned());
         }
         self.remove_pending(room, key);
         self.record(room, key);
@@ -1060,7 +1074,9 @@ impl FileRing {
         ring.push_front(key.to_string());
         if ring.len() > FILE_RING_CAPACITY {
             let evicted = ring.pop_back().expect("over capacity");
-            self.stable_owners.remove(&evicted);
+            if let Some(owners) = self.stable_owners.get_mut(room) {
+                owners.remove(&evicted);
+            }
         }
     }
 
@@ -4065,6 +4081,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reused_title_keeps_both_rooms_owners_across_a_failed_write_and_retry() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let dir = state.path();
+        let snapshot = dir.join("files.json");
+        let name = "garden.pdf";
+        let alias = stable_key("Orchard", name, "1.0KB", "2027-06-03");
+        let key = |time| file_key("Orchard", None, Some(time), name, "1.0KB");
+        let mut ring = FileRing::load(dir);
+        ring.settle("Orchard", &key("1:00 PM"), Some(&alias));
+        ring.persist().unwrap();
+        fs::write(&snapshot, renamed_files(dir, "Orchard", "River").unwrap()).unwrap();
+
+        // A different room now has the former title. Both rooms hash the
+        // same origin, but their first occurrences belong to different rows.
+        let mut ring = FileRing::load(dir);
+        ring.settle("Orchard", &key("1:01 PM"), Some(&alias));
+        ring.persist().unwrap();
+        let mut ring = FileRing::load(dir);
+        assert_eq!(ring.stable_owners["River"][&alias], key("1:00 PM"));
+        assert_eq!(ring.stable_owners["Orchard"][&alias], key("1:01 PM"));
+        let cycle = |ring: &mut FileRing| {
+            let rows = ["1:00 PM", "1:02 PM"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, time)| {
+                    row(
+                        i as u32,
+                        true,
+                        &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", time],
+                    )
+                })
+                .collect();
+            let ui = FakeUi::new(downloads.path(), rows).with_save(1, name, 1024);
+            let report = capture_room(
+                &ui,
+                ring,
+                &files_config(downloads.path()),
+                "River",
+                "river",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            (ui.calls(), report)
+        };
+
+        // Fail the ring replacement after the new file lands. A retry of
+        // the write and a restart must not press Save a second time.
+        let backup = dir.join("before.json");
+        fs::rename(&snapshot, &backup).unwrap();
+        fs::create_dir(&snapshot).unwrap();
+        let (calls, report) = cycle(&mut ring);
+        assert_eq!(calls, ["scroll", "list", "save:1"]);
+        assert_eq!((report.skipped, report.captured), (1, 1));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("cannot persist file ring")));
+        fs::remove_dir(&snapshot).unwrap();
+        fs::rename(&backup, &snapshot).unwrap();
+        ring.persist().unwrap();
+        for _ in 0..2 {
+            let (calls, report) = cycle(&mut FileRing::load(dir));
+            assert_eq!(calls, ["scroll", "list"]);
+            assert_eq!((report.skipped, report.captured), (2, 0));
+            assert!(report.errors.is_empty());
+        }
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+
+        // Evicting the alias in one room must leave the other intact.
+        for n in 0..FILE_RING_CAPACITY {
+            ring.record("Orchard", &format!("v2:{n}"));
+        }
+        assert!(!ring.stable_owners["Orchard"].contains_key(&alias));
+        assert_eq!(ring.stable_owners["River"][&alias], key("1:00 PM"));
+    }
+
+    #[test]
     fn one_stable_occurrence_cannot_hide_a_genuinely_new_file() {
         let name = "garden.pdf";
         let legacy = file_key("", None, Some("1:01 PM"), name, "1.0KB");
@@ -4255,7 +4353,7 @@ pub(crate) mod tests {
         let without_expiry = serde_json::to_string(&entry).unwrap();
         let lines = format!("{without_expiry}\n{with_expiry}\n");
         mixed.seed_lines(lines.as_bytes(), today()).unwrap();
-        assert_eq!(mixed.stable_owners[&stable], format!("{original}#2"));
+        assert_eq!(mixed.stable_owners[""][&stable], format!("{original}#2"));
 
         entry.expiry = Some("2026-09-01".into());
         append_manifest(sync.path(), &entry).unwrap();
@@ -4340,7 +4438,7 @@ pub(crate) mod tests {
         ring.record("", "next");
         ring.record("", "v2:next");
         assert!(!ring.contains("", "0") && !ring.contains("", "v2:0"));
-        assert!(!ring.stable_owners.contains_key("v2:0"));
+        assert!(!ring.stable_owners[""].contains_key("v2:0"));
     }
 
     #[test]
