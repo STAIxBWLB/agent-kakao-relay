@@ -17,17 +17,18 @@ pub const ERROR_TAIL_LEN: usize = 50;
 pub const DAILY_CLAIM_FILE: &str = "daily-claimed-kst-date";
 pub const DAILY_CLAIM_PREFIX: &str = "daily-claimed-";
 
-/// Korea Standard Time, fixed +09:00 (no DST in Korea).
+/// Fixed KST fixtures pin the original bus format.
+#[cfg(test)]
 pub fn kst() -> TimeZone {
     TimeZone::fixed(jiff::tz::offset(9))
 }
 
-pub fn now_kst() -> ZonedDateTime {
-    Timestamp::now().to_zoned_datetime(kst())
+pub fn now_local() -> ZonedDateTime {
+    ZonedDateTime::now()
 }
 
-/// Seconds-precision RFC3339 with `+09:00`, e.g. `2026-01-02T03:04:05+09:00`.
-pub fn fmt_kst(dt: &ZonedDateTime) -> String {
+/// Seconds-precision RFC3339 with the local offset, e.g. `2026-01-02T03:04:05+09:00`.
+pub fn fmt_time(dt: &ZonedDateTime) -> String {
     dt.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
@@ -72,8 +73,17 @@ pub(crate) fn deserialize_rfc3339<'de, D: serde::Deserializer<'de>>(
     parse_rfc3339(&raw).ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
 }
 
-pub fn now_kst_string() -> String {
-    fmt_kst(&now_kst())
+/// Compare persisted instants across UTC offsets. Retain lexical order
+/// for the empty resume sentinel and legacy non-timestamp values.
+pub(crate) fn time_order(left: &str, right: &str) -> std::cmp::Ordering {
+    match (parse_rfc3339(left), parse_rfc3339(right)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => left.cmp(right),
+    }
+}
+
+pub fn now_local_string() -> String {
+    fmt_time(&now_local())
 }
 
 pub fn default_state_dir() -> PathBuf {
@@ -100,7 +110,7 @@ pub fn set_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
     if paused {
         crate::atomic_file::create_private_dir_all(state_dir)
             .map_err(|err| format!("cannot create state dir: {err}"))?;
-        return crate::atomic_file::write_atomic(&flag, now_kst_string().as_bytes());
+        return crate::atomic_file::write_atomic(&flag, now_local_string().as_bytes());
     }
     if flag.exists() {
         fs::remove_file(&flag).map_err(|err| format!("cannot remove pause flag: {err}"))?;
@@ -108,9 +118,8 @@ pub fn set_paused(state_dir: &Path, paused: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the KST calendar date claimed for the current daily collection run.
-pub fn claimed_kst_date(state_dir: &Path) -> Option<Date> {
-    let today = now_kst().date();
+/// The claim is shared by both occurrences of a repeated clock hour.
+pub fn claimed_date(state_dir: &Path, today: Date) -> Option<Date> {
     is_daily_claimed(state_dir, today).then_some(today)
 }
 
@@ -131,7 +140,7 @@ pub fn daily_claim_marker_path(state_dir: &Path, date: Date) -> PathBuf {
     state_dir.join(format!("{DAILY_CLAIM_PREFIX}{date}"))
 }
 
-/// Claim a daily run exactly once for a KST date. Paused runs intentionally
+/// Claim a daily run exactly once for a local date. Paused runs intentionally
 /// remain unclaimed for a later resume.
 pub fn claim_daily_run(state_dir: &Path, date: Date) -> Result<bool, String> {
     if is_paused(state_dir) {
@@ -225,28 +234,26 @@ pub fn prune_daily_claims(state_dir: &Path, today: Date) -> Result<usize, String
     failed.map_or(Ok(removed), Err)
 }
 
-/// Convert a KST wall-clock minute to a timestamp on `date`.
-pub fn schedule_at(date: Date, minutes: u32) -> ZonedDateTime {
+/// Jiff's compatible resolution shifts a skipped minute forward by the
+/// gap and chooses the first occurrence of a repeated minute.
+pub fn schedule_at(date: Date, minutes: u32, zone: &TimeZone) -> ZonedDateTime {
     let hour = i8::try_from(minutes / 60).expect("validated schedule hour");
-    date.at(hour, (minutes % 60) as i8, 0, 0)
-        .to_zoned_datetime(kst())
-        .expect("fixed KST has one local time")
+    zone.to_zoned_datetime(date.at(hour, (minutes % 60) as i8, 0, 0))
+        .expect("validated schedule on a current date")
 }
 
 /// Return the next unclaimed schedule timestamp, including today's target
 /// when it is due and still waiting to run.
 pub fn next_schedule_at(now: &ZonedDateTime, minutes: u32, claimed: Option<Date>) -> ZonedDateTime {
     let today = now.date();
-    let today_target = schedule_at(today, minutes);
-    if claimed != Some(today) {
-        return today_target;
-    }
-    schedule_at(
+    let date = if claimed == Some(today) {
         today
             .tomorrow()
-            .expect("date range supports next daily schedule"),
-        minutes,
-    )
+            .expect("date range supports next daily schedule")
+    } else {
+        today
+    };
+    schedule_at(date, minutes, now.time_zone())
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +364,7 @@ pub fn try_log_line(state_dir: &Path, message: &str) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(&log_path)?;
-    let line = format!("{} {}\n", now_kst_string(), message.replace('\n', " | "));
+    let line = format!("{} {}\n", now_local_string(), message.replace('\n', " | "));
     file.write_all(line.as_bytes())
 }
 
@@ -427,7 +434,7 @@ pub struct RoomCycleCount {
     pub truncated: bool,
 }
 
-/// The KST date of each room's last successful read, by slug, in
+/// The local date of each room's last successful read, by slug, in
 /// `state/last-read.json` as
 /// `{"rooms": {"<slug>": {"name": "<room>", "date": "YYYY-MM-DD"}}}`. The
 /// name guards against a slug that later passes to another room.
@@ -521,7 +528,7 @@ pub struct FailingRoom {
     /// The cycle that counted last.
     #[serde(default)]
     pub cycle: String,
-    /// Nights in a row (KST dates) a scheduled cycle failed the room;
+    /// Nights in a row (local dates) a scheduled cycle failed the room;
     /// `count` also counts manual cycles. None in a file from before the
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,7 +616,7 @@ impl RoomsFailing {
         cycle: &str,
         now: &ZonedDateTime,
     ) {
-        let at = fmt_kst(now);
+        let at = fmt_time(now);
         // ponytail: a fixed 14 days; make it configurable if operators need a longer trail.
         let cutoff = now.timestamp() - jiff::SignedDuration::from_hours(14 * 24);
         self.resolved.retain(|_, resolved| {
@@ -675,7 +682,7 @@ impl RoomsFailing {
         if nights < ESCALATE_AFTER_NIGHTS || room.escalated_at.is_some() {
             return None;
         }
-        room.escalated_at = Some(fmt_kst(now));
+        room.escalated_at = Some(fmt_time(now));
         Some(nights)
     }
 }
@@ -720,6 +727,7 @@ pub struct RuntimeInfo {
     pub next_run_at: Option<String>,
     pub schedule_time: Option<String>,
     pub schedule_timezone: Option<String>,
+    /// Kept under the original wire name. The date follows schedule_timezone.
     pub last_claimed_kst_date: Option<String>,
     pub schedule_due: bool,
     pub schedule_mode: Option<String>,
@@ -821,8 +829,17 @@ impl RuntimeInfo {
         true
     }
 
+    pub(crate) fn now_string(&self) -> String {
+        let zone = self
+            .schedule_timezone
+            .as_deref()
+            .and_then(|name| TimeZone::get(name).ok())
+            .unwrap_or_else(TimeZone::system);
+        fmt_time(&Timestamp::now().to_zoned_datetime(zone))
+    }
+
     pub fn push_error(&mut self, message: String) {
-        let line = format!("{} {message}", now_kst_string());
+        let line = format!("{} {message}", self.now_string());
         self.last_error = Some(line.clone());
         self.errors.push_back(line);
         while self.errors.len() > ERROR_TAIL_LEN {
@@ -933,9 +950,13 @@ pub fn write_heartbeat(
         .schedule_mode
         .as_deref()
         .unwrap_or(config.schedule_mode());
+    let zone = config.time_zone();
+    let timezone = zone
+        .iana_name()
+        .ok_or("Cannot determine the local time zone")?;
     let heartbeat = Heartbeat {
         state: if paused { "paused" } else { "running" },
-        heartbeat_at: now_kst_string(),
+        heartbeat_at: config.now_string(),
         poll_interval_seconds: config.poll_interval_seconds,
         started_at: runtime.started_at.as_deref(),
         last_cycle_started: runtime.last_cycle_started.as_deref(),
@@ -943,7 +964,7 @@ pub fn write_heartbeat(
         next_poll_at: runtime.next_poll_at.as_deref(),
         next_run_at: runtime.next_run_at.as_deref(),
         schedule_time,
-        schedule_timezone: runtime.schedule_timezone.as_deref().unwrap_or("Asia/Seoul"),
+        schedule_timezone: timezone,
         last_claimed_kst_date: runtime.last_claimed_kst_date.as_deref(),
         schedule_due: runtime.schedule_due,
         heartbeat_interval_seconds: 60,
@@ -951,7 +972,7 @@ pub fn write_heartbeat(
         schedule: ScheduleHeartbeat {
             mode: schedule_mode,
             time: schedule_time,
-            timezone: runtime.schedule_timezone.as_deref().unwrap_or("Asia/Seoul"),
+            timezone,
             next_run_at: runtime.next_run_at.as_deref(),
             last_claimed_kst_date: runtime.last_claimed_kst_date.as_deref(),
             due: runtime.schedule_due,
@@ -1011,6 +1032,7 @@ mod tests {
         let config = Config {
             sync_root: sync_root.display().to_string(),
             schedule: Some(crate::config::ScheduleConfig::default()),
+            timezone: Some(TimeZone::get("Asia/Seoul").unwrap()),
             ..Config::default()
         };
         ensure_bus_dirs(&sync_root).unwrap();
@@ -1115,15 +1137,15 @@ mod tests {
     #[test]
     fn daily_claim_is_persistent_and_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
-        // claimed_kst_date only reports today's claim, so the test must claim today.
-        let date = now_kst().date();
-        assert_eq!(claimed_kst_date(tmp.path()), None);
+        // claimed_date only reports today's claim, so the test must claim today.
+        let date = now_local().date();
+        assert_eq!(claimed_date(tmp.path(), date), None);
         set_paused(tmp.path(), true).unwrap();
         assert!(!claim_daily_run(tmp.path(), date).unwrap());
-        assert_eq!(claimed_kst_date(tmp.path()), None);
+        assert_eq!(claimed_date(tmp.path(), date), None);
         set_paused(tmp.path(), false).unwrap();
         assert!(claim_daily_run(tmp.path(), date).unwrap());
-        assert_eq!(claimed_kst_date(tmp.path()), Some(date));
+        assert_eq!(claimed_date(tmp.path(), date), Some(date));
         assert!(!claim_daily_run(tmp.path(), date).unwrap());
         assert!(!tmp
             .path()
@@ -1141,7 +1163,7 @@ mod tests {
         );
         assert_eq!(parse_rfc3339("2026-12-23 15:00:01.12345678912Z"), Some(at));
         assert_eq!(
-            fmt_kst(&at.to_zoned_datetime(kst())),
+            fmt_time(&at.to_zoned_datetime(kst())),
             "2026-12-24T00:00:01+09:00"
         );
         for invalid in [
@@ -1169,23 +1191,32 @@ mod tests {
             .at(0, 1, 0, 0)
             .to_zoned_datetime(kst())
             .unwrap();
-        assert_eq!(next_schedule_at(&before, 180, None), schedule_at(date, 180));
-        assert_eq!(next_schedule_at(&exact, 180, None), schedule_at(date, 180));
-        assert_eq!(next_schedule_at(&after, 180, None), schedule_at(date, 180));
+        assert_eq!(
+            next_schedule_at(&before, 180, None),
+            schedule_at(date, 180, &kst())
+        );
+        assert_eq!(
+            next_schedule_at(&exact, 180, None),
+            schedule_at(date, 180, &kst())
+        );
+        assert_eq!(
+            next_schedule_at(&after, 180, None),
+            schedule_at(date, 180, &kst())
+        );
         assert_eq!(
             next_schedule_at(&after, 180, Some(date)),
-            schedule_at(date.tomorrow().unwrap(), 180)
+            schedule_at(date.tomorrow().unwrap(), 180, &kst())
         );
         assert_eq!(
             next_schedule_at(&midnight, 180, Some(date)),
-            schedule_at(date.tomorrow().unwrap(), 180)
+            schedule_at(date.tomorrow().unwrap(), 180, &kst())
         );
     }
 
     #[test]
     fn concurrent_daily_claim_has_one_winner() {
         let tmp = tempfile::tempdir().unwrap();
-        let date = now_kst().date();
+        let date = now_local().date();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let state_dir = std::sync::Arc::new(tmp.path().to_path_buf());
         let mut handles = Vec::new();
@@ -1209,7 +1240,7 @@ mod tests {
     #[test]
     fn legacy_claim_marker_remains_read_compatible() {
         let tmp = tempfile::tempdir().unwrap();
-        let date = now_kst().date();
+        let date = now_local().date();
         fs::write(tmp.path().join(DAILY_CLAIM_FILE), format!("{date}\n")).unwrap();
         assert!(is_daily_claimed(tmp.path(), date));
         assert!(!claim_daily_run(tmp.path(), date).unwrap());
@@ -1218,7 +1249,7 @@ mod tests {
     #[test]
     fn unclaim_only_removes_date_specific_marker() {
         let tmp = tempfile::tempdir().unwrap();
-        let date = now_kst().date();
+        let date = now_local().date();
         assert!(claim_daily_run(tmp.path(), date).unwrap());
         assert!(unclaim_daily_run(tmp.path(), date));
         assert!(!is_daily_claimed(tmp.path(), date));
@@ -1233,7 +1264,7 @@ mod tests {
     #[test]
     fn a_room_escalates_once_after_three_failed_nights() {
         let mut failing = RoomsFailing::default();
-        let now = now_kst();
+        let now = now_local();
         let fail = |failing: &mut RoomsFailing, night: &str, scheduled: bool| {
             let refused = Err((BlockerCause::SearchMiss, "missed".to_string()));
             failing.record("garden-club", refused, night, &now);
@@ -1275,9 +1306,9 @@ mod tests {
             let raw = format!(r#"{{"rooms":{{"garden-club":{{"count":23,"cycle":"{cycle}"}}}}}}"#);
             let mut failing: RoomsFailing = serde_json::from_str(&raw).unwrap();
             let refused = Err((BlockerCause::SearchMiss, "missed".to_string()));
-            failing.record("garden-club", refused, "2026-12-06", &now_kst());
+            failing.record("garden-club", refused, "2026-12-06", &now_local());
             assert_eq!(
-                failing.count_night("garden-club", "2026-12-06", &now_kst()),
+                failing.count_night("garden-club", "2026-12-06", &now_local()),
                 expected
             );
         }
@@ -1287,7 +1318,7 @@ mod tests {
     #[test]
     fn rooms_failing_counts_a_room_once_per_cycle() {
         let mut failing = RoomsFailing::default();
-        let now = now_kst();
+        let now = now_local();
         let refused = || Err((BlockerCause::RefusedOther, "refused".to_string()));
         for cycle in [
             "2026-10-03",

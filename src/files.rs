@@ -492,7 +492,7 @@ pub struct PendingFile {
     pub size_label: String,
     /// `YYYY-MM-DD`, as in the manifest.
     pub expiry: Option<String>,
-    /// Save request time in RFC3339 KST, to the second.
+    /// Save request time in RFC3339 with a local offset, to the second.
     /// Ordinary entries age out after [`PENDING_MAX_AGE_DAYS`].
     pub pressed_at: String,
     /// True for a timestamp taken before calling the driver. Older entries
@@ -587,6 +587,8 @@ pub struct FileRing {
     /// A failed state read must block writes and every Save button, and
     /// protect windows whose pending confirmations cannot be inspected.
     pub(crate) read_error: Option<String>,
+    /// The active collection's zone, never persisted in the ring.
+    pub(crate) timezone: Option<jiff::tz::TimeZone>,
     receipts: Receipts,
     origins: HashMap<String, String>,
     /// room name -> keys, newest first.
@@ -662,6 +664,16 @@ pub(crate) fn renamed_files(dir: &Path, old: &str, new: &str) -> Result<String, 
 }
 
 impl FileRing {
+    fn zone(&self) -> jiff::tz::TimeZone {
+        self.timezone
+            .clone()
+            .unwrap_or_else(jiff::tz::TimeZone::system)
+    }
+
+    fn now(&self) -> jiff::ZonedDateTime {
+        jiff::Timestamp::now().to_zoned_datetime(self.zone())
+    }
+
     fn origin<'a>(&'a self, room: &'a str) -> &'a str {
         self.origins.get(room).map_or(room, String::as_str)
     }
@@ -721,6 +733,7 @@ impl FileRing {
         });
         let mut ring = Self {
             read_error: None,
+            timezone: None,
             receipts: empty.receipts,
             origins: file.origins,
             rings,
@@ -952,7 +965,7 @@ impl FileRing {
     }
 
     fn seed_lines(&mut self, reader: impl std::io::BufRead, today: Date) -> std::io::Result<()> {
-        // Restart the numbering each KST day. Inserting a key twice is
+        // Restart the numbering each local day. Inserting a key twice is
         // idempotent, so only the largest same-day multiplicity survives.
         let mut nights: HashMap<_, u32> = HashMap::new();
         let mut legacy_counts: HashMap<_, u32> = HashMap::new();
@@ -984,7 +997,7 @@ impl FileRing {
                 &entry.name,
                 &entry.size_label,
             );
-            let day = time.to_zoned_datetime(state::kst()).date();
+            let day = time.to_zoned_datetime(self.zone()).date();
             // Every legacy row counts, even without an expiry. Only live
             // stable entries get their own separate ordinal.
             let legacy_count = legacy_counts.entry((day, legacy.clone())).or_default();
@@ -1259,10 +1272,8 @@ pub fn any_awaiting(state_dir: &Path) -> bool {
 // ---------------------------------------------------------------------------
 // Manifest
 
-fn capture_time() -> String {
-    state::now_kst()
-        .strftime("%Y-%m-%dT%H:%M:%S%.9f%:z")
-        .to_string()
+fn capture_time(ring: &FileRing) -> String {
+    ring.now().strftime("%Y-%m-%dT%H:%M:%S%.9f%:z").to_string()
 }
 
 /// One captured file, one JSON line in `media/captured.jsonl`.
@@ -2954,7 +2965,7 @@ pub fn capture_room(
                                 }
                             };
                             // A file can land before the driver returns from Save.
-                            let pressed_at = state::now_kst_string();
+                            let pressed_at = state::fmt_time(&ring.now());
                             let (pressed, cut_off) = match ui.press_save(room, &file) {
                                 Ok(pressed) => (pressed, false),
                                 Err(err) if err == SAVE_ROW_CHANGED => {
@@ -3172,7 +3183,7 @@ pub fn capture_room(
                         expiry,
                         time_raw: file.time_raw.clone(),
                         saved_path: saved.display().to_string(),
-                        captured_at: capture_time(),
+                        captured_at: capture_time(ring),
                         adopted,
                         message_id,
                     };
@@ -3341,7 +3352,7 @@ fn reconcile_room(
     claimed: &mut HashSet<PathBuf>,
     report: &mut ReconcileReport,
 ) {
-    let now = state::now_kst();
+    let now = ring.now();
     let mut entries = ring.pending_for(room).to_vec();
     entries.sort_by(|a, b| (&a.pressed_at, &a.key).cmp(&(&b.pressed_at, &b.key)));
     for entry in entries {
@@ -3418,7 +3429,7 @@ fn reconcile_room(
                 expiry: entry.expiry.clone(),
                 time_raw: entry.time_raw.clone(),
                 saved_path: saved.display().to_string(),
-                captured_at: capture_time(),
+                captured_at: capture_time(ring),
                 adopted: false,
                 message_id: entry.message_id.clone(),
             };
@@ -3506,6 +3517,7 @@ pub(crate) mod tests {
         let root = tmp.path().to_path_buf();
         let manifest = root.join("media/captured.jsonl");
         let lock = lock_manifest(&root).unwrap();
+        let mut ring = FileRing::load(&root);
         let saved = root.join("a.png");
         fs::write(&saved, [0; 1024]).unwrap();
         let entry = Captured {
@@ -3519,16 +3531,13 @@ pub(crate) mod tests {
             expiry: None,
             time_raw: None,
             saved_path: saved.display().to_string(),
-            captured_at: capture_time(),
+            captured_at: capture_time(&ring),
             adopted: false,
             message_id: None,
         };
         let writer = std::thread::spawn({
             let root = root.clone();
-            move || {
-                let mut ring = FileRing::load(&root);
-                append_capture(&root, &entry, Some((&mut ring, "key")))
-            }
+            move || append_capture(&root, &entry, Some((&mut ring, "key")))
         });
         std::thread::sleep(Duration::from_millis(150));
         assert!(!writer.is_finished(), "append must wait for the lock");
@@ -4524,7 +4533,7 @@ pub(crate) mod tests {
             sender: None,
             time_raw: None,
             expiry: None,
-            ..pending_entry(&key, name, 1024, &now_kst_string())
+            ..pending_entry(&key, name, 1024, &now_local_string())
         };
         let slug = entry.slug.clone();
         let folder = root.path().join(&entry.slug);
@@ -4587,7 +4596,7 @@ pub(crate) mod tests {
         let mut cfg = files_config(root.path());
         cfg.room_folders = true;
         let mut ring = FileRing::default();
-        let entry = pending_entry("key", name, 1024, &now_kst_string());
+        let entry = pending_entry("key", name, 1024, &now_local_string());
         let slug = entry.slug.clone();
         fs::write(root.path().join(&slug), b"").unwrap();
         let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])]);
@@ -4814,7 +4823,7 @@ pub(crate) mod tests {
             assert_eq!(pass[0].2, Some(format!("{alias}#2")));
         };
         let mut ring = FileRing::default();
-        ring.add_pending("", pending_entry(&legacy, name, 1024, &now_kst_string()));
+        ring.add_pending("", pending_entry(&legacy, name, 1024, &now_local_string()));
         check(&ring);
         ring.record("", &file_key("", None, Some("1:00 PM"), name, "1.0KB"));
         assert!(ring.match_pass("", rows("1:00 PM")).iter().all(|r| r.3));
@@ -4828,7 +4837,7 @@ pub(crate) mod tests {
         // A pending press without an expiry cannot own even an old,
         // unlinked stable entry. Its file has not settled yet.
         let mut pending = FileRing::default();
-        let mut entry = pending_entry(&legacy, name, 1024, &now_kst_string());
+        let mut entry = pending_entry(&legacy, name, 1024, &now_local_string());
         entry.expiry = None;
         pending.add_pending("", entry);
         pending.record("", &alias);
@@ -4918,7 +4927,7 @@ pub(crate) mod tests {
         let name = &verified_rows()[0].texts[1];
         let base = stable_key("", name, "1.0KB", "2027-06-03");
         for key in ["a", "b"] {
-            ring.add_pending("", pending_entry(key, name, 1024, &now_kst_string()));
+            ring.add_pending("", pending_entry(key, name, 1024, &now_local_string()));
         }
         assert!(ring.contains("", &format!("{base}#2")));
         ring.settle("", "a", None);
@@ -4926,7 +4935,7 @@ pub(crate) mod tests {
         assert_eq!(ring.stable[""].len(), 2);
 
         let mut mixed = FileRing::default();
-        mixed.add_pending("", pending_entry("c", name, 1024, &now_kst_string()));
+        mixed.add_pending("", pending_entry("c", name, 1024, &now_local_string()));
         mixed.record("", &base);
         let sync = TempDir::new().unwrap();
         mixed.seed(sync.path(), today()).unwrap();
@@ -5867,8 +5876,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn now_kst_string() -> String {
-        state::fmt_kst(&state::now_kst())
+    fn now_local_string() -> String {
+        state::fmt_time(&state::now_local())
     }
 
     #[test]
@@ -6405,7 +6414,7 @@ pub(crate) mod tests {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
         let key = file_key("방", Some("박다온"), None, "a.pdf", "1.0KB");
-        let long_ago = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
+        let long_ago = state::fmt_time(&(state::now_local() - jiff::Span::new().days(4)));
         ring.add_pending(
             "방",
             PendingFile {
@@ -6773,7 +6782,7 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_kst_string();
+        let now = now_local_string();
         // Two rooms, each pending the same name and size — the classic
         // "sent to two group chats" case. Only one physical file exists.
         ring.add_pending("방1", pending_entry("k1", "보고서.hwp", 1024, &now));
@@ -6805,7 +6814,7 @@ pub(crate) mod tests {
                 let downloads = TempDir::new().unwrap();
                 let sync = TempDir::new().unwrap();
                 let mut ring = FileRing::default();
-                let now = now_kst_string();
+                let now = now_local_string();
                 let mut requests = [("First", 1000), ("Second", 1040)];
                 if reverse_rooms {
                     requests.reverse();
@@ -6842,9 +6851,9 @@ pub(crate) mod tests {
     #[test]
     fn one_room_breaks_equal_size_ties_by_press_time_then_key() {
         let mut ring = FileRing::default();
-        let now = state::now_kst();
-        let latest = state::fmt_kst(&now);
-        let first = state::fmt_kst(&(now - jiff::Span::new().seconds(1)));
+        let now = state::now_local();
+        let latest = state::fmt_time(&now);
+        let first = state::fmt_time(&(now - jiff::Span::new().seconds(1)));
         ring.add_pending("Room", pending_entry("a", "same.pdf", 1000, &latest));
         ring.add_pending("Room", pending_entry("c", "same.pdf", 1000, &first));
         ring.add_pending("Room", pending_entry("b", "same.pdf", 1000, &first));
@@ -6881,7 +6890,7 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let path = downloads.path().join("same.pdf");
-        let now = now_kst_string();
+        let now = now_local_string();
         let mut ring = FileRing::load(state.path());
         ring.add_pending("Room", pending_entry("first", "same.pdf", 1024, &now));
         fs::write(&path, [0; 1024]).unwrap();
@@ -6920,7 +6929,7 @@ pub(crate) mod tests {
         let dir = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let name = "sample.pdf";
-        let old = state::fmt_kst(&(state::now_kst() - jiff::Span::new().hours(1)));
+        let old = state::fmt_time(&(state::now_local() - jiff::Span::new().hours(1)));
         let line = serde_json::json!({
             "schema": MANIFEST_SCHEMA, "chat": "Room", "room_slug": "room",
             "name": name, "size_label": "1KB", "saved_path": dir.path().join(name),
@@ -6928,7 +6937,10 @@ pub(crate) mod tests {
         });
         append_manifest(sync.path(), &serde_json::from_value(line).unwrap()).unwrap();
         let mut ring = FileRing::default();
-        ring.add_pending("Room", pending_entry("new", name, 1024, &now_kst_string()));
+        ring.add_pending(
+            "Room",
+            pending_entry("new", name, 1024, &now_local_string()),
+        );
         fs::write(dir.path().join(name), [0; 1024]).unwrap();
         let report = reconcile_pending(&mut ring, dir.path(), sync.path(), today());
         assert_eq!(report.promoted, 1, "{:?}", report.errors);
@@ -6986,7 +6998,7 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let path = downloads.path().join("garden.pdf");
-        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
         let run =
             |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
         fs::write(&path, [0; 1024]).unwrap();
@@ -7042,7 +7054,7 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let mut ring = FileRing::load(state.path());
-        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
         ring.add_pending(
             "Garden",
             pending_entry("next", "garden.pdf", 1024, &pressed),
@@ -7075,19 +7087,19 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let path = downloads.path().join("garden.pdf");
-        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
         fs::write(&path, [0; 1024]).unwrap();
         fs::File::open(&path)
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(60))
             .unwrap();
+        let mut ring = FileRing::load(state.path());
         let line = serde_json::json!({
             "schema": MANIFEST_SCHEMA, "chat": "Garden", "room_slug": "bang",
             "name": "garden.pdf", "size_label": "1KB", "saved_path": path,
-            "captured_at": capture_time(),
+            "captured_at": capture_time(&ring),
         });
         append_manifest(sync.path(), &serde_json::from_value(line).unwrap()).unwrap();
-        let mut ring = FileRing::load(state.path());
         ring.add_pending(
             "Garden",
             pending_entry("unknown", "garden.pdf", 1024, &pressed),
@@ -7111,7 +7123,7 @@ pub(crate) mod tests {
         let mut ring = FileRing::load(state.path());
         ring.add_pending(
             "Room",
-            pending_entry("key", "late.pdf", 1024, &now_kst_string()),
+            pending_entry("key", "late.pdf", 1024, &now_local_string()),
         );
         ring.persist().unwrap();
         let snapshot = state.path().join("files.json");
@@ -7134,7 +7146,7 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let dir = state.path();
         let mut ring = FileRing::load(dir);
-        let mut p = pending_entry("", "synthetic.bin", 1024, &now_kst_string());
+        let mut p = pending_entry("", "synthetic.bin", 1024, &now_local_string());
         p.sender = None;
         p.key = file_key("A", None, p.time_raw.as_deref(), &p.name, &p.size_label);
         let stable = stable_key("A", &p.name, &p.size_label, p.expiry.as_ref().unwrap());
@@ -7167,7 +7179,7 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_kst_string();
+        let now = now_local_string();
         ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
         fs::write(downloads.path().join("보고서.hwp"), vec![b'x'; 1024]).unwrap();
 
@@ -7188,7 +7200,7 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_kst_string();
+        let now = now_local_string();
         ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
         ring.add_pending("방", pending_entry("k2", "계획서.pdf", 2048, &now));
         // One under its own name, one under KakaoTalk's duplicate form.
@@ -7227,7 +7239,7 @@ pub(crate) mod tests {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
         // Keep the press clear of the filesystem's mtime rounding boundary.
-        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().seconds(2)));
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().seconds(2)));
         // The pending entry's name is NFC, as read from the accessibility
         // tree; the file KakaoTalk actually wrote to disk is NFD, as macOS
         // stores Korean filenames.
@@ -7255,7 +7267,7 @@ pub(crate) mod tests {
         let mut ring = FileRing::load(state_dir.path());
         ring.add_pending(
             "방",
-            pending_entry("k1", "아직.pdf", 1024, &now_kst_string()),
+            pending_entry("k1", "아직.pdf", 1024, &now_local_string()),
         );
 
         let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
@@ -7274,9 +7286,9 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let long_ago = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
+        let long_ago = state::fmt_time(&(state::now_local() - jiff::Span::new().days(4)));
         ring.add_pending("방", pending_entry("k1", "오래된.pdf", 1024, &long_ago));
-        let mut expired = pending_entry("k2", "만료.pdf", 1024, &now_kst_string());
+        let mut expired = pending_entry("k2", "만료.pdf", 1024, &now_local_string());
         expired.expiry = Some("2026-08-01".to_string());
         ring.add_pending("방", expired);
 
@@ -7307,7 +7319,7 @@ pub(crate) mod tests {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
         // An unrecognised arrival here would be dropped or declared declined.
-        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().days(4)));
         let mut entry = pending_entry("late", "garden.pdf", 1024, &pressed);
         if awaiting {
             entry.awaiting = Some(AWAITING_CONFIRMATION.into());
@@ -7347,7 +7359,7 @@ pub(crate) mod tests {
 
     fn legacy_pending_ring(state_dir: &Path, awaiting: Option<&str>) -> (FileRing, SystemTime) {
         // The old writer stamped the entry after Save returned, even on timeout.
-        let recorded = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
+        let recorded = state::fmt_time(&(state::now_local() - jiff::Span::new().days(4)));
         let file = serde_json::json!({
             "rings": {}, "seeded": true,
             "pending": {"Orchard": [{
@@ -7385,7 +7397,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             // Adding a new press and restarting must preserve each entry's cutoff.
-            let current = pending_entry("new", "seed.pdf", 1024, &now_kst_string());
+            let current = pending_entry("new", "seed.pdf", 1024, &now_local_string());
             let start =
                 SystemTime::try_from(state::parse_rfc3339(&current.pressed_at).unwrap()).unwrap();
             let seed = root.path().join(&current.name);
@@ -7451,7 +7463,7 @@ pub(crate) mod tests {
         let mut ring = FileRing::load(state_dir.path());
         ring.claim_path(&path);
         assert!(ring.path_claimed(&path));
-        let pressed = now_kst_string();
+        let pressed = now_local_string();
         let cutoff = SystemTime::try_from(state::parse_rfc3339(&pressed).unwrap()).unwrap();
         ring.add_pending(
             "Garden",
@@ -7486,8 +7498,8 @@ pub(crate) mod tests {
             let root = TempDir::new().unwrap();
             let sync = TempDir::new().unwrap();
             let mut ring = FileRing::default();
-            let pressed = state::now_kst() - jiff::Span::new().minutes(2);
-            let entry = pending_entry("p", "garden.pdf", 1024, &state::fmt_kst(&pressed));
+            let pressed = state::now_local() - jiff::Span::new().minutes(2);
+            let entry = pending_entry("p", "garden.pdf", 1024, &state::fmt_time(&pressed));
             let dir = if in_room {
                 root.path().join(&entry.slug)
             } else {
@@ -7526,7 +7538,7 @@ pub(crate) mod tests {
         fs::File::open(&stale).unwrap().set_modified(old).unwrap();
         ring.add_pending(
             "방",
-            pending_entry("k1", "오래된.pdf", 1024, &now_kst_string()),
+            pending_entry("k1", "오래된.pdf", 1024, &now_local_string()),
         );
 
         let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
@@ -7549,7 +7561,7 @@ pub(crate) mod tests {
         let mut ring = FileRing::load(state_dir.path());
         ring.add_pending(
             "방",
-            pending_entry("k1", "방금.pdf", 1024, &now_kst_string()),
+            pending_entry("k1", "방금.pdf", 1024, &now_local_string()),
         );
         // Landed just now, at (or after) the press: this is the download.
         fs::write(downloads.path().join("방금.pdf"), vec![b'x'; 1024]).unwrap();
@@ -7606,7 +7618,7 @@ pub(crate) mod tests {
             dialog: Some(test_dialog()),
             ..pending_entry(key, name, 1024, pressed_at)
         };
-        ring.add_pending("방", awaiting("k1", "확인필요.pdf", &now_kst_string()));
+        ring.add_pending("방", awaiting("k1", "확인필요.pdf", &now_local_string()));
 
         // Not answered yet: nothing on disk.
         let first = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
@@ -7643,7 +7655,7 @@ pub(crate) mod tests {
     fn file_ring_round_trips_pending_entries_and_counts_them_as_contained() {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let entry = pending_entry("k1", "보고서.hwp", 1024, &now_kst_string());
+        let entry = pending_entry("k1", "보고서.hwp", 1024, &now_local_string());
         ring.add_pending("방", entry.clone());
         // The same key twice is one entry: pressing Save twice is what makes
         // KakaoTalk write a duplicate.
@@ -7678,7 +7690,7 @@ pub(crate) mod tests {
         let nfd_name: String = "느린.pdf".nfd().collect();
         ring.add_pending(
             "방",
-            pending_entry("k1", &nfd_name, 1024, &now_kst_string()),
+            pending_entry("k1", &nfd_name, 1024, &now_local_string()),
         );
         ring.save(state_dir.path()).unwrap();
 

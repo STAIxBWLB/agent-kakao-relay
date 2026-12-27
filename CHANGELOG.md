@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Daily collection and message dates now follow the Mac time zone by default. Set `timezone: Asia/Seoul` to keep the previous calendar, or choose another IANA zone. A skipped run time moves forward by the clock change. A repeated time runs once, at its first occurrence. Existing messages and IDs stay in place.
 - Match same-name downloads by size, then request time and key. A file stays claimed across remounts, and a replacement at the same path can be saved. File rows use the conversation sender and recognize expiry dates only in complete labels.
 - When the download folder or file state is unreadable, the relay reports the problem and continues collecting messages without pressing Save. Retrying a capture checks the existing manifest in both folder layouts.
 

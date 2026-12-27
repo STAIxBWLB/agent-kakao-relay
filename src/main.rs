@@ -764,7 +764,7 @@ fn repair(command: &str, args: &[String]) -> ExitCode {
     }
     let named = quarantine.is_some();
     let dir = quarantine.unwrap_or_else(|| {
-        let stamp = state::now_kst_string().replace(':', "");
+        let stamp = state::now_local_string().replace(':', "");
         new_folder(&base.join("quarantine"), &format!("{kind}-{stamp}"))
     });
     if let Err(refusal) = plan.places().check(&dir, named, bus::device) {

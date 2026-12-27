@@ -30,7 +30,7 @@
 //! ambiguous and every candidate is kept.
 //!
 //! "Keeper count" assumes the on-bus store was captured in daily mode (one
-//! collection per KST date). Under legacy interval mode, or from repeated
+//! collection per local date). Under legacy interval mode, or from repeated
 //! same-day runs, several captures of one re-emitted message can land in the
 //! same date directory and inflate the keeper count above the true number of
 //! distinct messages. Review the dry-run per-room counts before `--apply`.

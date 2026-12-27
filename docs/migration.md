@@ -16,6 +16,8 @@ The first read must leave every older envelope byte-for-byte intact, including a
 
 ## Prepare a private copy
 
+To retain the previous calendar during migration, set `timezone: Asia/Seoul` explicitly before the first run. With no override, the relay uses the Mac time zone. Check the local date, schedule and daily markers together before enabling collection. Existing archive IDs are never rewritten.
+
 Rehearse with synthetic data first. Keep any later private inventory, backups and consumer checks outside this repository, issue tracker, shared folders and CI. Get separate approval for each integration change, any deployment or live cutover, and archival. A release decision alone does not authorize moving an account or starting services.
 
 1. Record the previous version, configuration, resolved data folder, private state location, service definition, restart policy and scheduled helper jobs. Keep each job's definition, enabled state, trigger and last completed run. Identify every outbox producer, sync peer and writer.
@@ -27,7 +29,7 @@ Rehearse with synthetic data first. Keep any later private inventory, backups an
 
 | File | What is lost if absent |
 | --- | --- |
-| `last-read.json` | Last successful KST date per room. Rooms can appear unread. |
+| `last-read.json` | Last successful read date per room in the relay's time zone. Rooms can appear unread. |
 | `dedupe.json` | Known IDs, high-water marks and resume points. Previously published messages may be reconsidered. |
 | `files.json` | Saved file identities, pending saves and claimed paths. A file may be downloaded again. Resolve pending saves before transfer. |
 | `file-receipts.json` when present | Evidence that a manifest entry belongs to a particular file and request. Preserve it with `files.json` so a retry can recognize a replacement. Older versions have no receipt file. |

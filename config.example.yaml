@@ -9,7 +9,11 @@ kakao:
   # kmsg.self_chat is migrated here on load.
   self_chat: "Notes to Self"
 
-# Collection runs once per day at this KST wall-clock time. The value must be
+# The Mac time zone is the default. To pin the schedule and message dates
+# to an IANA time zone, uncomment this top-level key.
+# timezone: Asia/Seoul
+
+# Collection runs once per day at this local wall-clock time. The value must be
 # strict HH:MM (00:00-23:59). If the Mac wakes later, one same-day catch-up
 # run is performed; paused runs remain due until resumed. Omit this whole
 # block only when intentionally retaining legacy interval mode.

@@ -211,10 +211,10 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Stored<T>, String> {
 /// Nights kept in `state/cycle-history.json`.
 const HISTORY_NIGHTS: usize = 60;
 
-/// The scheduled cycles of one KST date, for the dashboard. Counts only.
+/// The scheduled cycles of one local date, for the dashboard. Counts only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Night {
-    /// The KST date the first cycle started on, `YYYY-MM-DD`.
+    /// The local date the first cycle started on, `YYYY-MM-DD`.
     pub date: String,
     /// Of the night's last cycle.
     pub outcome: CycleOutcome,

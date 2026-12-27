@@ -153,6 +153,23 @@ test('a retry shows the entire scheduled night both before and after restart', (
   assert.equal(summary({ ...cycle, finished_at: '2026-12-24T00:01:05+09:00' }).messages, 0);
 });
 
+test('the relay zone controls calendar labels, midnight retries and DST strips', () => {
+  const zone = 'America/New_York';
+  const now = Date.parse('2026-03-09T04:15:00Z');
+  assert.equal(View.shortTime('2026-03-08T06:59:00Z', now, zone), '03-08 01:59');
+  assert.equal(View.shortTime('2026-03-08T07:00:00Z', now, zone), '03-08 03:00');
+  assert.equal(View.shortTime('2026-03-09T04:15:00Z', now, zone), '03-09 00:15');
+  assert.equal(View.shortTime('2025-12-31', Date.parse('2026-01-01T01:00:00Z'), zone), '12-31');
+  const finished_at = '2026-03-09T00:01:00-04:00';
+  const recorded = night('2026-03-08', { finished_at, new_messages: 7 });
+  const summary = View.summary({ schedule: { mode: 'daily', timezone: zone }, nights: [recorded],
+    last_cycle_summary: { kind: 'scheduled', finished_at, duration_seconds: 120 } });
+  assert.equal(summary.messages, 7);
+  const labels = (start, at) => View.nights([night(start)], at, zone).map(row => row.date);
+  assert.deepEqual(labels('2026-03-07', now), ['2026-03-07', '2026-03-08']);
+  assert.deepEqual(labels('2026-10-31', Date.parse('2026-11-02T05:01:00Z')), ['2026-10-31', '2026-11-01']);
+});
+
 test('KST dates are independent of the browser time zone', () => {
   assert.equal(View.shortTime('2026-12-22T18:53:19Z'), '12-23 03:53');
   assert.equal(View.shortTime('2026-12-23T03:53:19+09:00'), '12-23 03:53');

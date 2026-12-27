@@ -195,7 +195,7 @@ impl DedupeStore {
         self.rings.get(room).map_or(0, VecDeque::len)
     }
 
-    /// True when `sent_at` (ISO, lexicographically comparable) is strictly
+    /// True when the instant of `sent_at` is strictly
     /// below the room's high-water mark: the room has already been captured
     /// past that point, so an unseen hash this old is a re-read, not news.
     /// KakaoTalk's timestamps are minute-precision, so a message at exactly
@@ -204,13 +204,13 @@ impl DedupeStore {
     pub fn below_high_water(&self, room: &str, sent_at: &str) -> bool {
         self.high_water
             .get(room)
-            .is_some_and(|mark| sent_at < mark.as_str())
+            .is_some_and(|mark| state::time_order(sent_at, mark).is_lt())
     }
 
     /// Raise the room's high-water mark to `sent_at` when newer.
     pub fn observe_high_water(&mut self, room: &str, sent_at: &str) {
         let mark = self.high_water.entry(room.to_string()).or_default();
-        if sent_at > mark.as_str() {
+        if state::time_order(sent_at, mark).is_gt() {
             *mark = sent_at.to_string();
         }
     }
@@ -254,7 +254,7 @@ pub fn setup_sample(
         limit as usize,
         title,
         slug,
-        &state::now_kst(),
+        &state::now_local(),
         &output.engine,
         &mut DedupeStore::default(),
     )
@@ -390,7 +390,7 @@ pub fn select_rooms<'a>(
 
 fn state_blocked(state_dir: &Path, runtime: &mut RuntimeInfo, reason: &str) -> CycleReport {
     runtime.cycle_in_progress = false;
-    runtime.last_cycle_finished = Some(state::now_kst_string());
+    runtime.last_cycle_finished = Some(runtime.now_string());
     // A state failure ends this attempt, without changing an existing
     // driver or config block that also controls the send queue.
     if runtime.cycle_kind == Some("manual") || runtime.collection_error.as_deref() != Some(reason) {
@@ -472,7 +472,9 @@ fn poll_once_with_guard(
     file_ui: Option<Box<dyn RoomFileUi>>,
 ) -> CycleReport {
     let sync_root = config.sync_root();
-    runtime.last_cycle_started = Some(state::now_kst_string());
+    let started = config.now();
+    runtime.schedule_timezone = started.time_zone().iana_name().map(str::to_owned);
+    runtime.last_cycle_started = Some(state::fmt_time(&started));
     runtime.room_counts = Vec::new();
     runtime.files_captured_last_cycle = 0;
     runtime.files_pass_ms_last_cycle = 0;
@@ -490,7 +492,7 @@ fn poll_once_with_guard(
         runtime.kakao_ready = None;
         runtime.collection_error = None;
         runtime.kakao_detail = Some("No managed rooms; KakaoTalk was not checked".into());
-        runtime.last_cycle_finished = Some(state::now_kst_string());
+        runtime.last_cycle_finished = Some(runtime.now_string());
         note_unblocked(state_dir, runtime);
         return report;
     }
@@ -560,6 +562,7 @@ fn poll_once_with_guard(
     // defers just the file pass. Pending confirmations protect windows
     // from the chats-tab guard even when capture is disabled.
     let mut file_ring = files::FileRing::load(state_dir);
+    file_ring.timezone = Some(started.time_zone().clone());
     let unavailable = file_ring.read_error.clone().or_else(|| {
         config
             .files_download_dir()
@@ -619,7 +622,7 @@ fn poll_once_with_guard(
 
     if honor_pause && state::is_paused(state_dir) {
         report.paused = true;
-        runtime.last_cycle_finished = Some(state::now_kst_string());
+        runtime.last_cycle_finished = Some(runtime.now_string());
         note_unblocked(state_dir, runtime);
         return report;
     }
@@ -645,10 +648,10 @@ fn poll_once_with_guard(
     }
 
     let mut rooms_failing = RoomsFailing::load(state_dir);
-    // Daily mode retries a blocked run the same day: one cycle per KST date.
+    // Daily mode retries a blocked run the same day: one cycle per local date.
     // Otherwise each call is its own cycle.
     let cycle_id = if config.schedule.is_some() {
-        state::now_kst().date().to_string()
+        started.date().to_string()
     } else {
         jiff::Timestamp::now().as_nanosecond().to_string()
     };
@@ -678,7 +681,7 @@ fn poll_once_with_guard(
     // Wall-clock ceiling for one room's file pass; 0 disables it.
     let room_budget = (config.files.room_time_budget_secs > 0)
         .then(|| std::time::Duration::from_secs(config.files.room_time_budget_secs));
-    let today = crate::rooms::today_kst();
+    let today = config.now().date();
 
     // Presses from earlier cycles whose downloads have landed since: promote
     // them before any room is opened, so a file queued behind a big one gets
@@ -735,7 +738,7 @@ fn poll_once_with_guard(
     // skip-unchanged rule would skip, record it, and open every room anyway.
     let mut last_read = state::LastRead::load(state_dir);
     let scheduled = runtime.cycle_kind != Some("manual");
-    let decision_day = kst_today();
+    let decision_day = read_date(started.date());
     let night = scheduled.then(|| decision_day.to_string());
     let skips: Vec<bool> = rooms
         .iter()
@@ -820,6 +823,7 @@ fn poll_once_with_guard(
                 &cycle_id,
                 night.as_deref(),
                 state_dir,
+                &config.now(),
             );
             on_room(&count);
             report.rooms.push(count);
@@ -851,20 +855,21 @@ fn poll_once_with_guard(
             || file_ring.read_error.is_some()
             || !file_ring.awaiting_in(&chat.name).is_empty();
         let mut structure = serde_json::Value::Null;
-        let mut read_room = || {
+        let mut read_room = |day| {
             client.read_native_with_structure(
                 &chat.name,
                 config.read_limit,
                 keep_window,
                 chat.kind,
                 would_skip.then_some(&mut structure),
+                day,
             )
         };
         // The day the transcript is read, taken before the read so it
         // is never later than the read itself (a read at 23:59 whose files
         // pass ends after midnight is dated the earlier day).
-        let read_day = kst_today();
-        let mut read = read_room();
+        let read_day = read_date(config.now().date());
+        let mut read = read_room(read_day);
         // `[NOT_FRONTMOST]` came before any list pass and any input, so
         // it says nothing about the room: re-read it after each wait, then
         // block the cycle as a failed guard does. The room
@@ -888,11 +893,11 @@ fn poll_once_with_guard(
                 paused = true;
                 break;
             }
-            read = read_room();
+            read = read_room(read_day);
         }
         // Messages can arrive during the read or a focus retry. Estimate
         // their dates from the final read, before any later room work.
-        let reference = message_reference();
+        let reference = message_reference(config);
         if paused {
             state::log_line(state_dir, "paused mid-cycle; stopping room reads");
             report.paused = true;
@@ -1150,17 +1155,16 @@ fn poll_once_with_guard(
                                 if new {
                                     count.truncated |= i == 0
                                         && !envelope.message.sent_at_estimated
-                                        && dedupe
-                                            .high_water
-                                            .get(&chat.name)
-                                            .is_some_and(|mark| sent > *mark);
+                                        && dedupe.high_water.get(&chat.name).is_some_and(|mark| {
+                                            state::time_order(&sent, mark).is_gt()
+                                        });
                                     count.new += 1;
                                     report.new_messages += 1;
                                 }
                                 row.record(&mut dedupe, &chat.name);
                                 if newest_sent_at
                                     .as_ref()
-                                    .is_none_or(|current| sent.as_str() > current.as_str())
+                                    .is_none_or(|current| state::time_order(&sent, current).is_gt())
                                 {
                                     newest_sent_at = Some(sent);
                                 }
@@ -1352,6 +1356,7 @@ fn poll_once_with_guard(
                 &cycle_id,
                 night.as_deref(),
                 state_dir,
+                &config.now(),
             );
         }
         on_room(&count);
@@ -1444,7 +1449,7 @@ fn poll_once_with_guard(
     if file_ring.read_error.is_none() {
         runtime.files_awaiting_confirmation = file_ring.awaiting_confirmation();
     }
-    runtime.last_cycle_finished = Some(state::now_kst_string());
+    runtime.last_cycle_finished = Some(runtime.now_string());
     if !report.collection_blocked {
         note_unblocked(state_dir, runtime);
     }
@@ -1455,7 +1460,7 @@ fn poll_once_with_guard(
 const DUMPS_KEPT: usize = 20;
 
 /// Save one stale retry's structural copies (`KakaoClient::take_stale_dumps`)
-/// as `stale-dumps/<KST time>-<room slug>.json`, private, and keep the
+/// as `stale-dumps/<local time>-<room slug>.json`, private, and keep the
 /// newest `DUMPS_KEPT` (the names sort by time). The contents hold no
 /// text, sender or title; the name carries the room's slug, which for an
 /// ASCII title is the lowercased title, so the operator can tell the room.
@@ -1493,7 +1498,7 @@ fn save_dump_pool(
         }
         Err(err) => return Err(err.to_string()),
     }
-    let now = state::now_kst();
+    let now = state::now_local();
     let name = match slug {
         Some(slug) => format!("{}-{slug}.json", now.strftime("%Y%m%d-%H%M%S-%3f")),
         None => format!("{}.json", now.strftime("%Y%m%d-%H%M%S-%9f")),
@@ -1516,7 +1521,7 @@ fn save_dump_pool(
 
 /// Record one room's cycle in the failure counts and save them at once:
 /// `Ok(read)` for a read without error, else why it failed. `night` is
-/// the KST date of a scheduled cycle, None for a manual one.
+/// the local date of a scheduled cycle, None for a manual one.
 fn record_failing(
     rooms_failing: &mut RoomsFailing,
     slug: &str,
@@ -1524,13 +1529,13 @@ fn record_failing(
     cycle_id: &str,
     night: Option<&str>,
     state_dir: &Path,
+    now: &jiff::ZonedDateTime,
 ) {
-    let now = state::now_kst();
     let detail = outcome.as_ref().err().cloned();
-    rooms_failing.record(slug, outcome, cycle_id, &now);
+    rooms_failing.record(slug, outcome, cycle_id, now);
     let mut escalation = None;
     if let (Some(night), Some((cause, detail))) = (night, detail) {
-        if let Some(nights) = rooms_failing.count_night(slug, night, &now) {
+        if let Some(nights) = rooms_failing.count_night(slug, night, now) {
             escalation = Some(format!(
                 "escalated {slug}: failed {nights} nights in a row: {detail}; next step: {} You can stop collection for this room on the dashboard",
                 cause.step()
@@ -1574,7 +1579,7 @@ fn ambiguity_marks(
     std::collections::HashSet<String>,
     Option<crate::rooms::JoinedScan>,
 ) {
-    match client.chats_native() {
+    match client.chats_native_at(config.now().date()) {
         Ok(scan) => {
             let first = crate::rooms::ambiguous_titles(&scan, config);
             let managed_marked = config
@@ -1584,7 +1589,7 @@ fn ambiguity_marks(
             if !managed_marked {
                 return (first, Some(scan));
             }
-            let marks = match client.chats_native() {
+            let marks = match client.chats_native_at(config.now().date()) {
                 Ok(again) => {
                     let second = crate::rooms::ambiguous_titles(&again, config);
                     let confirmed: std::collections::HashSet<String> =
@@ -1657,7 +1662,7 @@ fn read_complete(
 const FULL_SWEEP_DAY: jiff::civil::Weekday = jiff::civil::Weekday::Sunday;
 
 /// The skip-unchanged rule: a room may go unopened only when its one
-/// chat-list row's date (`row_date`) is strictly earlier than the KST date
+/// chat-list row's date (`row_date`) is strictly earlier than the local date
 /// of its last successful read, its file ring owes nothing for it
 /// (`FileRing::room_settled`, the same question its last-read date asks) and
 /// it is not in `rooms-failing`, and the cycle is scheduled on a day other than
@@ -1707,27 +1712,27 @@ thread_local! {
     static TEST_READ_CLOCK: std::cell::RefCell<Option<ReadClock>> = const { std::cell::RefCell::new(None) };
     static DURING_SCHEDULE_REFRESH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-    /// Stands in for today's KST date in the skip decision and read dates
+    /// Stands in for today's local date in the skip decision and read dates
     /// (tests only).
     static TEST_TODAY: std::cell::Cell<Option<jiff::civil::Date>> =
         const { std::cell::Cell::new(None) };
 }
 
-fn message_reference() -> jiff::ZonedDateTime {
+fn message_reference(config: &Config) -> jiff::ZonedDateTime {
     #[cfg(test)]
     if let Some(now) = TEST_READ_CLOCK.with_borrow(|clock| clock.as_ref().map(|now| now())) {
         return now;
     }
-    state::now_kst()
+    config.now()
 }
 
-/// Today's KST date for the skip decision and last-read dates.
-fn kst_today() -> jiff::civil::Date {
+/// The local date for the skip decision and last-read dates.
+fn read_date(today: jiff::civil::Date) -> jiff::civil::Date {
     #[cfg(test)]
     if let Some(day) = TEST_TODAY.with(std::cell::Cell::get) {
         return day;
     }
-    crate::rooms::today_kst()
+    today
 }
 
 fn registry_blocked(
@@ -1738,7 +1743,7 @@ fn registry_blocked(
 ) {
     runtime.driver_block = None;
     report.collection_blocked = true;
-    runtime.last_cycle_finished = Some(state::now_kst_string());
+    runtime.last_cycle_finished = Some(runtime.now_string());
     note_block(state_dir, runtime, &error);
 }
 
@@ -1752,7 +1757,7 @@ fn driver_blocked(
     runtime.driver_block = Some(error.clone());
     runtime.kakao_ready = Some(false);
     runtime.kakao_detail = Some(error.clone());
-    runtime.last_cycle_finished = Some(state::now_kst_string());
+    runtime.last_cycle_finished = Some(runtime.now_string());
     note_block(state_dir, runtime, &error);
 }
 
@@ -1979,7 +1984,7 @@ fn log_kmsg_note_once(config: &Config, logged: &mut bool, state_dir: &Path) {
         }
         // A note that did not reach the log is tried again at the next start.
         if state::try_log_line(state_dir, note).is_ok() {
-            let _ = std::fs::write(marker, state::now_kst_string());
+            let _ = std::fs::write(marker, state::now_local_string());
         }
     }
 }
@@ -2135,8 +2140,10 @@ pub fn collection_due(
         return false;
     }
     if let Some(minutes) = config.schedule_minutes() {
-        let today = now.date();
-        !state::is_daily_claimed(state_dir, today) && *now >= state::schedule_at(today, minutes)
+        let zone = config.time_zone();
+        let today = now.with_time_zone(zone.clone()).date();
+        !state::is_daily_claimed(state_dir, today)
+            && *now >= state::schedule_at(today, minutes, &zone)
     } else {
         legacy_elapsed.is_none_or(|elapsed| {
             elapsed >= std::time::Duration::from_secs(config.poll_interval_seconds)
@@ -2160,7 +2167,7 @@ pub fn should_unclaim_interrupted_daily(
 }
 
 /// Blocking loop: keep the daemon/UI alive and emit a liveness heartbeat every
-/// 60 seconds. Collection is claimed and executed at most once per KST date;
+/// 60 seconds. Collection is claimed and executed at most once per local date;
 /// when the process wakes after 03:00 it catches up that day's unclaimed run.
 /// The pause flag is checked before claiming, so a paused due run remains
 /// available for resume.
@@ -2169,20 +2176,8 @@ pub fn run_loop(
     state_dir: std::path::PathBuf,
     runtime: std::sync::Arc<std::sync::RwLock<RuntimeInfo>>,
 ) {
-    runtime.write().unwrap().started_at = Some(state::now_kst_string());
-    match state::prune_daily_claims(&state_dir, state::now_kst().date()) {
-        Ok(0) => {}
-        Ok(removed) => state::log_line(
-            &state_dir,
-            &format!("removed {removed} daily claim marker(s) older than 30 days"),
-        ),
-        Err(err) => state::log_line(
-            &state_dir,
-            &format!(
-                "old daily claim markers were not all removed: {err}; collection is unaffected; check the permissions of the state directory; the next start tries again"
-            ),
-        ),
-    }
+    runtime.write().unwrap().started_at = Some(state::now_local_string());
+    let mut starting = true;
     // Listed before the first cycle reaches the ring.
     if let Ok(pending) = files::pending_confirmations(&state_dir) {
         runtime.write().unwrap().files_awaiting_confirmation = pending;
@@ -2230,6 +2225,22 @@ pub fn run_loop(
                 continue;
             }
         };
+        if starting {
+            starting = false;
+            match state::prune_daily_claims(&state_dir, config.now().date()) {
+                Ok(0) => {}
+                Ok(removed) => state::log_line(
+                    &state_dir,
+                    &format!("removed {removed} daily claim marker(s) older than 30 days"),
+                ),
+                Err(err) => state::log_line(
+                    &state_dir,
+                    &format!(
+                        "old daily claim markers were not all removed: {err}; collection is unaffected; check the permissions of the state directory; the next start tries again"
+                    ),
+                ),
+            }
+        }
         log_kmsg_note_once(&config, &mut kmsg_note_logged, &state_dir);
         if let Err(err) = state::ensure_bus_dirs(&config.sync_root()) {
             let msg = format!("cannot create sync bus dirs: {err}");
@@ -2253,7 +2264,7 @@ pub fn run_loop(
             Ok(())
         });
 
-        let now = state::now_kst();
+        let now = config.now();
         let elapsed = last_legacy_cycle.map(|last| last.elapsed());
         let daily_due = config.schedule.is_some()
             && retry_ready(std::time::Instant::now(), next_daily_attempt)
@@ -2275,7 +2286,7 @@ pub fn run_loop(
                             if claim_line_due(&runtime.read().unwrap(), &mut claim_logged, today) {
                                 state::log_line(
                                     &state_dir,
-                                    &format!("claimed daily KST run for {today}"),
+                                    &format!("claimed daily run for {today}"),
                                 );
                             }
                             let report = run_cycle(
@@ -2352,8 +2363,8 @@ pub fn run_loop(
                 }
             };
             next_legacy_attempt = Some(std::time::Instant::now() + delay);
-            runtime.write().unwrap().next_poll_at = Some(state::fmt_kst(
-                &(state::now_kst() + jiff::SignedDuration::from_secs(delay.as_secs() as i64)),
+            runtime.write().unwrap().next_poll_at = Some(state::fmt_time(
+                &(config.now() + jiff::SignedDuration::from_secs(delay.as_secs() as i64)),
             ));
         }
 
@@ -2435,7 +2446,7 @@ fn run_pending_manual(
     });
     let msg = format!("manual collection not started: {err}");
     rt.cycle_in_progress = false;
-    rt.last_cycle_finished = Some(state::now_kst_string());
+    rt.last_cycle_finished = Some(rt.now_string());
     if let Some(mut op) = rt.manual_active.take() {
         op.state = ManualState::FailedToStart;
         op.error = Some(err);
@@ -2591,7 +2602,7 @@ fn publish_cycle_record(
     let finished_at = runtime
         .last_cycle_finished
         .clone()
-        .unwrap_or_else(state::now_kst_string);
+        .unwrap_or_else(|| config.now_string());
     let entry = CycleEntry {
         cycle_id: cycle_record::new_cycle_id(),
         kind: if manual {
@@ -2680,12 +2691,13 @@ fn mark_cycle_started(
 ) {
     let sync_root_writable = state::sync_root_writable(&config.sync_root());
     let mut rt = runtime.write().unwrap();
+    rt.schedule_timezone = config.time_zone().iana_name().map(str::to_owned);
     begin_cycle(&mut rt, kind);
     rt.sync_root_writable = Some(sync_root_writable);
 }
 
 fn begin_cycle(rt: &mut RuntimeInfo, kind: &'static str) {
-    rt.last_cycle_started = Some(state::now_kst_string());
+    rt.last_cycle_started = Some(rt.now_string());
     rt.last_cycle_finished = None;
     rt.cycle_in_progress = true;
     rt.cycle_kind = Some(kind);
@@ -2694,7 +2706,7 @@ fn begin_cycle(rt: &mut RuntimeInfo, kind: &'static str) {
 fn mark_cycle_finished(runtime: &std::sync::Arc<std::sync::RwLock<RuntimeInfo>>) {
     let mut rt = runtime.write().unwrap();
     rt.cycle_in_progress = false;
-    rt.last_cycle_finished = Some(state::now_kst_string());
+    rt.last_cycle_finished = Some(rt.now_string());
 }
 
 fn refresh_runtime_now(
@@ -2719,7 +2731,8 @@ fn refresh_schedule_runtime(config: &Config, state_dir: &Path, runtime: &mut Run
     if let Some(during_refresh) = DURING_SCHEDULE_REFRESH.take() {
         during_refresh();
     }
-    let now = state::now_kst();
+    let now = config.now();
+    runtime.schedule_timezone = now.time_zone().iana_name().map(str::to_owned);
     runtime.schedule_mode = Some(config.schedule_mode().to_string());
     runtime.schedule_interval_seconds = config
         .schedule
@@ -2727,18 +2740,18 @@ fn refresh_schedule_runtime(config: &Config, state_dir: &Path, runtime: &mut Run
         .then_some(config.poll_interval_seconds);
     if let Some(minutes) = config.schedule_minutes() {
         let today = now.date();
-        let claimed = state::claimed_kst_date(state_dir);
+        let claimed = state::claimed_date(state_dir, today);
         runtime.schedule_time = config.schedule.as_ref().map(|s| s.time.clone());
-        runtime.schedule_timezone = Some("Asia/Seoul".to_string());
         runtime.last_claimed_kst_date = claimed.map(|d| d.to_string());
-        runtime.schedule_due = claimed != Some(today) && now >= state::schedule_at(today, minutes);
-        runtime.next_run_at = Some(state::fmt_kst(&state::next_schedule_at(
+        runtime.schedule_due =
+            claimed != Some(today) && now >= state::schedule_at(today, minutes, now.time_zone());
+        runtime.next_run_at = Some(state::fmt_time(&state::next_schedule_at(
             &now, minutes, claimed,
         )));
         runtime.next_poll_at = None;
     } else {
         runtime.schedule_time = None;
-        runtime.schedule_timezone = None;
+        runtime.last_claimed_kst_date = None;
         runtime.schedule_due = false;
         runtime.next_run_at = None;
         // The scheduler owns the legacy deadline. Heartbeat must serialize it
@@ -2801,7 +2814,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, driver) = native_rig(dir, &["Work"]);
-        let today = state::now_kst().date();
+        let today = state::now_local().date();
         assert!(state::claim_daily_run(dir, today).unwrap());
         let mut runtime = RuntimeInfo {
             files_captured_last_cycle: 4,
@@ -3021,6 +3034,7 @@ pub(crate) mod tests {
         let bus = tmp.path().join("bus");
         std::fs::create_dir_all(&bus).unwrap();
         let config = Config {
+            timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
             sync_root: bus.display().to_string(),
             chats: vec![crate::config::ChatConfig {
                 name: CHAT.to_string(),
@@ -3043,7 +3057,7 @@ pub(crate) mod tests {
             CHAT,
             &build_slug_map(&config, &bus).unwrap()[CHAT],
             file_message,
-            &state::now_kst(),
+            &jiff::Timestamp::now().to_zoned_datetime(state::kst()),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -3151,7 +3165,7 @@ pub(crate) mod tests {
                         30,
                         chat,
                         &legacy.message.room_slug,
-                        &state::now_kst(),
+                        &jiff::Timestamp::now().to_zoned_datetime(state::kst()),
                         kakao::ENGINE_NATIVE,
                         &mut store,
                     );
@@ -3212,7 +3226,7 @@ pub(crate) mod tests {
                     &msg.chat,
                     &msg.room_slug,
                     &read.messages[1],
-                    &state::now_kst(),
+                    &jiff::Timestamp::now().to_zoned_datetime(state::kst()),
                     1,
                     kakao::ENGINE_NATIVE,
                 );
@@ -4591,8 +4605,8 @@ esac
         config.chats[1].kind = Some(crate::config::RoomKind::Group);
         let mut seeded = RoomsFailing::default();
         let refused = Err((kakao::BlockerCause::RefusedOther, String::new()));
-        seeded.record("no-longer-managed", refused, "earlier", &state::now_kst());
-        seeded.record("no-longer-managed", Ok(1), "earlier", &state::now_kst());
+        seeded.record("no-longer-managed", refused, "earlier", &state::now_local());
+        seeded.record("no-longer-managed", Ok(1), "earlier", &state::now_local());
         assert_eq!(seeded.resolved.len(), 1);
         seeded.save(dir).unwrap();
         set_open_reply(&driver, BUDDY, Some(REFUSED));
@@ -4734,7 +4748,7 @@ esac
     fn a_missing_driver_blocks_before_the_claim_with_backoff_and_once_per_state_logging() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let today = state::now_kst().date();
+        let today = state::now_local().date();
         let error =
             kakao::KakaoError::MissingBinary(format!("{} not installed", kakao::ENGINE_NATIVE))
                 .to_string();
@@ -4866,7 +4880,7 @@ esac
             let (mut config, client, driver) = native_rig(dir, &[BUDDY]);
             config.schedule = Some(crate::config::ScheduleConfig::default());
             set_status_reply(&driver, reply);
-            let today = state::now_kst().date();
+            let today = state::now_local().date();
             assert!(state::claim_daily_run(dir, today).unwrap());
             let mut runtime = RuntimeInfo::default();
 
@@ -5065,7 +5079,15 @@ esac
         let mut failing = RoomsFailing::default();
         let fail = |failing: &mut RoomsFailing, night: &str| {
             let outcome = Err((kakao::BlockerCause::RefusedOther, "refused".to_string()));
-            record_failing(failing, "garden-club", outcome, night, Some(night), dir);
+            record_failing(
+                failing,
+                "garden-club",
+                outcome,
+                night,
+                Some(night),
+                dir,
+                &state::now_local(),
+            );
         };
         fail(&mut failing, "2026-12-01");
         fail(&mut failing, "2026-12-02");
@@ -5238,7 +5260,7 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, _driver) = native_rig(dir, &[BUDDY]);
-        let today = state::now_kst().date();
+        let today = state::now_local().date();
         assert!(state::claim_daily_run(dir, today).unwrap());
         // A directory in the record's place fails the replace.
         std::fs::create_dir(cycle_record::record_path(&config.sync_root())).unwrap();
@@ -5629,6 +5651,7 @@ esac
             let dir = tmp.path();
             let (mut config, client, driver) = native_rig(dir, &["Fixture"]);
             config.schedule = Some(crate::config::ScheduleConfig::default());
+            config.timezone = Some(state::kst());
             config.send.enabled = true;
             let evening = jiff::civil::Date::new(2026, 8, 23)
                 .unwrap()
@@ -6064,7 +6087,7 @@ esac
         let (config, client, _) = native_rig(dir, &[BUDDY]);
         let mut seeded = RoomsFailing::default();
         let refused = Err((kakao::BlockerCause::RefusedOther, String::new()));
-        seeded.record("no-longer-managed", refused, "earlier", &state::now_kst());
+        seeded.record("no-longer-managed", refused, "earlier", &state::now_local());
         seeded.save(dir).unwrap();
 
         let mut calls = 0;
@@ -6620,7 +6643,7 @@ esac
                 size_bytes: Some(1024),
                 size_label: "1.0KB".to_string(),
                 expiry: None,
-                pressed_at: state::now_kst_string(),
+                pressed_at: state::now_local_string(),
                 pressed_at_is_start: true,
                 message_id: None,
                 awaiting: Some(files::AWAITING_CONFIRMATION.to_string()),
@@ -6829,6 +6852,7 @@ esac
         std::fs::create_dir_all(&bus).unwrap();
         let config = Config {
             sync_root: bus.display().to_string(),
+            timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
             // The window tests read at the largest allowed window.
             read_limit: crate::config::MAX_READ_LIMIT,
             chats: vec![crate::config::ChatConfig {
@@ -7017,7 +7041,7 @@ esac
                 })
                 .collect::<std::collections::HashSet<_>>()
         };
-        let now = crate::state::now_kst();
+        let now = crate::state::now_local();
         let before = ids(&window, now.clone());
         assert_eq!(before.len(), window.len());
         assert_eq!(&occurrence_counts(&window)[..3], &[1, 1, 2]);
@@ -7137,7 +7161,7 @@ esac
     fn an_estimate_on_another_date_survives_corrupt_dedupe_state() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let (config, client) = retry_rig(dir);
+        let (mut config, client) = retry_rig(dir);
         let show = |items: &[(&str, &str, &str, Option<&str>)]| {
             std::fs::write(dir.join("read-dump.json"), read_dump(RETRY_ROOM, items)).unwrap();
         };
@@ -7166,11 +7190,18 @@ esac
         assert_eq!(data["message"]["sent_at_estimated"], true);
         data["message"]["sent_at"] = "2001-01-01T09:00:00+09:00".into();
         std::fs::write(&file, data.to_string()).unwrap();
-        std::fs::rename(day, room.join("2001-01-01")).unwrap();
+        let original = room.join("2001-01-01");
+        let original_file = original.join(file.file_name().unwrap());
+        std::fs::rename(day, original).unwrap();
+        config.timezone = Some(jiff::tz::TimeZone::get("America/New_York").unwrap());
         std::fs::write(dir.join("dedupe.json"), "broken").unwrap();
         show(&[previous, ("Ari", "different", "09:00", None)]);
         assert_eq!(retry_cycle(dir, &config, &client).new, 1);
         assert_eq!(filed_texts(&config), ["different", "estimated"]);
+        assert_eq!(
+            std::fs::read_to_string(original_file).unwrap(),
+            data.to_string()
+        );
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
     }
 
@@ -7391,7 +7422,7 @@ esac
                 RETRY_ROOM,
                 &build_slug_map(&config, &config.sync_root()).unwrap()[RETRY_ROOM],
                 &output.messages[1],
-                &state::now_kst(),
+                &state::now_local(),
                 1,
                 kakao::ENGINE_NATIVE,
             );
@@ -7480,6 +7511,60 @@ esac
         assert_eq!(retry_cycle(tmp.path(), &config, &client).new, 2);
         let store = DedupeStore::load(tmp.path()).unwrap();
         assert_eq!(store.high_water[RETRY_ROOM], "2026-09-02T09:00:00+09:00");
+    }
+
+    #[test]
+    fn folded_hour_replay_keeps_order_after_a_write_failure_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client) = retry_rig(dir);
+        let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        config.timezone = Some(zone.clone());
+        let cycle = |at: &str| {
+            let clock = state::parse_rfc3339(at)
+                .unwrap()
+                .to_zoned_datetime(zone.clone());
+            TEST_READ_CLOCK.set(Some(Box::new(move || clock.clone())));
+            let count = retry_cycle(dir, &config, &client);
+            TEST_READ_CLOCK.set(None);
+            count
+        };
+        let messages = [
+            ("A", "before", "01:55", Some("2026-11-01")),
+            ("A", "after", "01:05", Some("2026-11-01")),
+        ];
+        let dump = dir.join("read-dump.json");
+        std::fs::write(&dump, read_dump(RETRY_ROOM, &messages[..1])).unwrap();
+        assert_eq!(cycle("2026-11-01T01:56:00-04:00").new, 1);
+        std::fs::write(&dump, read_dump(RETRY_ROOM, &messages)).unwrap();
+        assert_eq!(cycle("2026-11-01T01:10:00-05:00").new, 1);
+        assert_eq!(cycle("2026-11-02T08:10:00-05:00").new, 0);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-11-01T01:05:00-05:00", "2026-11-01T01:55:00-04:00"]
+        );
+        assert_eq!(
+            DedupeStore::load(dir).unwrap().high_water[RETRY_ROOM],
+            "2026-11-01T01:05:00-05:00"
+        );
+
+        // The next local day starts with a failed write. Every pass
+        // reloads the dedupe file and the full transcript from disk.
+        let window = crate::config::MAX_READ_LIMIT as usize;
+        let bodies: Vec<_> = (0..window).map(|i| format!("after-{i}")).collect();
+        let rows: Vec<_> = bodies
+            .iter()
+            .map(|s| ("A", s.as_str(), "00:01", Some("2026-11-03")))
+            .collect();
+        std::fs::write(dump, read_dump(RETRY_ROOM, &rows)).unwrap();
+        let blocked = block_day(&config, "2026-11-03");
+        let failed = cycle("2026-11-03T00:02:00-05:00");
+        assert!(failed.error.is_some());
+        assert_eq!(failed.new, 0);
+        std::fs::remove_file(blocked).unwrap();
+        assert_eq!(cycle("2026-11-03T01:00:00-05:00").new, window);
+        assert_eq!(cycle("2026-11-04T01:00:00-05:00").new, 0);
+        assert_filed_once(&config);
     }
 
     /// Resume the whole batch after the first write fails, then force eviction.
@@ -7738,7 +7823,7 @@ esac
                         RETRY_ROOM,
                         "x",
                         raw,
-                        &state::now_kst(),
+                        &state::now_local(),
                         n,
                         kakao::ENGINE_NATIVE,
                     )
@@ -7869,7 +7954,7 @@ esac
         let slug = &build_slug_map(&config, &config.sync_root()).unwrap()[RETRY_ROOM];
         assert_eq!(
             state::LastRead::load(tmp.path()).date_of(slug, RETRY_ROOM),
-            Some(kst_today())
+            Some(read_date(config.now().date()))
         );
     }
 
@@ -8230,6 +8315,7 @@ esac
         let before = date.at(2, 0, 0, 0).to_zoned_datetime(state::kst()).unwrap();
         let after = date.at(4, 0, 0, 0).to_zoned_datetime(state::kst()).unwrap();
         let daily = Config {
+            timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
             schedule: Some(crate::config::ScheduleConfig::default()),
             ..Config::default()
         };
@@ -8344,7 +8430,7 @@ esac
         let dir = tmp.path();
         let invalid = dir.join("not-a-directory");
         std::fs::write(&invalid, b"").unwrap();
-        let date = state::now_kst().date();
+        let date = state::now_local().date();
         let config = Config {
             send: crate::config::SendConfig {
                 enabled: true,
@@ -9468,7 +9554,9 @@ esac
                 size_label: "1.0KB".to_string(),
                 // These tests age the press itself, independent of the calendar.
                 expiry: None,
-                pressed_at: state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(days_ago))),
+                pressed_at: state::fmt_time(
+                    &(state::now_local() - jiff::Span::new().days(days_ago)),
+                ),
                 pressed_at_is_start: true,
                 message_id: None,
                 awaiting: None,
@@ -9594,7 +9682,7 @@ esac
             LONG_ROOM,
             &build_slug_map(config, &config.sync_root()).unwrap()[LONG_ROOM],
             &read.messages[n],
-            &state::now_kst(),
+            &state::now_local(),
             1,
             kakao::ENGINE_NATIVE,
         )
@@ -9704,7 +9792,7 @@ esac
             LONG_ROOM,
             slug,
             &read.messages[1],
-            &state::now_kst(),
+            &state::now_local(),
             2,
             kakao::ENGINE_NATIVE,
         );

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{Config, RoomKind};
-use crate::state::now_kst_string;
+use crate::state::now_local_string;
 
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -148,12 +148,12 @@ pub struct JoinedScan {
     pub passes: u32,
 }
 
-/// Today's date in KST, the reference point for relative sidebar labels.
-pub fn today_kst() -> Date {
-    crate::state::now_kst().date()
+/// Today's date in the Mac time zone, the reference point for relative sidebar labels.
+pub fn today_local() -> Date {
+    crate::state::now_local().date()
 }
 
-/// Parse a KakaoTalk sidebar date label relative to `today` (KST). Clock
+/// Parse a KakaoTalk sidebar date label relative to the supplied local date. Clock
 /// labels mean today; weekday names mean the most recent such weekday before
 /// today; a month/day without a year means this year, or last year when that
 /// would be in the future. Anything unrecognized is `None`.
@@ -512,11 +512,12 @@ pub fn publish_joined(
         ));
     }
     let previous = read_rooms_file(sync_root)?;
-    let file = rooms_file(
+    let mut file = rooms_file(
         merge(scan, config, previous.as_ref()),
         scan.unnamed_rows,
         scan.passes,
     );
+    file.updated_at = config.now_string();
     write_rooms_file(sync_root, &file)?;
     Ok(file)
 }
@@ -556,7 +557,7 @@ pub(crate) fn refresh_activity(
 
 pub fn rooms_file(rooms: Vec<RoomEntry>, unnamed_rows: u32, scan_passes: u32) -> RoomsFile {
     RoomsFile {
-        updated_at: now_kst_string(),
+        updated_at: now_local_string(),
         rooms,
         unnamed_rows,
         scan_passes,

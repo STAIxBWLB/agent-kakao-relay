@@ -100,7 +100,7 @@ The title of the profile button is known only for the English interface. In the 
 - Newer versions of KakaoTalk show the separator as an empty button in the middle. It ends the run, but gives no date.
 - A message without a readable date gets one from the time of the read, and `sent_at_estimated` is `true`.
 
-All times are Korean time (UTC+9). [#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5) tracks other time zones.
+The relay interprets dates and clock labels in the Mac time zone unless the top-level `timezone` setting names an IANA zone. Set `timezone: Asia/Seoul` to keep the previous calendar. At a daylight saving transition, a missing time moves forward by the size of the gap. A repeated time uses the first occurrence unless transcript order shows that the clock went back.
 
 ## Photos and files
 

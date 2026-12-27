@@ -222,6 +222,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         .expect("status snapshot worker");
     let runtime = state.runtime.read().unwrap();
     let sync_root = config.sync_root();
+    let zone = config.time_zone();
     let mut status = serde_json::json!({
         "rename_pending": crate::room_rename::pending(&state.state_dir),
         "room_operation": state.room_operation.read().unwrap().clone(),
@@ -230,7 +231,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         "schedule": {
             "mode": runtime.schedule_mode.as_deref().unwrap_or(config.schedule_mode()),
             "time": runtime.schedule_time.as_deref().or_else(|| config.schedule.as_ref().map(|s| s.time.as_str())),
-            "timezone": runtime.schedule_timezone.as_deref().unwrap_or("Asia/Seoul"),
+            "timezone": runtime.schedule_timezone.as_deref().or_else(|| zone.iana_name()),
             "next_run_at": runtime.next_run_at,
             "last_claimed_kst_date": runtime.last_claimed_kst_date,
             "due": runtime.schedule_due,
@@ -616,7 +617,7 @@ impl RoomWorkflow {
             kind,
             room,
             stage: "prepare",
-            started_at: state::now_kst_string(),
+            started_at: state.config.read().unwrap().now_string(),
         };
         let busy = || {
             let owner = state.room_operation.read().unwrap().clone();
@@ -829,7 +830,7 @@ fn interrupted_error(kind: &'static str) -> RoomError {
         kind,
         room: None,
         stage: "prepare",
-        started_at: state::now_kst_string(),
+        started_at: state::now_local_string(),
     };
     let (status, Json(mut body)) = room_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1150,7 +1151,7 @@ fn prepare_rename(
     entry.name = new.to_owned();
     entry.send_allowed = previous.chat(old).unwrap().send_allowed;
     entry.ambiguous = false;
-    file.updated_at = state::now_kst_string();
+    file.updated_at = config.now_string();
     Ok((config, slug))
 }
 
@@ -1296,7 +1297,7 @@ async fn api_rooms_add(
             let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
             let config = state.config.read().unwrap().clone();
             if let Some(chat) = crate::rooms::config_chat(&config, &name) {
-                let op = RoomOperation { id: format!("room-{}", OP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), kind: "registration", room: Some(name.clone()), stage: "prepare", started_at: state::now_kst_string() };
+                let op = RoomOperation { id: format!("room-{}", OP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), kind: "registration", room: Some(name.clone()), stage: "prepare", started_at: state::now_local_string() };
                 if body.kind.is_some() && body.kind != chat.kind {
                     state::log_line(&state.state_dir, &format!("room_operation id={} kind=registration stage=prepare result=kind_conflict", op.id));
                     return Err(room_error(StatusCode::CONFLICT, "kind_conflict", "The registered room has a different or unknown kind", "review_registered_room", &op, false, None));
@@ -1351,7 +1352,7 @@ async fn api_rooms_add(
         let mut file = operation.registry(&config)?.unwrap_or_else(|| crate::rooms::rooms_file(Vec::new(), 0, 0));
         upsert_room(&mut file, &config, &name);
         apply_registration_observation(&mut file, &scan, &config, &name);
-        file.updated_at = state::now_kst_string();
+        file.updated_at = config.now_string();
         if let Err(error) = persist_room_state(&state, &previous, &config, Some(&file)) {
             operation.result = if error.committed { "rollback_failed" } else { "persistence_failed" };
             return Err(room_error(StatusCode::INTERNAL_SERVER_ERROR, operation.result, "Registration persistence failed", "reload_and_review_before_retry", &operation.operation, error.committed, Some(error.detail)));
@@ -1549,7 +1550,7 @@ async fn api_rooms_save(
             }
             upsert_room(&mut file, &config, &chat.name);
         }
-        file.updated_at = state::now_kst_string();
+        file.updated_at = config.now_string();
         operation.stage("persist");
         if let Err(error) = persist_room_state(&state, &previous, &config, Some(&file)) {
             operation.result = if error.committed {
@@ -1754,7 +1755,12 @@ async fn api_send_test(
     let text = body
         .and_then(|b| b.text.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("agent-kakao-relay send test {}", state::now_kst_string()));
+        .unwrap_or_else(|| {
+            format!(
+                "agent-kakao-relay send test {}",
+                state.config.read().unwrap().now_string()
+            )
+        });
     let state_dir = state.state_dir.clone();
     let task_state = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -2932,7 +2938,7 @@ chats:
         assert_eq!(slug, kept);
         assert_eq!(file.rooms.len(), 1);
         let mut last = state::LastRead::default();
-        let day = crate::rooms::today_kst();
+        let day = crate::rooms::today_local();
         last.record(&slug, "Existing", day);
         last.save(dir).unwrap();
         let mut failing = state::RoomsFailing::default();
@@ -3354,7 +3360,7 @@ chats:
         let dedupe = state.state_dir.join("dedupe.json");
         std::fs::write(&dedupe, "untouched").unwrap();
         let mut failing = state::RoomsFailing::default();
-        let now = state::now_kst();
+        let now = state::now_local();
         for night in ["2026-12-01", "2026-12-02", "2026-12-03"] {
             let missed = Err((crate::kakao::BlockerCause::SearchMiss, "missed".into()));
             failing.record("kept-slug", missed, night, &now);
