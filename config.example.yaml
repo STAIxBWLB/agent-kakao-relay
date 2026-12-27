@@ -28,7 +28,7 @@ read_limit: 30
 collect:
   # Experimental. Keep off pending maintainer approval. Requires seven
   # quiet observations per room. Manual and Sunday reads always run.
-  # Rooms with files_allowed are always opened, even without a newer row.
+  # Always open rooms with files_allowed or both photo settings enabled.
   skip_unchanged: false
 
 # Collected messages, file records and send requests go here as plain files.
@@ -124,6 +124,7 @@ files:
   # system-events disables file UI collection: it cannot detect Save dialogs.
   helper: auto
   # Wall-clock budget for one room's file pass, in seconds (0 disables it).
+  # A photo already requested gets its full verification time after the reply.
   room_time_budget_secs: 120
   # Answer KakaoTalk's non-friend download warning after a Save: the driver
   # presses OK once, only on this exact sheet ("This user is not on your

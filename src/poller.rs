@@ -247,7 +247,9 @@ pub fn setup_sample(
     slug: &str,
     limit: u32,
 ) -> Option<kakao::Envelope> {
-    let mut sample = filing::filing_plan(
+    // Publishing a preview would make the first cycle skip its expansion.
+    // Number the entire read before selecting the newest complete message.
+    filing::filing_plan(
         &output.messages,
         limit as usize,
         title,
@@ -256,10 +258,10 @@ pub fn setup_sample(
         &output.engine,
         &mut DedupeStore::default(),
     )
-    .pop()?
-    .envelope;
-    sample.message.text_truncated = output.messages.last()?.long_preview_row.is_some();
-    Some(sample)
+    .into_iter()
+    .zip(&output.messages)
+    .rfind(|(_, raw)| raw.long_preview_row.is_none())
+    .map(|(row, _)| row.envelope)
 }
 
 pub fn write_envelope(
@@ -566,11 +568,35 @@ fn poll_once_with_guard(
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
 
-    if files_on && config.files.photos_enabled {
-        if let Err(error) = files::photos::recover(config, state_dir) {
-            registry_blocked(&mut report, runtime, state_dir, error);
-            return report;
+    // Check file storage before the first driver call. A file outage
+    // defers just the file pass. Pending confirmations protect windows
+    // from the chats-tab guard even when capture is disabled.
+    let mut file_ring = files::FileRing::load(state_dir);
+    file_ring.timezone = Some(started.time_zone().clone());
+    let unavailable = file_ring.read_error.clone().or_else(|| {
+        config
+            .files_download_dir()
+            .filter(|_| files_requested)
+            .and_then(|dir| files::dir_snapshot(&dir).err())
+    });
+    if unavailable != runtime.files_preflight_logged {
+        if let Some(reason) = &unavailable {
+            let error = format!("files: no file saved: {reason}");
+            state::log_line(state_dir, &error);
+            runtime.push_error(error);
         }
+        runtime.files_preflight_logged.clone_from(&unavailable);
+    }
+    if unavailable.is_some() {
+        report.files_deferred = unavailable;
+        files_on = false;
+        files_requested = false;
+    }
+    // A previous photo press can own the screen even if downloads
+    // have since been switched off. Check before any driver input.
+    if let Err(error) = files::photos::recover(config, state_dir, &mut file_ring) {
+        photo_blocked(&mut report, runtime, state_dir, error);
+        return report;
     }
 
     // The driver's `status`: `kakao.ready`, and whether the cycle may
@@ -587,26 +613,6 @@ fn poll_once_with_guard(
     if let Some(reason) = probe.block {
         driver_blocked(&mut report, runtime, state_dir, reason);
         return report;
-    }
-    // Before the first guard: an awaiting Save confirmation turns off its
-    // stray-window close.
-    let mut file_ring = files::FileRing::load(state_dir);
-    file_ring.timezone = Some(started.time_zone().clone());
-    // Check shared storage once per cycle, before reconciling or pressing
-    // anything. A file outage must not interrupt the message pass.
-    let unavailable = file_ring.read_error.clone().or_else(|| {
-        config
-            .files_download_dir()
-            .filter(|_| files_requested)
-            .and_then(|dir| files::dir_snapshot(&dir).err())
-    });
-    if let Some(reason) = unavailable {
-        let error = format!("files: no file saved: {reason}");
-        state::log_line(state_dir, &error);
-        runtime.push_error(error);
-        report.files_deferred = Some(reason);
-        files_on = false;
-        files_requested = false;
     }
     // An unavailable main window is a blocked collection, not 49 unrelated
     // room failures. Do not consume the daily run while recovery is needed.
@@ -744,8 +750,8 @@ fn poll_once_with_guard(
             crate::rooms::slug_for(&chat.name, &std::collections::HashSet::new())
         })
     };
-    // Keep the original shadow decision even for file rooms. Their file UI
-    // can change without a newer chat-list row, so they always open.
+    // Keep the original shadow decision even for file and photo rooms.
+    // Their content can change without a newer chat-list row.
     let mut last_read = state::LastRead::load(state_dir);
     let decision_day = read_date(started.date());
     let night = scheduled.then(|| decision_day.to_string());
@@ -791,8 +797,12 @@ fn poll_once_with_guard(
         }
         let slug = slug_of(chat);
         if let Some(history) = &mut observations {
+            // A photo setting keeps the room in the read pass even if the
+            // separate file grant still prevents a download.
+            let media_room =
+                chat.files_allowed || (config.files.photos_enabled && chat.photos_allowed);
             let eligible = would_skip
-                && !chat.files_allowed
+                && !media_room
                 && !dedupe.resume.contains_key(&chat.name)
                 && dedupe.ring_len(&chat.name) > 0;
             let last = last_read.date_of(&slug, &chat.name);
@@ -862,7 +872,7 @@ fn poll_once_with_guard(
         // leaves one behind on success, on a room-title mismatch and on a
         // read error alike, and an open window is what corrupts later scans.
         let room_files = chat.enabled && chat.files_allowed;
-        let photos_on = files_on && config.files.allows_photos(chat);
+        let photos_allowed = config.files.allows_photos(chat);
         let windows_kept = (files_on && room_files) || expand_on;
         let mut open_windows = windows_to_close(windows_kept, &chat.name, None);
         // Recheck between rooms: a previous read or a user action may have
@@ -892,7 +902,7 @@ fn poll_once_with_guard(
                 chat.kind,
                 would_skip.then_some(&mut structure),
                 day,
-                photos_on,
+                files_on && photos_allowed,
             )
         };
         // The day the transcript is read, taken before the read so it
@@ -1086,6 +1096,9 @@ fn poll_once_with_guard(
                     dedupe.resume.remove(&chat.name)
                 };
                 count.read = output.messages.len();
+                // Only the first read needs a cutoff for historical photos.
+                // Later batches already use the room mark in should_write.
+                let first_collection = !dedupe.high_water.contains_key(&chat.name);
                 let plan = filing::filing_plan(
                     &output.messages,
                     config.read_limit as usize,
@@ -1107,6 +1120,9 @@ fn poll_once_with_guard(
                 let mut files_collected: Option<bool> = None;
                 let mut files_news = 0;
                 let mut photo_started = None;
+                let mut photo_presses = 0;
+                let mut outside_first_day = 0u32;
+                let mut photo_skips = std::collections::BTreeMap::<String, u32>::new();
                 let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
                     // Stop new writes after a failure, but keep checking earlier
@@ -1193,27 +1209,42 @@ fn poll_once_with_guard(
                                     report.new_messages += 1;
                                     // A new envelope supplies the actual occurrence ID.
                                     // Never reconstruct a photo link from time or filename.
-                                    if photos_on
-                                        && transcript_read
+                                    let single_photo = photos_allowed
                                         && raw.is_photo_only()
-                                        && raw.image_count == 1
-                                        && i >= count
-                                            .read
-                                            .saturating_sub(config.read_limit as usize)
+                                        && raw.image_count == 1;
+                                    if single_photo
+                                        && first_collection
                                         && raw
                                             .date
                                             .as_deref()
-                                            .is_none_or(|date| date == read_day.to_string())
-                                        && dialog_left_open.is_none()
-                                        && count.files < config.files.per_cycle_limit
-                                        && !(honor_pause && state::is_paused(state_dir))
+                                            .is_some_and(|date| date != read_day.to_string())
                                     {
-                                        let started = *photo_started
-                                            .get_or_insert_with(std::time::Instant::now);
-                                        if room_budget
-                                            .is_none_or(|budget| started.elapsed() < budget)
+                                        outside_first_day += 1;
+                                    } else if single_photo {
+                                        use files::photos::{CaptureError::*, PhotoWait};
+                                        let result = if report.files_deferred.is_some() {
+                                            Err(Skipped("file capture deferred".into()))
+                                        } else if !files_on {
+                                            Err(Skipped("file capture unavailable".into()))
+                                        } else if !transcript_read {
+                                            Err(Skipped("transcript not ready".into()))
+                                        } else if i < count
+                                            .read
+                                            .saturating_sub(config.read_limit as usize)
                                         {
-                                            match files::photos::capture(
+                                            Err(Skipped("outside read_limit window".into()))
+                                        } else if dialog_left_open.is_some() {
+                                            Err(Skipped("unresolved input".into()))
+                                        } else if photo_presses >= config.files.per_cycle_limit {
+                                            Err(Skipped("files.per_cycle_limit reached".into()))
+                                        } else if honor_pause && state::is_paused(state_dir) {
+                                            Err(Skipped("collection paused".into()))
+                                        } else {
+                                            let started = *photo_started
+                                                .get_or_insert_with(std::time::Instant::now);
+                                            let deadline = room_budget
+                                                .and_then(|budget| started.checked_add(budget));
+                                            files::photos::capture(
                                                 config,
                                                 state_dir,
                                                 client.driver(),
@@ -1221,18 +1252,26 @@ fn poll_once_with_guard(
                                                 raw,
                                                 &envelope.message,
                                                 output.photo_sha256.as_deref(),
-                                            ) {
-                                                Ok(true) => {
-                                                    count.files += 1;
-                                                    report.files_captured += 1;
-                                                }
-                                                Ok(false) => {}
-                                                Err(error) => {
-                                                    count.files_failed += 1;
-                                                    report.files_failed += 1;
-                                                    dialog_left_open =
-                                                        Some(format!("photo download: {error}"));
-                                                }
+                                                PhotoWait::new(deadline),
+                                            )
+                                        };
+                                        if matches!(result, Ok(true) | Err(Rejected(_))) {
+                                            photo_presses += 1;
+                                        }
+                                        match result {
+                                            Ok(true) => {
+                                                count.files += 1;
+                                                report.files_captured += 1;
+                                            }
+                                            Ok(false) => {}
+                                            Err(Skipped(reason) | Rejected(reason)) => {
+                                                *photo_skips.entry(reason).or_default() += 1;
+                                            }
+                                            Err(Uncertain(reason)) => {
+                                                count.files_failed += 1;
+                                                report.files_failed += 1;
+                                                dialog_left_open =
+                                                    Some(format!("photo download: {reason}"));
                                             }
                                         }
                                     }
@@ -1270,10 +1309,30 @@ fn poll_once_with_guard(
                         filed,
                     );
                 }
+                let skip_note = |skipped: u32, reason: &str| {
+                    let unit = if skipped == 1 { "photo" } else { "photos" };
+                    format!("{slug}: {skipped} {unit} skipped ({reason}). No automatic retry.")
+                };
+                if outside_first_day > 0 {
+                    state::log_line(
+                        state_dir,
+                        &skip_note(outside_first_day, "outside first collection day"),
+                    );
+                }
+                for (reason, skipped) in photo_skips {
+                    count.files_failed += skipped;
+                    report.files_failed += skipped;
+                    let note = skip_note(skipped, &reason);
+                    state::log_line(state_dir, &note);
+                    runtime.push_error(note);
+                }
                 if let Some(sent_at) = newest_sent_at {
                     dedupe.observe_high_water(&chat.name, &sent_at);
                 }
                 if let Some(reason) = &dialog_left_open {
+                    if let Some(started) = photo_started {
+                        count.files_pass_ms = started.elapsed().as_millis() as u64;
+                    }
                     state::log_line(
                         state_dir,
                         &format!(
@@ -1286,7 +1345,7 @@ fn poll_once_with_guard(
                     let pass_started = photo_started.unwrap_or_else(std::time::Instant::now);
                     let mut remaining = config.files.clone();
                     remaining.per_cycle_limit =
-                        remaining.per_cycle_limit.saturating_sub(count.files);
+                        remaining.per_cycle_limit.saturating_sub(photo_presses);
                     let mut file_report = files::capture_room(
                         file_ui.as_ref(),
                         &mut file_ring,
@@ -1297,7 +1356,7 @@ fn poll_once_with_guard(
                         today,
                         &file_messages,
                         &|| honor_pause && state::is_paused(state_dir),
-                        room_budget.map(|budget| pass_started + budget),
+                        room_budget.and_then(|budget| pass_started.checked_add(budget)),
                     );
                     count.files_pass_ms = pass_started.elapsed().as_millis() as u64;
                     count.files += file_report.captured;
@@ -1357,8 +1416,10 @@ fn poll_once_with_guard(
                             .errors
                             .push(format!("cannot persist file ring: {err}"));
                     }
-                    files_collected =
-                        Some(files::room_collected(&file_report, &file_ring, &chat.name));
+                    files_collected = Some(
+                        count.files_failed == 0
+                            && files::room_collected(&file_report, &file_ring, &chat.name),
+                    );
                 }
                 if read_complete(
                     transcript_read,
@@ -1450,17 +1511,21 @@ fn poll_once_with_guard(
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
-            let operation = if reason.starts_with("photo download:") {
-                "photo"
+            if reason.starts_with("photo download:") {
+                photo_blocked(
+                    &mut report,
+                    runtime,
+                    state_dir,
+                    format!("photo {}: {reason}", chat.name),
+                );
             } else {
-                "expand"
-            };
-            driver_blocked(
-                &mut report,
-                runtime,
-                state_dir,
-                format!("{operation} {}: {reason}", chat.name),
-            );
+                driver_blocked(
+                    &mut report,
+                    runtime,
+                    state_dir,
+                    format!("expand {}: {reason}", chat.name),
+                );
+            }
             break;
         }
     }
@@ -1837,6 +1902,7 @@ impl SkipHistory {
             config.read_limit,
             &config.collect,
             config.files.enabled,
+            config.files.photos_enabled,
         ))
         .ok()?;
         let profile = format!("{:x}", Sha256::digest(scope));
@@ -1973,6 +2039,28 @@ fn registry_blocked(
     note_block(state_dir, runtime, &error);
 }
 
+// A photo journal blocks input independently of driver readiness. Remember
+// exactly which block it caused so review cannot release a later, different one.
+fn photo_blocked(
+    report: &mut CycleReport,
+    runtime: &mut RuntimeInfo,
+    state_dir: &Path,
+    error: String,
+) {
+    runtime.photo_block = Some(error.clone());
+    registry_blocked(report, runtime, state_dir, error);
+}
+
+fn refresh_photo_review(state_dir: &Path, runtime: &mut RuntimeInfo) {
+    if runtime.photo_block.is_none() || files::photos::pending(state_dir) {
+        return;
+    }
+    let reviewed = runtime.photo_block.take();
+    if runtime.driver_block.is_none() && runtime.block_logged == reviewed {
+        note_unblocked(state_dir, runtime);
+    }
+}
+
 fn driver_blocked(
     report: &mut CycleReport,
     runtime: &mut RuntimeInfo,
@@ -2029,6 +2117,15 @@ impl BlockBackoff {
     }
 }
 
+fn idle_probe(config: &Config, config_path: &Path, dir: &Path, driver: &Path) -> bool {
+    config.send.enabled
+        && kakao::idle_ready(driver, || {
+            crate::send_queue::has_pending_send(config, dir)
+                && config.check_disk(config_path).is_ok()
+                && !crate::send_queue::dispatch_held(dir)
+        })
+}
+
 /// A blocked manual attempt or yesterday's daily run can otherwise hold
 /// sends until the next scheduled collection. No runtime lock spans I/O.
 #[derive(Default)]
@@ -2055,7 +2152,7 @@ impl IdleRecovery {
             *self = Self::default();
             return;
         };
-        if state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if crate::send_queue::dispatch_held(dir) {
             return;
         }
         if self.retry.is_none() {
@@ -2066,7 +2163,7 @@ impl IdleRecovery {
             return;
         }
         self.retry = Some(now + self.backoff.next_delay());
-        if !probe() || state::is_paused(dir) || crate::room_rename::pending(dir) {
+        if !probe() || crate::send_queue::dispatch_held(dir) {
             return;
         }
         let mut rt = runtime.write().unwrap();
@@ -2082,6 +2179,7 @@ impl IdleRecovery {
 /// Any cycle that ends unblocked, scheduled or manual, ends the logged block
 /// state, so the next block is logged again.
 fn note_unblocked(state_dir: &Path, runtime: &mut RuntimeInfo) {
+    runtime.photo_block = None;
     runtime.driver_block = None;
     if runtime.block_logged.take().is_some() {
         state::log_line(state_dir, "collection unblocked");
@@ -2154,12 +2252,20 @@ fn load_config(
     match Config::load(path) {
         Ok(config) => {
             *backoff = BlockBackoff::default();
+            // A fresh snapshot resolves a failed under-lock config recheck
+            // even if the next collection is hours away.
+            if runtime.collection_error.as_deref() == Some(crate::config::CONFIG_CHANGED) {
+                runtime.collection_error = None;
+            }
             if config_blocked(runtime) {
                 match runtime.block_under_config.take() {
                     Some(earlier) => note_block(state_dir, runtime, &earlier),
                     None => note_unblocked(state_dir, runtime),
                 }
             }
+            // This runs on every scheduler tick, including days with no
+            // collection due. Check after restoring a block hidden by config.
+            refresh_photo_review(state_dir, runtime);
             Ok(config)
         }
         Err(err) => {
@@ -2589,8 +2695,9 @@ pub fn run_loop(
                 let Ok(_workflow) = kakao::WORKFLOW.try_lock() else {
                     return false;
                 };
-                KakaoClient::resolve(&config)
-                    .is_ok_and(|client| kakao::passive_ready(client.driver()))
+                KakaoClient::resolve(&config).is_ok_and(|client| {
+                    idle_probe(&config, &config_path, &state_dir, client.driver())
+                })
             });
         } else {
             recovery = IdleRecovery::default();
@@ -2601,7 +2708,7 @@ pub fn run_loop(
             &config,
             &runtime.read().unwrap(),
             ran_cycle,
-            state::is_paused(&state_dir) || crate::room_rename::pending(&state_dir),
+            crate::send_queue::dispatch_held(&state_dir),
             last_send_attempt,
         );
         if send_due {
@@ -2850,6 +2957,7 @@ fn publish_cycle_record(
                 op.error = runtime
                     .collection_error
                     .clone()
+                    .or_else(|| runtime.block_logged.clone())
                     .or_else(|| runtime.kakao_detail.clone());
                 ManualState::Blocked
             } else if op.failed > 0 || op.attempted != op.selected || report.paused {
@@ -3183,6 +3291,7 @@ pub(crate) mod tests {
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["박마루", "회의자료_초안.pdf", "Size: 1.0KB", "오후 3:13"]
                     .map(String::from)
                     .to_vec(),
@@ -3501,7 +3610,12 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
-  probe) cat "$0.probe" ;;
+  probe)
+    reply="$0.probe"
+    if [ "$2" = "--activate" ]; then reply="$0.activate"; fi
+    [ -f "$reply.pause" ] && : > "$(dirname "$0")/paused"
+    [ -f "$reply.rename" ] && : > "$(dirname "$0")/room-rename.json"
+    cat "$reply" ;;
   status)
     reply="$0.status"
     if [ -f "$reply" ]; then cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0; fi
@@ -3525,6 +3639,13 @@ case "$1" in
     n=$(( $(cat "$0.chats.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.chats.n"
     reply="$0.chats.$n"; [ -f "$reply" ] || reply="$0.chats"
     cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0 ;;
+  download-photo)
+    if [ -f "$0.png" ]; then
+      cat "$0.png" > "$(dirname "$0")/downloads/fixture.png" || exit 1
+      echo '{{"ok":true,"menu_closed":true}}'
+      exit 0
+    fi
+    cat "$0.photo"; exit 1 ;;
   expand)
     line=$(head -n 1 "$0.expand.seq" 2>/dev/null); tail -n +2 "$0.expand.seq" > "$0.expand.seq.t" 2>/dev/null; mv "$0.expand.seq.t" "$0.expand.seq" 2>/dev/null
     [ -n "$line" ] || line='{{"error":"no expand reply set"}}'
@@ -5824,14 +5945,25 @@ esac
                 let rt = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
                 let report = run_cycle(&snapshot, &client, dir, &rt, cycle);
                 assert!(report.collection_blocked && report.rooms.is_empty());
-                let rt = rt.read().unwrap();
-                let why = rt.collection_error.as_deref().unwrap();
+                let mut rt = rt.write().unwrap();
+                let mut backoff = BlockBackoff::default();
+                let why = rt.collection_error.clone().unwrap();
                 if pending {
                     assert_eq!(why, crate::room_rename::BLOCK);
-                    assert_eq!(rt.block_logged.as_deref(), Some(why));
+                    assert_eq!(rt.block_logged.as_deref(), Some(why.as_str()));
                 } else {
                     assert!(why.contains("Config changed"));
+                    std::fs::write(&path, "chats: [").unwrap();
+                    assert!(load_config(&path, &mut backoff, dir, &mut rt).is_err());
+                    assert_eq!(rt.collection_error.as_deref(), Some(why.as_str()));
+                    renamed.save(&path).unwrap();
                 }
+                let loaded = load_config(&path, &mut backoff, dir, &mut rt).unwrap();
+                assert_eq!(loaded.chats[0].name, "Current");
+                assert_eq!(
+                    rt.collection_error.as_deref(),
+                    pending.then_some(crate::room_rename::BLOCK)
+                );
                 assert!(driver_args(&driver).is_empty());
                 assert!(!dir.join("dedupe.json").exists());
             }
@@ -5885,12 +6017,12 @@ esac
                 )
             };
             let calls = driver_args(&driver).len();
-            let probe = || kakao::passive_ready(&driver);
+            let probe = || kakao::idle_ready(&driver, || panic!("ordinary reply"));
             recovery.check(dir, &rt, now, || panic!("wait for backoff"));
             assert!(!due());
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":false}"#,
+                r#"{"ok":true,"ready":false,"background_empty":false}"#,
             )
             .unwrap();
             recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
@@ -5901,7 +6033,7 @@ esac
             });
             std::fs::write(
                 driver.with_extension("probe"),
-                r#"{"ok":true,"ready":true}"#,
+                r#"{"ok":true,"ready":true,"background_empty":false}"#,
             )
             .unwrap();
             state::set_paused(dir, true).unwrap();
@@ -5921,6 +6053,131 @@ esac
     }
 
     #[test]
+    fn idle_queue_activation_requires_a_pending_send_and_a_checked_empty_background() {
+        for case in [
+            "ready",
+            "empty",
+            "off",
+            "changed",
+            "paused",
+            "rename",
+            "legacy",
+            "unreadable",
+            "still-empty",
+            "pause-on-probe",
+            "rename-on-probe",
+            "pause-on-activation",
+            "rename-on-activation",
+            "invalid",
+            "not-allowed",
+            "done",
+            "in-flight",
+            "attachment",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, _, driver) = native_rig(dir, &["Fixture"]);
+            config.send.enabled = case != "off";
+            config.chats[0].send_allowed = case != "not-allowed";
+            let settings = dir.join("config.yaml");
+            config.save(&settings).unwrap();
+            let config = Config::load(&settings).unwrap();
+            if case == "changed" {
+                let mut changed = config.clone();
+                changed.send.enabled = false;
+                changed.save(&settings).unwrap();
+            }
+            let pending = config.sync_root().join("outbox/pending/example.json");
+            let request = match case {
+                "invalid" => "{}",
+                "attachment" => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample","attachment":{}}"#
+                }
+                _ => {
+                    r#"{"schema":"kakao-send/v1","id":"example","chat":"Fixture","text":"sample"}"#
+                }
+            };
+            if case == "done" {
+                std::fs::write(config.sync_root().join("outbox/done/example.json"), "{}").unwrap();
+            }
+            if case == "in-flight" {
+                std::fs::create_dir(dir.join("send-inflight")).unwrap();
+                std::fs::write(dir.join("send-inflight/example.json"), request).unwrap();
+            }
+            if case != "empty" {
+                std::fs::write(&pending, request).unwrap();
+                std::fs::File::open(&pending)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                    .unwrap();
+            }
+            let background = r#"{"ok":true,"ready":false,"background_empty":true}"#;
+            let ready = r#"{"ok":true,"ready":true,"background_empty":false}"#;
+            let reply = match case {
+                "legacy" => r#"{"ok":true,"ready":true}"#,
+                "unreadable" => r#"{"ok":true,"ready":false,"background_empty":false}"#,
+                _ => background,
+            };
+            std::fs::write(driver.with_extension("probe"), reply).unwrap();
+            std::fs::write(
+                driver.with_extension("activate"),
+                if case == "still-empty" {
+                    background
+                } else {
+                    ready
+                },
+            )
+            .unwrap();
+            match case {
+                "paused" => state::set_paused(dir, true).unwrap(),
+                "rename" => std::fs::write(dir.join(crate::room_rename::JOURNAL), "{}").unwrap(),
+                "pause-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.pause"), "").unwrap()
+                }
+                "rename-on-probe" => {
+                    std::fs::write(driver.with_extension("probe.rename"), "").unwrap()
+                }
+                "pause-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.pause"), "").unwrap()
+                }
+                "rename-on-activation" => {
+                    std::fs::write(driver.with_extension("activate.rename"), "").unwrap()
+                }
+                _ => {}
+            }
+            let rt = std::sync::RwLock::new(RuntimeInfo {
+                driver_block: Some("blocked".into()),
+                block_logged: Some("blocked".into()),
+                ..Default::default()
+            });
+            let mut recovery = IdleRecovery::default();
+            let now = std::time::Instant::now();
+            let probe = || idle_probe(&config, &settings, dir, &driver);
+            recovery.check(dir, &rt, now, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, || {
+                panic!("no duplicate activation")
+            });
+            let calls = driver_args(&driver);
+            match case {
+                "off" | "paused" | "rename" => assert!(calls.is_empty(), "{case}"),
+                "ready" | "still-empty" | "pause-on-activation" | "rename-on-activation" => {
+                    assert_eq!(calls, ["probe", "probe --activate"], "{case}")
+                }
+                _ => assert_eq!(calls, ["probe"], "{case}"),
+            }
+            assert_eq!(
+                rt.read().unwrap().block_logged.is_none(),
+                case == "ready",
+                "{case}"
+            );
+            if case != "empty" {
+                assert_eq!(std::fs::read_to_string(&pending).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
     fn idle_queue_rejects_unknown_replies_and_unrelated_blocks() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -5928,11 +6185,12 @@ esac
         for raw in [
             "",
             "{}",
-            r#"{"ok":false,"ready":true}"#,
-            r#"{"ok":true,"ready":"yes"}"#,
+            r#"{"ok":false,"ready":true,"background_empty":false}"#,
+            r#"{"ok":true,"ready":true,"background_empty":true}"#,
+            r#"{"ok":true,"ready":"yes","background_empty":false}"#,
         ] {
             std::fs::write(driver.with_extension("probe"), raw).unwrap();
-            assert!(!kakao::passive_ready(&driver));
+            assert!(!kakao::idle_ready(&driver, || panic!("invalid reply")));
         }
         let mut rt = RuntimeInfo::default();
         registry_blocked(
@@ -5953,6 +6211,48 @@ esac
             rt.read().unwrap().block_logged.as_deref(),
             Some("missing registry")
         );
+    }
+
+    #[test]
+    fn scheduler_releases_only_the_reviewed_photo_hold_without_collecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let settings = dir.join("config.yaml");
+        std::fs::write(&settings, "send: {enabled: true}").unwrap();
+        let journal = dir.join("photo-pending.json");
+        std::fs::write(&journal, b"{").unwrap();
+        let mut runtime = RuntimeInfo::default();
+        let mut report = CycleReport::default();
+        photo_blocked(&mut report, &mut runtime, dir, "photo menu unknown".into());
+        assert!(report.collection_blocked);
+        let tick = |rt: &mut RuntimeInfo| {
+            let config = load_config(&settings, &mut BlockBackoff::default(), dir, rt).unwrap();
+            send_queue_due(
+                &config,
+                rt,
+                false,
+                crate::send_queue::dispatch_held(dir),
+                None,
+            )
+        };
+        assert!(!tick(&mut runtime));
+        assert!(runtime.block_logged.is_some());
+        assert!(runtime.driver_block.is_none());
+
+        let mut other = runtime.clone();
+        driver_blocked(&mut report, &mut other, dir, "unrelated block".into());
+        std::fs::rename(&journal, dir.join("reviewed.json")).unwrap();
+        assert!(tick(&mut runtime));
+        assert!(runtime.block_logged.is_none());
+        assert!(!tick(&mut other));
+        assert_eq!(other.block_logged.as_deref(), Some("unrelated block"));
+        assert_eq!(other.driver_block.as_deref(), Some("unrelated block"));
+
+        state::set_paused(dir, true).unwrap();
+        assert!(!tick(&mut runtime));
+        state::set_paused(dir, false).unwrap();
+        std::fs::write(dir.join(crate::room_rename::JOURNAL), b"{}").unwrap();
+        assert!(!tick(&mut runtime));
     }
 
     /// A driver block keeps requests pending until a cycle ends it.
@@ -6338,6 +6638,7 @@ esac
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["Hana Seo", "agenda.pdf", "Size: 1.0KB"]
                     .map(String::from)
                     .to_vec(),
@@ -6439,6 +6740,73 @@ esac
     }
 
     #[test]
+    fn file_preflight_precedes_even_a_blocking_driver_status() {
+        for cause in ["download folder", "files.json", "file-receipts.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+            if cause == "download folder" {
+                std::fs::remove_dir(downloads).unwrap();
+            } else {
+                std::fs::create_dir(dir.join(cause)).unwrap();
+            }
+            set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+            let mut runtime = RuntimeInfo::default();
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            assert!(report
+                .files_deferred
+                .as_deref()
+                .is_some_and(|e| e.contains(cause)));
+        }
+    }
+
+    #[test]
+    fn blocked_retries_report_file_preflight_once_until_it_changes_or_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+        set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+        let mut runtime = RuntimeInfo::default();
+        let mut cycle = |reason: Option<&str>, logged: usize| {
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            match reason {
+                Some(cause) => assert!(report
+                    .files_deferred
+                    .as_deref()
+                    .is_some_and(|s| s.contains(cause))),
+                None => assert!(report.files_deferred.is_none()),
+            }
+            let prefix = "files: no file saved:";
+            assert_eq!(log_count(dir, prefix), logged);
+            assert_eq!(
+                runtime.errors.iter().filter(|e| e.contains(prefix)).count(),
+                logged
+            );
+        };
+
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 1);
+        cycle(Some("download folder"), 1);
+        let ring = dir.join("files.json");
+        std::fs::create_dir(&ring).unwrap();
+        cycle(Some("files.json"), 2);
+        cycle(Some("files.json"), 2);
+        std::fs::remove_dir(&ring).unwrap();
+        cycle(Some("download folder"), 3);
+        std::fs::create_dir(&downloads).unwrap();
+        cycle(None, 3);
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 4);
+        assert_eq!(log_count(dir, "collection blocked:"), 1);
+    }
+
+    #[test]
     fn unavailable_download_folder_defers_once_without_losing_messages() {
         use std::os::unix::fs::PermissionsExt;
         for missing in [true, false] {
@@ -6457,7 +6825,7 @@ esac
                     .unwrap();
             }
             assert!(room.read > 0 && runtime.room_counts.len() == 2);
-            assert!(!calls.iter().any(|call| call == "save"));
+            assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
             let needle = format!("cannot read download folder {}", downloads.display());
             assert_eq!(
                 runtime
@@ -6484,7 +6852,7 @@ esac
         let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(room.read > 0);
-        assert!(!calls.iter().any(|call| call == "save"));
+        assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
         assert_eq!(
             runtime
                 .errors
@@ -6925,6 +7293,347 @@ esac
             }
         }
         dump.to_string()
+    }
+
+    fn night_photo_rig(dir: &Path, marked: bool, ready: bool) -> (Config, KakaoClient) {
+        let (mut config, client, _) = dialog_rig(dir, &[BUDDY]);
+        config.timezone = Some(state::kst());
+        config.files.photos_enabled = true;
+        config.chats[0].photos_allowed = true;
+        if marked {
+            let mut store = DedupeStore::default();
+            store.observe_high_water(BUDDY, "2026-10-08T03:00:00+09:00");
+            store.save(dir).unwrap();
+        }
+        let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+            BUDDY,
+            &[
+                ("Ari", "photo", "21:00", Some("2026-10-08")),
+                ("Ari", "after", "21:01", None),
+            ],
+        )))
+        .unwrap();
+        dump["ready"] = ready.into();
+        dump["photo_sha256"] = "a".repeat(64).into();
+        let driver = client.driver();
+        std::fs::write(
+            format!("{}.read.{BUDDY}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            driver.with_extension("png"),
+            [137, 80, 78, 71, 13, 10, 26, 10, 1],
+        )
+        .unwrap();
+        (config, client)
+    }
+
+    fn night_photo_cycle(dir: &Path, config: &Config, client: &KakaoClient) -> CycleReport {
+        let clock = state::parse_rfc3339("2026-10-09T03:00:00+09:00")
+            .unwrap()
+            .to_zoned_datetime(config.time_zone());
+        let prior = TEST_TODAY.with(|day| day.replace(Some(clock.date())));
+        TEST_READ_CLOCK.set(Some(Box::new(move || clock.clone())));
+        let report = poll_once_with_guard(
+            config,
+            &config.managed_chats(),
+            client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            false,
+            &mut |_| {},
+            Some(Box::new(ClosingUi {
+                closed: Default::default(),
+            })),
+        );
+        TEST_READ_CLOCK.set(None);
+        TEST_TODAY.with(|day| day.set(prior));
+        report
+    }
+
+    #[test]
+    fn previous_evening_photo_is_linked_once_or_logged_as_first_collection_history() {
+        for marked in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = night_photo_rig(dir, marked, true);
+            let first = night_photo_cycle(dir, &config, &client);
+            assert_eq!(first.new_messages, 2);
+            assert_eq!(first.files_captured, u32::from(marked));
+            assert_eq!(first.files_failed, 0);
+            assert_eq!(first.rooms[0].files_failed, 0);
+            assert!(first.rooms[0].error.is_none());
+            assert!(!first.collection_blocked);
+            let second = night_photo_cycle(dir, &config, &client);
+            assert_eq!((second.new_messages, second.files_captured), (0, 0));
+            assert_eq!(
+                driver_args(client.driver())
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                usize::from(marked)
+            );
+            let log = std::fs::read_to_string(dir.join("relay.log")).unwrap();
+            assert_eq!(
+                log.matches("1 photo skipped (outside first collection day)")
+                    .count(),
+                usize::from(!marked)
+            );
+            let manifest = config.sync_root().join("media/captured.jsonl");
+            if marked {
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+                let slug = &first.rooms[0].slug;
+                let envelope = config
+                    .sync_root()
+                    .join("messages")
+                    .join(slug)
+                    .join("2026-10-08")
+                    .join(format!(
+                        "210000-{}.json",
+                        kakao::id_prefix(entry["message_id"].as_str().unwrap())
+                    ));
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(envelope).unwrap()).unwrap();
+                assert_eq!(saved["message"]["id"], entry["message_id"]);
+                assert_eq!(saved["message"]["attachments"][0]["type"], "photo");
+            } else {
+                assert!(!manifest.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn photo_skips_explain_unavailable_capture_only_for_consented_rooms() {
+        for (case, reason) in [
+            ("storage", Some("file capture deferred")),
+            ("unconfigured", Some("file capture unavailable")),
+            ("rendering", Some("transcript not ready")),
+            ("window", Some("outside read_limit window")),
+            ("global off", None),
+            ("room off", None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client) = night_photo_rig(dir, true, case != "rendering");
+            match case {
+                "window" => config.read_limit = 1,
+                "unconfigured" => config.files.download_dir = None,
+                "rendering" => (),
+                _ => {
+                    config.files.photos_enabled = case != "global off";
+                    config.chats[0].photos_allowed = case != "room off";
+                    std::fs::remove_dir(dir.join("downloads")).unwrap();
+                }
+            }
+            let report = night_photo_cycle(dir, &config, &client);
+            assert_eq!(report.new_messages, 2, "{case}");
+            assert_eq!(report.files_failed, u32::from(reason.is_some()), "{case}");
+            assert!(
+                !driver_args(client.driver())
+                    .iter()
+                    .any(|a| a.starts_with("download-photo ")),
+                "{case}"
+            );
+            let log = std::fs::read_to_string(dir.join("relay.log")).unwrap();
+            assert_eq!(
+                log.matches("photo skipped").count(),
+                usize::from(reason.is_some()),
+                "{case}"
+            );
+            if let Some(reason) = reason {
+                assert!(
+                    log.contains(&format!("1 photo skipped ({reason})")),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn photo_skips_are_counted_once_per_room_and_not_retried() {
+        for reason in [
+            "per_cycle_limit",
+            "room time budget",
+            "unresolved input",
+            "paused",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, _) = dialog_rig(dir, &[BUDDY]);
+            config.files.photos_enabled = true;
+            config.chats[0].photos_allowed = true;
+            match reason {
+                "per_cycle_limit" => config.files.per_cycle_limit = 0,
+                "room time budget" => config.files.room_time_budget_secs = 1,
+                _ => (),
+            }
+            let driver = client.driver();
+            let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+                BUDDY,
+                &[
+                    ("Synthetic", "photo", "09:00", None),
+                    ("Synthetic", "photo", "09:01", None),
+                    ("Synthetic", "photo", "09:02", None),
+                ],
+            )))
+            .unwrap();
+            dump["photo_sha256"] = "a".repeat(64).into();
+            std::fs::write(
+                format!("{}.read.{BUDDY}", driver.display()),
+                dump.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                driver.with_extension("photo"),
+                r#"{"error":"[PHOTO_UNKNOWN] check the menu"}"#,
+            )
+            .unwrap();
+            let mut rt = RuntimeInfo::default();
+            let mut calls = 0;
+            let report = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| {
+                calls += 1;
+                if reason == "paused" && calls == 2 {
+                    state::set_paused(dir, true).unwrap();
+                }
+                Ok(false)
+            });
+            let uncertain = reason == "unresolved input";
+            assert_eq!(report.new_messages, 3, "{reason}");
+            let notes: Vec<_> = rt
+                .errors
+                .iter()
+                .filter(|e| e.contains("photos skipped") && e.contains(reason))
+                .collect();
+            assert_eq!(notes.len(), 1, "{reason}: {:?}", rt.errors);
+            assert!(notes[0].contains(if uncertain { "2 photos" } else { "3 photos" }));
+            assert!(!notes[0].contains("Synthetic"));
+            assert_eq!(report.collection_blocked, uncertain);
+            if uncertain {
+                std::fs::remove_file(dir.join("photo-pending.json")).unwrap();
+            }
+            state::set_paused(dir, false).unwrap();
+            config.files.per_cycle_limit = 10;
+            config.files.room_time_budget_secs = 120;
+            let second = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| Ok(false));
+            assert_eq!(second.new_messages, 0);
+            assert_eq!(
+                driver_args(driver)
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                usize::from(uncertain)
+            );
+        }
+    }
+
+    #[test]
+    fn a_photo_refusal_preserves_the_files_pass_and_the_next_room_but_uncertainty_stops() {
+        for uncertain in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, _) = dialog_rig(dir, &[BUDDY, PAL]);
+            config.files.photos_enabled = true;
+            config.chats[0].photos_allowed = true;
+            config.timezone = Some(jiff::tz::TimeZone::get("Pacific/Kiritimati").unwrap());
+            let driver = client.driver();
+            let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+                BUDDY,
+                &[("Ari", "photo", "00:02", None)],
+            )))
+            .unwrap();
+            dump["photo_sha256"] = "a".repeat(64).into();
+            std::fs::write(
+                format!("{}.read.{BUDDY}", driver.display()),
+                dump.to_string(),
+            )
+            .unwrap();
+            let error = if uncertain {
+                "[PHOTO_UNKNOWN] menu still open"
+            } else {
+                "[REFUSED] photo row disappeared"
+            };
+            std::fs::write(
+                driver.with_extension("photo"),
+                serde_json::json!({"error": error}).to_string(),
+            )
+            .unwrap();
+            let closed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = RuntimeInfo::default();
+            // The undated photo is on the next day in the collection zone.
+            let clock = state::parse_rfc3339("2026-10-08T10:05:00Z")
+                .unwrap()
+                .to_zoned_datetime(config.time_zone());
+            let prior = TEST_TODAY.with(|day| day.replace(Some(clock.date())));
+            TEST_READ_CLOCK.set(Some(Box::new(move || clock.clone())));
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut runtime,
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                |_| Ok(false),
+                false,
+                &mut |_| {},
+                Some(Box::new(ClosingUi {
+                    closed: closed.clone(),
+                })),
+            );
+            TEST_READ_CLOCK.set(None);
+            TEST_TODAY.with(|day| day.set(prior));
+            let folder = config
+                .sync_root()
+                .join("messages")
+                .join(&report.rooms[0].slug)
+                .join("2026-10-09");
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+            assert!(filed(&config, "sent_at")
+                .iter()
+                .any(|at| at == "2026-10-09T00:02:00+14:00"));
+            assert_eq!(
+                driver_args(driver)
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                1
+            );
+            assert_eq!(report.files_failed, 1);
+            assert_eq!(report.rooms[0].files_failed, 1);
+            assert_eq!(report.collection_blocked, uncertain);
+            assert_eq!(dir.join("photo-pending.json").exists(), uncertain);
+            assert_eq!(crate::send_queue::dispatch_held(dir), uncertain);
+            if uncertain {
+                assert_eq!(opens_of(driver, PAL), 0);
+                assert!(closed.borrow().is_empty());
+                // An unresolved menu survives a restart and a change of consent.
+                config.files.photos_enabled = false;
+                let before = driver_args(driver);
+                let mut restarted = RuntimeInfo::default();
+                let retry = guarded_cycle(dir, &config, &client, &mut restarted, &mut |_| {
+                    panic!("guard must not touch an unresolved menu")
+                });
+                assert!(retry.collection_blocked);
+                assert_eq!(driver_args(driver), before);
+                std::fs::rename(dir.join("photo-pending.json"), dir.join("reviewed.json")).unwrap();
+                for rt in [&mut runtime, &mut restarted] {
+                    assert!(rt.block_logged.is_some());
+                    refresh_photo_review(dir, rt);
+                    assert!(rt.block_logged.is_none());
+                    assert!(rt.driver_block.is_none());
+                }
+            } else {
+                assert_eq!(opens_of(driver, PAL), 1);
+                assert!(report.rooms[1].read > 0);
+                assert!(closed.borrow().iter().any(|name| name == BUDDY));
+                assert!(runtime.errors.iter().any(|line| line.contains(error)));
+            }
+        }
     }
 
     #[test]
@@ -9048,6 +9757,68 @@ esac
     }
 
     #[test]
+    fn skip_unchanged_counts_observations_and_sweeps_in_the_configured_zone() {
+        // Both rooms start on Sunday. At the second instant it is Monday
+        // in Kiritimati, but still Sunday in New York and Seoul.
+        for (zone, monday) in [("Pacific/Kiritimati", true), ("America/New_York", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, driver) = native_rig(dir, &["Quiet"]);
+            config.timezone = Some(jiff::tz::TimeZone::get(zone).unwrap());
+            config.collect.skip_unchanged = true;
+            set_chats(&driver, &[("Quiet", "2026-09-15")]);
+            config.test_now = Some(state::parse_rfc3339("2026-11-29T09:00:00Z").unwrap());
+            assert!(native_cycle(dir, &config, &client, &[]).new_messages > 0);
+            let mut history = SkipHistory::begin(&config, dir).unwrap();
+            history.clean.insert("quiet".into(), SHADOW_RUNS - 1);
+            history.save(dir);
+
+            config.test_now = Some(state::parse_rfc3339("2026-11-29T13:00:00Z").unwrap());
+            let observed = native_cycle(dir, &config, &client, &[]);
+            assert_eq!(observed.rooms[0].would_skip, monday, "{zone}");
+            let last = state::LastRead::load(dir).date_of("quiet", "Quiet");
+            assert_eq!(last, Some(day(11, if monday { 30 } else { 29 })), "{zone}");
+            let next = native_cycle(dir, &config, &client, &[]);
+            assert_eq!(next.skipped_unchanged, usize::from(monday), "{zone}");
+            assert_eq!(opens_of(&driver, "Quiet"), if monday { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn skip_unchanged_always_opens_photo_rooms_even_with_qualified_history() {
+        for files_allowed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client) = night_photo_rig(dir, false, true);
+            config.collect.skip_unchanged = true;
+            config.chats[0].files_allowed = files_allowed;
+            let driver = client.driver();
+            set_chats(driver, &[(BUDDY, "2026-09-15")]);
+            std::fs::write(
+                format!("{}.read.{BUDDY}.once", driver.display()),
+                read_dump(BUDDY, &[("Ari", "earlier", "08:00", Some("2026-10-08"))]),
+            )
+            .unwrap();
+            let first = night_photo_cycle(dir, &config, &client);
+            assert_eq!(first.new_messages, 1);
+            let mut history = SkipHistory::begin(&config, dir).unwrap();
+            history
+                .clean
+                .insert(first.rooms[0].slug.clone(), SHADOW_RUNS);
+            history.save(dir);
+
+            // The sidebar is unchanged, but this read has a new photo.
+            let second = night_photo_cycle(dir, &config, &client);
+            assert_eq!(second.skipped_unchanged, 0);
+            assert!(second.rooms[0].would_skip);
+            assert_eq!(opens_of(driver, BUDDY), 2);
+            assert_eq!(second.new_messages, 2);
+            assert_eq!(second.files_captured, u32::from(files_allowed));
+            assert_eq!(second.files_failed, 0);
+        }
+    }
+
+    #[test]
     fn skip_unchanged_discards_unsafe_or_interrupted_observations() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -9248,6 +10019,9 @@ esac
         let calls: Vec<String> = opens_and_reads(&driver)[calls_before..].to_vec();
         let first_calls: Vec<String> = opens_and_reads(&driver)[..calls_before].to_vec();
         assert_eq!(calls, first_calls, "the same opens and reads as before");
+        assert_eq!(second.skipped_unchanged, 0);
+        assert!(!dir.join(SKIP_HISTORY).exists());
+        assert_eq!(log_count(dir, "skip-unchanged:"), 0);
         let flags: Vec<(&str, bool)> = second
             .rooms
             .iter()
@@ -9369,6 +10143,7 @@ esac
                 .map(|index| files::RowSnapshot {
                     index,
                     native_sender: None,
+                    save_error: None,
                     texts: vec![
                         "Hana Seo".to_string(),
                         format!("notes-{index}.pdf"),
@@ -9915,6 +10690,76 @@ esac
         );
         let closed = closed.take();
         (report, closed)
+    }
+
+    #[test]
+    fn setup_sample_leaves_the_latest_preview_for_the_first_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = long_rig(dir, &[LONG_ROOM]);
+        let mut dump: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/long-message.json")).unwrap();
+        let rows = dump["rows"].as_array_mut().unwrap();
+        rows.truncate(2);
+        // Two identical complete messages precede the preview. Setup must
+        // choose the second occurrence with its normal cycle ID.
+        let body = rows[0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["role"] == "AXTextArea")
+            .unwrap();
+        body["value"] = serde_json::json!("Complete reply");
+        rows.insert(1, rows[0].clone());
+        rows[1]["index"] = 1.into();
+        rows[2]["index"] = 2.into();
+        std::fs::write(
+            format!("{}.read.{LONG_ROOM}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        let read = client
+            .read_native(LONG_ROOM, config.read_limit, false, None)
+            .unwrap();
+        assert_eq!(read.messages.len(), 3);
+        assert_eq!(read.messages[2].long_preview_row, Some(2));
+        let root = config.sync_root();
+        let slug = &build_slug_map(&config, &root).unwrap()[LONG_ROOM];
+        let sample = setup_sample(&read, LONG_ROOM, slug, config.read_limit).unwrap();
+        let saved = write_envelope(&root, &sample).unwrap();
+        let original = std::fs::read(&saved).unwrap();
+        assert_eq!(expand_calls(&driver), 0);
+
+        let preview = long_envelope(&config, 1);
+        let full = format!(
+            "{} and the final paragraph.",
+            preview.message.text.trim_end_matches('…')
+        );
+        set_expand_seq(&driver, &[expanded(&full)]);
+        let mut runtime = RuntimeInfo::default();
+        let (first, _) = long_cycle(dir, &config, &client, &mut runtime);
+        assert_eq!(expand_calls(&driver), 1);
+        assert_eq!(first.new_messages, 2);
+        let whole = filed_at(&preview, &config).unwrap();
+        assert_eq!(whole["message"]["text"], full);
+        assert!(whole["message"].get("text_truncated").is_none());
+        let second = kakao::build_envelope(
+            LONG_ROOM,
+            slug,
+            &read.messages[1],
+            &state::now_local(),
+            2,
+            kakao::ENGINE_NATIVE,
+        );
+        assert_eq!(sample.message.id, second.message.id);
+        assert_eq!(std::fs::read(saved).unwrap(), original);
+        assert_eq!(
+            long_cycle(dir, &config, &client, &mut runtime)
+                .0
+                .new_messages,
+            0
+        );
+        assert_eq!(expand_calls(&driver), 1);
     }
 
     /// Files off: the first long message

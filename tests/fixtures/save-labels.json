@@ -1,0 +1,10 @@
+[
+  {"label": "clock", "texts": ["Reed", "leaf.pdf", "3:13 PM", "Size: 4 B"], "name": "leaf.pdf", "size": "4 B"},
+  {"label": "unread", "texts": ["Reed", "Sprout", "12", "크기: 4 B"], "name": "Sprout", "size": "4 B"},
+  {"label": "fused", "texts": ["Reed", "Sprout", "1\n오후 3:55", "Size: 4 B"], "name": "Sprout", "size": "4 B"},
+  {"label": "bare size", "texts": ["Reed", "Sprout", "4 B"], "name": "Sprout", "size": "4 B"},
+  {"label": "trailing separator", "texts": ["Reed", "Sprout", "만료 : ~2032.8.26.", "Size: 4 B"], "name": "Sprout", "size": "4 B"},
+  {"label": "sender extension", "texts": ["reed.pdf", "Sprout", "Size: 4 B"], "name": "Sprout", "size": "4 B"},
+  {"label": "same name", "texts": ["Reed", "Reed", "Size: 4 B"], "name": "Reed", "size": "4 B"},
+  {"label": "blank label", "texts": ["Reed", "", "Sprout", " · ", "Size: 4 B"], "name": "Sprout", "size": "4 B"}
+]

@@ -5,6 +5,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  const photoReview = '사진 확인이 필요합니다. 메뉴와 다운로드 폴더, state/photo-pending.json을 확인하세요. 확인을 마친 뒤에만 이 JSON 파일을 옮기고 다운로드를 다시 누르지 마세요.';
   const ko = {
     dashboard: "현황",
     rooms: "대화방",
@@ -251,6 +252,8 @@
       kind_conflict: '등록한 유형과 다릅니다. 기존 등록 정보를 확인하세요.',
       invalid_name: '대화방 이름을 1~200자로 입력하세요.',
       invalid_priority: '우선순위는 높음, 보통, 낮음 중에서 선택하세요.',
+      photo_review_required: photoReview,
+      review_photo_pending: photoReview,
       file_confirmation_pending: '카카오톡에서 파일 저장 여부를 먼저 선택하세요.',
       registry_unavailable: '대화방 목록을 읽지 못했습니다. rooms/rooms.json의 읽기 권한과 내용을 복구한 뒤 다시 시도하세요.',
       registry_inconsistent: '설정과 관리 목록이 다릅니다. 관리 목록을 복구하세요.',
@@ -343,6 +346,7 @@
     if (text === 'send test blocked: send.enabled is false') return ko.testDisabled;
     if (/^send test blocked: .* is ambiguous/.test(text)) return ko.causes.ambiguous_room;
     if (/^send test blocked: (kakao.self_chat|self chat|expected)/.test(text)) return ko.selfChat;
+    if (text.startsWith('Photo review pending.')) return photoReview;
     if (text.startsWith('Room rename committed but installation is incomplete')) return ko.causes.rename_pending;
     if (/^(no managed rooms|room ".*" is not a managed room)$/.test(text)) return ko.managedRequired;
     if (/^(registration|rename|scan|save) operation \S+ is in progress/.test(text)) return ko.causes.automation_busy;

@@ -105,19 +105,21 @@ The last command places the driver beside `target/release/agent-kakao-relay` so 
 
 Read [Risks](#risks) first. Use a new account or a Mac without an existing relay profile. Stop any older relay and its login job first. Never run two relays against one outbox. The installer preserves existing profiles and does no migration.
 
-1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Install Rust and the Xcode command line tools, then clone the repository as shown above. From its root, run the following commands.
+1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Choose the installer for your copy.
+
+   - **Source checkout.** Install Rust and the Xcode command line tools. Clone the repository as shown above and run `./deploy/setup.sh` from its root. Source builds use a reusable signing identity in your login keychain.
+   - **Reviewed Apple silicon candidate.** Compare the archive SHA-256 with the reviewed [candidate record](REVIEW.md#release-candidates) before extracting it. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
+
+   Type `yes` to install the programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. Declining leaves the installation unchanged. Neither installer starts a service or installs KakaoTalk. For an existing installation, follow the upgrade steps below. After installation, run these commands.
 
    ```sh
-   ./deploy/setup.sh
    export PATH="$HOME/.local/bin:$PATH"
    akakao permissions
    ```
 
-   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. Repeating this step checks the existing files. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
+   Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
 
-   An Apple silicon release candidate includes both programs. Check the archive SHA-256 against the reviewed candidate record before running its `setup.sh`. The installer verifies the Developer ID team, identifiers and notarization. It keeps both signatures and quarantine attributes intact and needs no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac. See the [candidate checklist](REVIEW.md#release-candidates).
-
-2. Check both grants in the JSON below. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
+2. Check both grants in the JSON output. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
 
    ```sh
    osascript -e 'tell application "System Events" to count processes'
@@ -126,9 +128,9 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
    Reopen the invoking app after changing grants if necessary. If a grant remains denied or unknown, stop and review the app identity. The full `doctor` can start KakaoTalk, request permission and write diagnostics. Use `permissions` for a passive check.
 
-3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter one exact, unique room title with a visible message. Check the printed destination and title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
+3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter the exact title of a uniquely named room with at least one message shown in full. Check the printed destination and title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
 
-4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves its last visible message under the printed `messages/` folder. Opening can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 local schedule for this one room and preserves any existing configuration on repeat.
+4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves the latest message shown in full under the printed `messages/` folder. Setup skips long previews so the next collection can expand them. If only previews are visible, setup saves nothing. Choose another room or wait for a shorter message and try again. Opening the room can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 local schedule for this one room and preserves any existing configuration on repeat.
 
 5. Answer the **separate** startup question. Enter skips automatic startup. Confirming writes a LaunchAgent for the next login. To run now, start `akakao` in the foreground. Stop it with Ctrl+C. After about a minute use `akakao status --lang en` in another terminal. For the local page, follow [Local access](#local-access). Review the service's own status after logging in.
 
@@ -143,6 +145,15 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
 
 **Verified support matrix.** No OS, CPU and KakaoTalk language combination has yet been verified end to end for this setup. Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
+
+### Upgrading an existing installation
+
+Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. Identical programs stay in place. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
+
+- **Missing command link.** After verifying the programs and receipt, setup offers to restore only the missing `akakao` link. Confirm to restore it, then rerun setup to upgrade. A different command at that path stays untouched.
+- **Profile left after removal.** If both `bin` and `bin.previous` are absent, confirm a fresh installation to add the programs and link. Existing settings, state, UI token and unrelated files stay in place. Review the settings before starting.
+- **No receipt on an older installation with a bin folder.** Keep the stopped profile as a private backup outside the install path. Install into the empty location. Before starting, restore only your trusted configuration, state and UI token. Keep the new `bin` intact. Leave modified programs or unexpected links untouched until you can verify their origin.
+- **Interrupted upgrade.** Stop the relay. If `bin` is missing, verify the files in `bin.previous` against its receipt and rename that folder back to `bin`. If both folders exist, verify the new pair and move the backup out of the profile before retrying. Never combine files from the two folders.
 
 ### Removal
 
@@ -185,7 +196,7 @@ When clocks advance, the daily run moves forward by the size of the gap (02:30 b
 
 By default the relay opens every enabled room and logs which reads it could have skipped. After opt-in, it still opens a room for at least seven consecutive qualifying scheduled observations with no unexpected messages or files. The chat list must show one matching room whose activity date precedes its last complete read. A failed scan, interrupted or incomplete cycle, unexpected news in a candidate room, or a change to the room list or schedule restarts the checks. Evidence lives in the private `state/skip-unchanged.json`. Old logs do not count.
 
-A skipped room retains its last read, message IDs and failure state. Skips are logged separately and excluded from read counts. New or unclear activity requires a read. Manual collection always opens the selected rooms. Sunday in the configured time zone is a full sweep, with a catch-up after a missed Sunday. Rooms with `files_allowed` always open because a file row can gain a `Save` button without new chat activity. A synthetic test covers this transition. The cause of late downloads in actual use remains unverified.
+A skipped room retains its last read, message IDs and failure state. Skips are logged separately and excluded from read counts. New or unclear activity requires a read. Manual collection always opens the selected rooms. Sunday in the configured time zone is a full sweep, with a catch-up after a missed Sunday. Rooms with `files_allowed` always open because a file row can gain a `Save` button without new chat activity. Rooms with both `files.photos_enabled` and `photos_allowed` also always open. Downloads still require all file and photo permissions. The cause of late downloads in actual use remains unverified.
 
 ## Local access
 
@@ -217,7 +228,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
@@ -287,7 +298,11 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 Reading an enabled room records photo placeholders. The relay ignores `media.cache_dirs`. Experimental single-photo downloads require both `files.photos_enabled: true` and `photos_allowed: true` on the room in addition to the ordinary file settings below. Both photo settings default to false. Restart after editing the configuration. Use a private download folder with no competing writers. A single unrelated arrival can look like the requested download.
 
-Only new photo-only messages are eligible. The relay links the saved image to its exact message ID in the file manifest. Videos, oversized items and ambiguous downloads stay in the folder for review. An uncertain result stops collection. Check the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for the limits. The native menu and warning behavior have only synthetic coverage.
+A photo is eligible for download only if it is the sole content of a newly recorded message within the last `read_limit` messages. On the first collection of a room, it skips photos dated outside the collection day and logs the count without recording a failure. Undated photos can still qualify. Once the room has a saved message timestamp, a 03:00 run can also download new photos from the previous evening. The relay links each accepted image to its message ID.
+
+The room budget limits when a new download may start. After the driver replies, the relay waits up to 60 seconds for one new file to stay unchanged for 3 seconds. Only the last photo in a room can extend the pass beyond the budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including unavailable or deferred file capture, an incomplete transcript, photos outside the read window, the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
+
+A missing or ambiguous arrival, a warning, an uncertain press or an unconfirmed menu closure stops collection and holds queued sends, scans, room registration, renames and test sends. Check `akakao status`, the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for recovery. The native menu and warning behavior have only synthetic coverage.
 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 
@@ -295,9 +310,15 @@ Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `ch
 
 File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
 
-For same-name pending downloads within the 5% size tolerance, the closest size wins. Ties use the earliest Save request, then its key. A replacement at a previously used path is eligible. The local `files.json` stores a fingerprint of each file's device, inode, size and modification time. In either folder layout the relay checks for an existing manifest line before appending. The RFC 3339 `captured_at` includes fractional seconds so a newer download at the same path can be distinguished from a retry. Existing path-only claims cover the files in place at upgrade.
+For same-name pending downloads within the 5% size tolerance, the closest size wins. Ties use the earliest Save request, then its key. A replacement at the same path can have an earlier modification time than the previously recorded file. The local `files.json` tracks each file by inode, size and modification time. Existing path-only claims cover the files in place at upgrade.
 
-If the download folder or `state/files.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore the folder and read permissions before retrying. Malformed state is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
+A pending `Save` request accepts only a file modified at or after the start of that request. Older versions recorded when the driver returned. For those entries only, if no file qualifies, the relay also checks the preceding 60 seconds.
+
+After three days or past the file's expiry date, the relay logs any request that still has no match. It drops an ordinary request and can reconsider the row if it is still eligible. If a confirmation dialog was declined, closed or left unanswered, save the file manually. The relay will not press `Save` again for that request. If the result of the press is unknown, the request stays pending and protected against another press until a matching file arrives.
+
+Before appending a manifest line, the relay saves its fractional-second `captured_at` and hashes of the path, file identity and request in `state/file-receipts.json`. In either folder layout, a retry checks this record against the manifest. If the relay cannot tell a replacement from a retry, it reports the problem and leaves the request open. Check the file and manifest before retrying.
+
+If the download folder, `state/files.json` or `state/file-receipts.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore access or recover a damaged receipt file from backup before retrying. Malformed `files.json` is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
 
 - Files above `files.max_mb` (50) are skipped. At most `files.per_cycle_limit` (30) are saved per room and cycle.
 - KakaoTalk warns before it saves a file from someone who is not on your friends list. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself.

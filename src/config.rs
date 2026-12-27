@@ -26,6 +26,8 @@ pub const DEFAULT_FILES_MAX_PAGES: u32 = 5;
 pub const DEFAULT_FILES_HELPER: &str = "auto";
 pub const DEFAULT_FILES_ROOM_TIME_BUDGET_SECS: u64 = 120;
 
+pub(crate) const CONFIG_CHANGED: &str = "Config changed on disk. Reload the relay";
+
 /// The one log line for a config that still has the removed `kmsg:` block:
 /// `self_chat` is migrated, every other `kmsg.*` key is ignored.
 const KMSG_NOTE: &str = "config: the kmsg: section was removed; kmsg.self_chat was migrated to kakao.self_chat, every other kmsg.* key is ignored";
@@ -88,6 +90,10 @@ pub struct Config {
     /// logs it once per process. Never serialized.
     #[serde(skip)]
     pub kmsg_note: Option<String>,
+    /// Freeze an instant, leaving the actual zone conversion under test.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_now: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +315,8 @@ impl Default for Config {
             ui: UiConfig::default(),
             extra: std::collections::BTreeMap::new(),
             kmsg_note: None,
+            #[cfg(test)]
+            test_now: None,
         }
     }
 }
@@ -476,7 +484,7 @@ impl Config {
         if serde_yaml::to_value(&disk).map_err(|e| e.to_string())?
             != serde_yaml::to_value(self).map_err(|e| e.to_string())?
         {
-            return Err("Config changed on disk. Reload the relay".into());
+            return Err(CONFIG_CHANGED.into());
         }
         Ok(())
     }
@@ -536,7 +544,11 @@ impl Config {
     }
 
     pub fn now(&self) -> ZonedDateTime {
-        Timestamp::now().to_zoned_datetime(self.time_zone())
+        #[cfg(test)]
+        let now = self.test_now.unwrap_or_else(Timestamp::now);
+        #[cfg(not(test))]
+        let now = Timestamp::now();
+        now.to_zoned_datetime(self.time_zone())
     }
 
     pub fn now_string(&self) -> String {

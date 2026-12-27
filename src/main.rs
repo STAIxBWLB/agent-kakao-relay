@@ -69,9 +69,9 @@ fn main() -> ExitCode {
         "status" => match rest {
             [] => print_status(false),
             [flag] if flag == "--json" => print_status(true),
-            [flag] if flag == "--health" => print_health(),
+            [flag] if flag == "--health" => print_health(None),
             [flag, lang] if flag == "--lang" && matches!(lang.as_str(), "en" | "ko") => {
-                onboarding::status(&health_report(), lang)
+                print_health(Some(lang))
             }
             _ if rest.iter().any(|arg| arg.starts_with("--health")) => output::usage(
                 Some(command),
@@ -137,18 +137,30 @@ fn repair_config_error(err: &ConfigError) -> ExitCode {
 
 #[tokio::main]
 async fn run_daemon() -> ExitCode {
+    let config_path = config_path();
     let _installation = match onboarding::installation_lock() {
         Ok(lock) => lock,
-        Err(_) => {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
             output::diagnostic(
                 "open installation",
-                "installation is busy or inaccessible",
-                None,
+                "installation is busy",
+                Some("Stop the other relay or wait for setup or removal to finish, then retry"),
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            // A blocked profile directory can hide both the receipt and config.
+            if let Err(err @ ConfigError::NotAccessible(_)) = Config::load(&config_path) {
+                return config_error(&err);
+            }
+            output::diagnostic(
+                "open installation receipt",
+                &err.to_string(),
+                Some("Check that ~/.agent-kakao-relay/bin/installed.sha256 is a readable file"),
             );
             return ExitCode::FAILURE;
         }
     };
-    let config_path = config_path();
     if let Err(error) = room_rename::recover_rename(&state::default_state_dir(), &config_path) {
         // A missing directory component or denied parent may prevent both
         // reads. Preserve the actionable config diagnostic in that case.
@@ -335,7 +347,7 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let exe = match std::env::current_exe() {
+    let exe = match agent_kakao_relay::cli_path::relay_executable() {
         Ok(exe) => exe,
         Err(err) => {
             output::diagnostic(
@@ -485,7 +497,7 @@ fn health_heartbeat() -> Result<serde_json::Value, views::HealthReason> {
 
 /// No service or desktop probes, recovery, or write test. A flag that cannot
 /// be checked must not be mistaken for an absent flag.
-fn health_report() -> serde_json::Value {
+fn print_health(lang: Option<&str>) -> ExitCode {
     let state_dir = state::default_state_dir();
     let flag = |path: PathBuf| match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(true),
@@ -493,16 +505,17 @@ fn health_report() -> serde_json::Value {
         _ => None,
     };
     let heartbeat = health_heartbeat();
-    views::health(
+    let report = views::health(
         heartbeat.as_ref().map_err(|reason| *reason),
         flag(state::paused_flag_path(&state_dir)),
         flag(state_dir.join(room_rename::JOURNAL)),
         jiff::Timestamp::now(),
-    )
-}
-
-fn print_health() -> ExitCode {
-    let report = health_report();
+    );
+    // Only the localized summary reads collection details. Keep --health
+    // restricted to the fixed vocabulary in views::health.
+    if let Some(lang) = lang {
+        return onboarding::status(&report, &heartbeat.unwrap_or_default(), lang);
+    }
     output::json(&report.to_string());
     if report["state"] == "running" {
         ExitCode::SUCCESS
@@ -534,6 +547,11 @@ fn print_status(json: bool) -> ExitCode {
         output::warning(&format!("{RENAME_EDITED}. {}", room_rename::EDIT_STEP));
     } else if rename_pending {
         output::warning(room_rename::BLOCK);
+    }
+    if !json {
+        if let Some(reason) = files::photo_review(&state_dir) {
+            output::warning(reason);
+        }
     }
     let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
     let show = |data: Option<&serde_json::Value>| {
@@ -884,8 +902,12 @@ fn parse_repair_args(command: &str, args: &[String]) -> Result<RepairArgs, ExitC
 /// that instead of a silently blocked cycle or a SIGKILLed osascript prompt.
 fn doctor() -> ExitCode {
     // Recovery precedes every native operation. Do not launch KakaoTalk
-    // or probe its permissions while a rename blocks the relay.
+    // or probe its permissions during a photo review or a pending rename.
     let state_dir = state::default_state_dir();
+    if let Some(review) = files::photo_review(&state_dir) {
+        output::diagnostic("run doctor", review, Some(files::PHOTO_REVIEW_STEP));
+        return ExitCode::FAILURE;
+    }
     let config_path = config_path();
     if room_rename::pending(&state_dir) {
         let (cause, next) = if room_rename::pending_config_edited(&state_dir, &config_path) {

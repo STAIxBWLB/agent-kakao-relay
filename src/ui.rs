@@ -201,13 +201,14 @@ async fn bearer_auth(
 async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let snapshot_state = state.clone();
     // Read config and its paired registry under the same publication lock.
-    let (config, paused, room_blockers, room_resolved, nights, nights_error) =
+    let (config, paused, room_blockers, room_resolved, nights, nights_error, photo_review) =
         tokio::task::spawn_blocking(move || {
             let _commit = ROOM_COMMIT
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let config = snapshot_state.config.read().unwrap().clone();
             let paused = state::is_paused(&snapshot_state.state_dir);
+            let photo_review = crate::files::photo_review(&snapshot_state.state_dir);
             let (blockers, resolved) = blocker_views(&config, &snapshot_state.state_dir);
             let (mut nights, nights_error) =
                 match crate::cycle_record::nights(&snapshot_state.state_dir) {
@@ -216,7 +217,15 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
                 };
             // A strip of 14, and one more for a night that is not over.
             nights.drain(..nights.len().saturating_sub(15));
-            (config, paused, blockers, resolved, nights, nights_error)
+            (
+                config,
+                paused,
+                blockers,
+                resolved,
+                nights,
+                nights_error,
+                photo_review,
+            )
         })
         .await
         .expect("status snapshot worker");
@@ -251,7 +260,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
             "ready": runtime.kakao_ready,
             "detail": runtime.kakao_detail,
             "driver": runtime.kakao_driver,
-            "block": runtime.block_logged.as_ref().or(runtime.collection_error.as_ref()),
+            "block": photo_review.or(runtime.block_logged.as_deref()).or(runtime.collection_error.as_deref()),
         },
         "started_at": runtime.started_at,
         "last_cycle_started": runtime.last_cycle_started,
@@ -595,6 +604,51 @@ fn room_error(
     )
 }
 
+fn refuse_pending_photo(state: &AppState, operation: &RoomOperation) -> Result<(), RoomError> {
+    let Some(review) = crate::files::photo_review(&state.state_dir) else {
+        return Ok(());
+    };
+    Err(room_error(
+        StatusCode::CONFLICT,
+        "photo_review_required",
+        review,
+        "review_photo_pending",
+        operation,
+        false,
+        None,
+    ))
+}
+
+impl AppState {
+    // The journal can also appear in another process. Check immediately
+    // before each entry into native automation, even with WORKFLOW held.
+    fn check_photo_input(&self) -> Result<(), String> {
+        crate::files::photo_review(&self.state_dir).map_or(Ok(()), |review| Err(review.into()))
+    }
+
+    fn ui_client(&self, config: &Config) -> Result<KakaoClient, String> {
+        #[cfg(test)]
+        self.assert_native_allowed();
+        self.check_photo_input()?;
+        KakaoClient::resolve(config).map_err(|err| err.to_string())
+    }
+
+    // An attempted call fails the synthetic workflow instead of falling
+    // through to a desktop dependency. A worker panic yields "interrupted",
+    // which the tests distinguish from a photo review refusal.
+    #[cfg(test)]
+    fn assert_native_allowed(&self) {
+        assert!(!self.state_dir.join("forbid-native-input").exists());
+    }
+
+    fn ensure_chats_tab(&self, close_strays: bool) -> Result<bool, String> {
+        #[cfg(test)]
+        self.assert_native_allowed();
+        self.check_photo_input()?;
+        crate::kakao_window::ensure_chats_tab(&crate::kakao_window::OsaScript, close_strays)
+    }
+}
+
 struct RoomWorkflow {
     state: Arc<AppState>,
     operation: RoomOperation,
@@ -656,6 +710,9 @@ impl RoomWorkflow {
             );
             (status, Json(body))
         };
+        if kind != "save" {
+            refuse_pending_photo(&state, &operation)?;
+        }
         let collecting = {
             let runtime = state.runtime.read().unwrap();
             runtime.cycle_in_progress || runtime.pending_manual.is_some()
@@ -668,6 +725,9 @@ impl RoomWorkflow {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
         };
+        if kind != "save" {
+            refuse_pending_photo(&state, &operation)?;
+        }
         // The journal may have appeared while acquiring WORKFLOW.
         if crate::room_rename::pending(&state.state_dir) {
             return Err(room_error(
@@ -784,11 +844,8 @@ async fn api_rooms_scan(
         operation.registry(&config)?;
         operation.stage("scan");
         let scan = (|| {
-            let client = KakaoClient::resolve(&config).map_err(|e| e.to_string())?;
-            crate::kakao_window::ensure_chats_tab(
-                &crate::kakao_window::OsaScript,
-                !crate::files::any_awaiting(&task_state.state_dir),
-            )?;
+            let client = task_state.ui_client(&config)?;
+            task_state.ensure_chats_tab(!crate::files::any_awaiting(&task_state.state_dir))?;
             client.chats_native()
         })()
         .map_err(|detail| {
@@ -1195,9 +1252,9 @@ async fn api_rooms_rename(
                 })?;
             op.stage("scan");
             action = "install_driver";
-            let client = KakaoClient::resolve(&config).map_err(|e| e.to_string())?;
+            let client = state.ui_client(&config)?;
             action = "review_kakao_and_permissions";
-            crate::kakao_window::ensure_chats_tab(&crate::kakao_window::OsaScript, true)?;
+            state.ensure_chats_tab(true)?;
             // Validate without a kind override so a twin is refused even for
             // a previously kind-pinned source.
             let mut unpinned = config.clone();
@@ -1298,6 +1355,7 @@ async fn api_rooms_add(
             let config = state.config.read().unwrap().clone();
             if let Some(chat) = crate::rooms::config_chat(&config, &name) {
                 let op = RoomOperation { id: format!("room-{}", OP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)), kind: "registration", room: Some(name.clone()), stage: "prepare", started_at: state::now_local_string() };
+                refuse_pending_photo(&state, &op)?;
                 if body.kind.is_some() && body.kind != chat.kind {
                     state::log_line(&state.state_dir, &format!("room_operation id={} kind=registration stage=prepare result=kind_conflict", op.id));
                     return Err(room_error(StatusCode::CONFLICT, "kind_conflict", "The registered room has a different or unknown kind", "review_registered_room", &op, false, None));
@@ -1336,8 +1394,8 @@ async fn api_rooms_add(
         set_room_config(&mut prospective, &name, true, priority, false);
         prospective.chats.iter_mut().find(|chat| chat.name == name).unwrap().kind = body.kind;
         operation.stage("scan");
-        let client = KakaoClient::resolve(&prospective).map_err(|e| operation.fail("driver_unavailable", StatusCode::BAD_GATEWAY, "KakaoTalk validation is unavailable", "review_kakao_and_permissions", Some(e.to_string())))?;
-        crate::kakao_window::ensure_chats_tab(&crate::kakao_window::OsaScript, true)
+        let client = state.ui_client(&prospective).map_err(|e| operation.fail("driver_unavailable", StatusCode::BAD_GATEWAY, "KakaoTalk validation is unavailable", "review_kakao_and_permissions", Some(e)))?;
+        state.ensure_chats_tab(true)
             .map_err(|e| operation.fail("window_unavailable", StatusCode::BAD_GATEWAY, "KakaoTalk chat list is unavailable", "review_kakao_and_permissions", Some(e)))?;
         let scan = validate_new_room_staged(&client, &prospective, &name, || operation.stage("open_read")).map_err(|detail| {
             let code = validation_error_code(&detail);
@@ -1750,6 +1808,9 @@ async fn api_send_test(
             "error": "send test blocked: relay is paused"
         }));
     }
+    if let Err(reason) = state.check_photo_input() {
+        return Json(serde_json::json!({"ok": false, "error": reason}));
+    }
     if let Err((_, message)) = refuse_while_collecting(&state) {
         return Json(serde_json::json!({"ok": false, "error": message}));
     }
@@ -1766,6 +1827,7 @@ async fn api_send_test(
     let task_state = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let _workflow = reserve_workflow().map_err(|(_, message)| message)?;
+        task_state.check_photo_input()?;
         if state::is_paused(&state_dir) {
             return Err("send test blocked: relay is paused".into());
         }
@@ -1774,11 +1836,8 @@ async fn api_send_test(
         }
         let config = task_state.config.read().unwrap().clone();
         validate_send_test_config(&config)?;
-        let client = KakaoClient::resolve(&config).map_err(|e| e.to_string())?;
-        crate::kakao_window::ensure_chats_tab(
-            &crate::kakao_window::OsaScript,
-            !crate::files::any_awaiting(&state_dir),
-        )?;
+        let client = task_state.ui_client(&config)?;
+        task_state.ensure_chats_tab(!crate::files::any_awaiting(&state_dir))?;
         let scan = client.chats_native()?;
         validate_send_test_target(&config, &scan)?;
         let self_chat = self_chat(&config).unwrap_or_default().to_string();
@@ -1790,6 +1849,7 @@ async fn api_send_test(
             let _commit = ROOM_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
             check_disk_config(&task_state, &config)?;
         }
+        task_state.check_photo_input()?;
         client
             .send(&self_chat, &text, kind)
             .map_err(|e| e.to_string())
@@ -3649,6 +3709,79 @@ chats:
             assert_eq!(std::fs::read(&state.config_path).unwrap(), config_bytes);
             assert!(crate::files::any_awaiting(&state.state_dir));
         }
+    }
+
+    #[tokio::test]
+    async fn pending_photo_journal_refuses_scan_registration_rename_and_send_test() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        std::fs::create_dir_all(&state.state_dir).unwrap();
+        std::fs::write(state.state_dir.join("forbid-native-input"), b"").unwrap();
+        let photo_journal = state.state_dir.join("photo-pending.json");
+        std::fs::write(&photo_journal, b"{ malformed synthetic photo journal").unwrap();
+        let mut permissions = std::fs::metadata(&photo_journal).unwrap().permissions();
+        permissions.set_mode(0o0);
+        std::fs::set_permissions(&photo_journal, permissions).unwrap();
+        assert!(crate::files::photos::pending(&state.state_dir));
+
+        let assert_photo_review = |(status, Json(body)): &RoomError| {
+            assert_eq!(*status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "photo_review_required");
+            assert_eq!(body["message"], crate::files::photos::REVIEW);
+            assert_eq!(body["action"], "review_photo_pending");
+        };
+
+        let scan = api_rooms_scan(State(state.clone()))
+            .await
+            .expect_err("scan must stop before resolving a client");
+        assert_photo_review(&scan);
+
+        for name in ["New synthetic room", "Existing"] {
+            let registration = api_rooms_add(
+                State(state.clone()),
+                Json(AddRoomBody {
+                    name: name.into(),
+                    priority: None,
+                    kind: None,
+                }),
+            )
+            .await
+            .expect_err("new and idempotent registration must both stop");
+            assert_photo_review(&registration);
+        }
+
+        let revision = rooms_revision(&state.config.read().unwrap());
+        let rename = api_rooms_rename(
+            State(state.clone()),
+            Json(RenameRoom {
+                old: "Existing".into(),
+                new: "Renamed synthetic room".into(),
+                revision,
+            }),
+        )
+        .await
+        .expect_err("rename must stop before resolving a client");
+        assert_photo_review(&rename);
+
+        let Json(send_test) = api_send_test(State(state), None).await;
+        assert_eq!(send_test["ok"], false);
+        assert_eq!(send_test["error"], crate::files::photos::REVIEW);
+    }
+
+    #[tokio::test]
+    async fn status_reports_pending_photo_review_before_collection_heartbeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        std::fs::create_dir_all(&state.state_dir).unwrap();
+        // Malformed content is still an unresolved journal; status must not
+        // hide it behind an older runtime blocker or a not-yet-run poll cycle.
+        std::fs::write(state.state_dir.join("photo-pending.json"), b"{").unwrap();
+        state.runtime.write().unwrap().block_logged = Some("synthetic old block".into());
+
+        let Json(status) = api_status(State(state)).await;
+        assert_eq!(status["kakao"]["block"], crate::files::photos::REVIEW);
     }
 
     #[tokio::test]
