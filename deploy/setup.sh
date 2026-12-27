@@ -55,17 +55,31 @@ verify_install() {
   # Never remove unrelated files when retiring the old directory.
   (shopt -s dotglob nullglob; files=("$BIN_DIR"/*); [[ ${#files[@]} == 3 ]]) ||
     die "Move unrelated files out of bin first / bin 안의 다른 파일을 먼저 옮기세요."
-  [[ -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" && -L "$AKAKAO_LINK" ]] &&
+  [[ -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" ]] &&
     (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256) ||
-    die "Check the akakao link and installed program hashes / akakao 링크와 설치한 프로그램의 해시를 확인하세요."
+    die "Check program permissions and hashes against installed.sha256 / 프로그램 실행 권한과 installed.sha256에 기록된 해시를 확인하세요."
 }
 
 upgrade=false
+recover_profile=false
+restore_link=false
 if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
-  verify_install
-  upgrade=true
-  log "Stop the relay and its login job first. Upgrade both programs? No service will be started or restarted."
-  log "릴레이와 로그인 작업을 먼저 중지하세요. 두 프로그램을 업데이트할까요? 서비스를 시작하거나 재시작하지 않습니다."
+  if [[ ! -e "$BIN_DIR" && ! -L "$BIN_DIR" && ! -e "$previous" && ! -L "$previous" ]]; then
+    [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" ]] ||
+      die "Check the profile owner and directory links / 프로필 소유자와 링크를 확인하세요."
+    recover_profile=true
+    log "The profile has no bin directory. Install a new pair and keep its other files? / 프로필에 bin 폴더가 없습니다. 다른 파일을 유지하고 새 실행 파일을 설치할까요?"
+  else
+    verify_install
+    upgrade=true
+    if [[ ! -e "$AKAKAO_LINK" && ! -L "$AKAKAO_LINK" ]]; then
+      restore_link=true
+      log "The installed pair and receipt verify. Restore the missing akakao link? / 설치한 프로그램과 기록이 확인되었습니다. 없는 akakao 링크를 복구할까요?"
+    else
+      log "Stop the relay and its login job first. Upgrade both programs? No service will be started or restarted."
+      log "릴레이와 로그인 작업을 먼저 중지하세요. 두 프로그램을 업데이트할까요? 서비스를 시작하거나 재시작하지 않습니다."
+    fi
+  fi
 else
   log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
 fi
@@ -91,6 +105,18 @@ if $upgrade; then
   exec 9< "$BIN_DIR/installed.sha256"
   lock_receipt "$BIN_DIR/installed.sha256" <&9
   stage_parent="$INSTALL_DIR"
+fi
+
+if $restore_link; then
+  # Hold the receipt lock while rechecking and restoring only an absent link.
+  verify_install
+  check_akakao_link
+  if [[ ! -e "$AKAKAO_LINK" && ! -L "$AKAKAO_LINK" ]]; then
+    mkdir -p "$(dirname "$AKAKAO_LINK")"
+    ln -s "$BIN" "$AKAKAO_LINK" || die "Could not restore the akakao link / akakao 링크를 복구하지 못했습니다."
+  fi
+  next_steps
+  exit 0
 fi
 
 # Stage both programs and the receipt before changing the profile.
@@ -167,7 +193,15 @@ upgrade_install() {
 if $upgrade; then
   upgrade_install
 else
-  mkdir "$INSTALL_DIR"
+  if $recover_profile; then
+    [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" &&
+       ! -e "$BIN_DIR" && ! -L "$BIN_DIR" && ! -e "$previous" && ! -L "$previous" ]] ||
+      die "Profile changed during setup. Keep it and review its files / 설치 중 프로필이 바뀌었습니다. 파일을 보존하고 확인하세요."
+  else
+    [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] ||
+      die "Profile appeared during setup. Keep it and review its files / 설치 중 프로필이 생겼습니다. 파일을 보존하고 확인하세요."
+    mkdir "$INSTALL_DIR"
+  fi
   mv "$stage/bin" "$BIN_DIR"
   if [[ ! -L "$AKAKAO_LINK" ]]; then
     mkdir -p "$(dirname "$AKAKAO_LINK")"

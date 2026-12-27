@@ -22,6 +22,7 @@
 //   agent-kakao-driver read <window title> --limit N [--keep-window]
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
+//   agent-kakao-driver probe [--activate]
 //   agent-kakao-driver permissions
 //   agent-kakao-driver setup-info
 //   agent-kakao-driver status [--snapshot-dir DIR]
@@ -304,10 +305,11 @@ func checkedAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool 
 /// Why a `readAttrs` call failed: the AX error's short name (`axErrorName`).
 struct AXReadFailure: Error { let kind: String }
 
-/// `checkedAttrs` that names the AX error of a failed read; what
-/// counts as failed is the same.
-func readAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool = true)
-    -> Result<[String: AnyObject], AXReadFailure>
+/// A strict read tolerates only absent or unsupported optional attributes.
+/// The caller must still check required values and their types.
+func readAttrs(
+    _ element: AXUIElement, _ names: [String], timeoutFails: Bool = true, strict: Bool = false
+) -> Result<[String: AnyObject], AXReadFailure>
 {
     var raw: CFArray?
     let status = AXUIElementCopyMultipleAttributeValues(
@@ -323,8 +325,11 @@ func readAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool = t
             let boxed = unsafeBitCast(value, to: AXValue.self)
             if AXValueGetType(boxed) == .axError {
                 var error = AXError.success
-                AXValueGetValue(boxed, .axError, &error)
-                if timeoutFails && error == .cannotComplete {
+                let decoded = AXValueGetValue(boxed, .axError, &error)
+                if strict && !decoded { return .failure(AXReadFailure(kind: "malformed AX error")) }
+                if (timeoutFails && error == .cannotComplete)
+                    || (strict && error != .attributeUnsupported && error != .noValue)
+                {
                     return .failure(AXReadFailure(kind: axErrorName(error)))
                 }
                 continue
@@ -2053,16 +2058,65 @@ func commandSetupInfo() {
 
 // MARK: - status
 
-/// An idle queue must not launch or activate KakaoTalk, press a button,
-/// open a room or record a snapshot. An unreadable window stays blocked.
-func commandProbe() {
+func probeAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
+    guard let attrs = try? readAttrs(element, names, strict: true).get() else { return nil }
+    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
+        guard value is String else { return nil }
+    }
+    return attrs
+}
+
+/// Unlike the diagnostic snapshot, the probe must preserve read failures.
+/// Only direct children are needed for the tab bar and attached sheets.
+func probeWindowSummary(_ window: AXUIElement) -> WindowSummary? {
+    let keys = ["AXRole", "AXSubrole", "AXIdentifier", "AXTitle", "AXChildren"]
+    guard let attrs = probeAttrs(window, keys),
+        let role = attrs["AXRole"] as? String,
+        let children = attrs["AXChildren"] as? [AXUIElement]
+    else { return nil }
+    let summary = WindowSummary(
+        role: role, subrole: attrs["AXSubrole"] as? String,
+        identifier: attrs["AXIdentifier"] as? String, title: attrs["AXTitle"] as? String)
+    let names = isMainWindow(summary) ? ["AXRole", "AXIdentifier"] : ["AXRole"]
+    let details = children.map { child -> (role: String, identifier: String?)? in
+        guard let childAttrs = probeAttrs(child, names),
+            let role = childAttrs["AXRole"] as? String
+        else { return nil }
+        return (role, childAttrs["AXIdentifier"] as? String)
+    }
+    return probeWindow(summary, children: details)
+}
+
+/// The first probe is passive. For a pending send only, the relay can
+/// request one activation of an already running app whose window list
+/// still reads empty in the background. Never launch, open a room, press
+/// a control, read a transcript or save a snapshot.
+func commandProbe(allowActivation: Bool) {
+    let blocked = ["ok": true, "ready": false, "background_empty": false]
     guard AXIsProcessTrusted(), let running = runningKakao() else {
-        emit(["ok": true, "ready": false])
+        emit(blocked)
         return
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
-    let windows = elements(app, "AXWindows").map(windowSummary)
-    emit(["ok": true, "ready": readiness(windows).chatUI == true])
+    func summaries() -> [WindowSummary?]? {
+        let windows = probeAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
+        return windows?.map(probeWindowSummary)
+    }
+    let windows = summaries()
+    if windows?.isEmpty == true {
+        let frontmost = checkedAttrs(app, ["AXFrontmost"])?["AXFrontmost"] as? Bool
+        if probeNeedsActivation(windows, frontmost: frontmost) {
+            guard allowActivation else {
+                emit(["ok": true, "ready": false, "background_empty": true])
+                return
+            }
+            activate(running)
+            let ready = waitFor(2) { kakaoFrontmost(running) } && probeReady(summaries())
+            emit(["ok": true, "ready": ready, "background_empty": false])
+            return
+        }
+    }
+    emit(["ok": true, "ready": probeReady(windows), "background_empty": false])
 }
 
 /// `status [--snapshot-dir DIR]`: the driver's Accessibility grant,
@@ -2264,7 +2318,7 @@ case "open": commandOpen(args)
 case "read": commandRead(args)
 case "chats": commandChats(args)
 case "check": commandCheck()
-case "probe": commandProbe()
+case "probe": commandProbe(allowActivation: CommandLine.arguments.dropFirst(2).elementsEqual(["--activate"]))
 case "permissions": commandPermissions()
 case "setup-info": commandSetupInfo()
 case "status": commandStatus(args)
@@ -2275,6 +2329,6 @@ case "send-image": fail("[UNSUPPORTED] send-image is not implemented; no image s
 default:
     fail(
         "unknown command \"\(args.command)\"; expected rows, press-save, scroll-bottom, close, "
-            + "close-strays, tab, press-chats, open, read, chats, check, permissions, setup-info, status, "
+            + "close-strays, tab, press-chats, open, read, chats, check, probe, permissions, setup-info, status, "
             + "send, send-image or expand")
 }
