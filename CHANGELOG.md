@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A stale file with the original name no longer hides a recent numbered copy. The relay checks modification times before choosing a download or pressing Save again. For pending downloads, it now rejects files older than the recorded Save request, including those from the preceding minute.
+- If the relay cannot write a message or verify an existing file, it reports `message_storage_failed` for that room. Check the message folder's permissions, free space and any conflicting file. Waiting for a complete transcript leaves the previous failure and night count unchanged. A successful retry clears the failure.
 - Only one collector can use a state folder at a time, even on different UI ports. A read error on `dedupe.json` stops collection for that cycle. If the contents are damaged, the relay keeps the original under a new name and logs that name before rebuilding the file.
 - Room renames and rename recovery use the same lock as collection. If another relay holds the lock, wait for it to finish before retrying.
 - Collection state errors leave the send queue on its own schedule. When the queue is busy, the relay logs the reason once until it can acquire the queue lock again.
