@@ -1,0 +1,17 @@
+ agent-kakao-relay Help: uninstall
+
+▸ Usage
+  agent-kakao-relay uninstall [--lang en|ko]
+
+▸ Description
+  Confirm removal of the owned service, configuration, local state and
+  executables. Stop foreground runs first. Collected files are kept.
+
+▸ Flags (4)
+  --lang en|ko               Use English or Korean prompts
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  agent-kakao-relay uninstall --lang en

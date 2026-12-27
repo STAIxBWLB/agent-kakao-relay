@@ -272,6 +272,29 @@ fn envelope_path_for_id(
         .join(format!("{hhmmss}-{}.json", kakao::id_prefix(id)))
 }
 
+/// Use the same dated occurrence numbers as a normal cycle, including
+/// preceding duplicates. Setup never expands previews or downloads files.
+pub fn setup_sample(
+    output: &kakao::ReadOutput,
+    title: &str,
+    slug: &str,
+    limit: u32,
+) -> Option<kakao::Envelope> {
+    let mut sample = filing::filing_plan(
+        &output.messages,
+        limit as usize,
+        title,
+        slug,
+        &state::now_kst(),
+        &output.engine,
+        &mut DedupeStore::default(),
+    )
+    .pop()?
+    .envelope;
+    sample.message.text_truncated = output.messages.last()?.long_preview_row.is_some();
+    Some(sample)
+}
+
 pub fn write_envelope(
     sync_root: &Path,
     envelope: &kakao::Envelope,

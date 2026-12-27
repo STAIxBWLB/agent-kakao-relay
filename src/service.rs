@@ -137,6 +137,43 @@ fn plist_state(path: &Path) -> Plist {
     }
 }
 
+/// Only called after matching the generated plist byte for byte and getting
+/// confirmation. A matching label alone does not establish ownership.
+pub fn unload_for_removal(plist: &Path, executable: &Path) -> bool {
+    if std::env::var_os("AGENT_KAKAO_RELAY_NO_LAUNCHD").is_some() {
+        return false;
+    }
+    unload(Path::new("/bin/launchctl"), plist, executable)
+}
+
+fn unload(tool: &Path, plist: &Path, executable: &Path) -> bool {
+    let domain = format!("gui/{}", rustix::process::getuid().as_raw());
+    let target = format!("{domain}/{}", service_id());
+    let run = |cmd: &mut Command| {
+        run_bounded(cmd, PROBE_TIMEOUT, OutputLimits::default())
+            .ok()
+            .filter(|o| o.termination == CommandTermination::Exited && !o.stdout_truncated)
+    };
+    let inspect = || run(Command::new(tool).args(["print", &target]));
+    let Some(report) = inspect() else {
+        return false;
+    };
+    if report.status.code() == Some(NOT_FOUND) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&report.stdout);
+    let matches = |key: &str, value: &Path| {
+        let expected = format!("{key} = {}", value.display());
+        text.lines().any(|line| line.trim() == expected)
+    };
+    report.status.success()
+        && matches("path", plist)
+        && matches("program", executable)
+        && run(Command::new(tool).args(["bootout", &domain]).arg(plist))
+            .is_some_and(|result| result.status.success())
+        && inspect().is_some_and(|result| result.status.code() == Some(NOT_FOUND))
+}
+
 fn launchd(command: &mut Command, timeout: Duration) -> Launchd {
     match run_bounded(command, timeout, OutputLimits::new(4096, 4096)) {
         Ok(output) if output.termination == CommandTermination::TimedOut => Launchd::Unknown,
@@ -150,6 +187,37 @@ fn launchd(command: &mut Command, timeout: Duration) -> Launchd {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn removal_only_stops_a_matching_loaded_definition_and_checks_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let tool = temp.path().join("mock");
+        let marker = temp.path().join("mock.stopped");
+        std::fs::write(
+            &tool,
+            r#"#!/bin/sh
+if [ "$1" = print ]; then
+  [ ! -f "$0.stopped" ] || exit 113
+  echo 'path = /fixture agent'
+  echo 'program = /fixture program'
+elif [ "$1" = bootout ] && [ "$3" = '/fixture agent' ]; then
+  : > "$0.stopped"
+else
+  exit 1
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owned = Path::new("/fixture agent");
+        let program = Path::new("/fixture program");
+        assert!(!unload(&tool, owned, Path::new("/other")));
+        assert!(!unload(&tool, Path::new("/other"), program));
+        assert!(!marker.exists());
+        assert!(unload(&tool, owned, program));
+        assert!(marker.exists());
+        assert!(unload(&tool, owned, program));
+    }
 
     #[test]
     fn only_exit_0_and_113_decide_the_launchd_state() {

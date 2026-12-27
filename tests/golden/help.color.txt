@@ -6,6 +6,9 @@
 
 <ESC>[1;35m▸ Service<ESC>[0m
   (no command)  Run the collection daemon
+  permissions   Check this invocation's permissions as JSON
+  setup         Set up one room on a clean installation
+  uninstall     Remove an installation and keep collected data
   install       Write the LaunchAgent plist
   pause         Stop scheduled collection and sending
   resume        Resume scheduled collection and sending

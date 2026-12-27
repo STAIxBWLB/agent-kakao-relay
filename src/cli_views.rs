@@ -151,6 +151,30 @@ pub struct Topic {
 
 const SERVICE: &[Topic] = &[
     Topic {
+        name: "permissions",
+        args: "",
+        summary: "Check this invocation's permissions as JSON",
+        description: "Checks the driver in this launch context without prompting, opening apps or writing files. A terminal result cannot confirm the login service's grants.",
+        flags: &[],
+        example: "permissions",
+    },
+    Topic {
+        name: "setup",
+        args: "[--lang en|ko]",
+        summary: "Set up one room on a clean installation",
+        description: "Choose a new folder and a room. Confirm before reading the room and saving one message. This can mark messages as read. Login startup is optional.",
+        flags: &[("--lang en|ko", "Use English or Korean prompts")],
+        example: "setup --lang en",
+    },
+    Topic {
+        name: "uninstall",
+        args: "[--lang en|ko]",
+        summary: "Remove an installation and keep collected data",
+        description: "Confirm removal of the owned service, configuration, local state and executables. Stop foreground runs first. Collected files are kept.",
+        flags: &[("--lang en|ko", "Use English or Korean prompts")],
+        example: "uninstall --lang en",
+    },
+    Topic {
         name: "install",
         args: "",
         summary: "Write the LaunchAgent plist",
@@ -179,12 +203,13 @@ const SERVICE: &[Topic] = &[
     },
     Topic {
         name: "status",
-        args: "[--json | --health]",
+        args: "[--json | --health | --lang en|ko]",
         summary: "Show whether collection is working",
         description: "Shows problems first, then the last cycle and the next run, from the \
                       daemon's heartbeat.",
         flags: &[
             ("--json", "Print the heartbeat file as JSON"),
+            ("--lang en|ko", "Show a short English or Korean health summary"),
             ("--health", "Print only a JSON summary of the heartbeat and local flags. No live probes. Exit 0 for running, 1 for attention, 2 for usage errors."),
         ],
         example: "status --json",

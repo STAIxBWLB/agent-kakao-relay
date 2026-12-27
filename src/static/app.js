@@ -349,6 +349,11 @@ async function refreshStatus() {
     const s = roomState.acceptStatus(response, generation);
     if (!s) return;
     statusData = s;
+    const guide = document.getElementById("guide-status");
+    if (guide) {
+      guide.textContent = s.rename_pending || s.sync_root_writable === false ? "수집 차단 / Blocked"
+        : s.paused ? "일시 정지 / Paused" : "실행 중 / Running";
+    }
     if (collectRequest?.id) collectRequest.message = DashboardView.manualNote(collectRequest.id, s);
     document.getElementById("send-test").disabled = !!s.paused;
     document.getElementById("rename-alert").hidden = !s.rename_pending;
@@ -389,6 +394,8 @@ async function refreshStatus() {
       .map(line => diagnostic(line)).join("\n\n");
   } catch (e) {
     if (!roomState.currentStatusRead(generation)) return;
+    const guide = document.getElementById("guide-status");
+    if (guide) guide.textContent = "상태 확인 불가 / Status unavailable";
     document.getElementById("error-tail").textContent = errorMessage(e);
   }
 }

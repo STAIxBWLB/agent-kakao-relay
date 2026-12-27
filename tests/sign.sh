@@ -65,7 +65,7 @@ mkdir -p "$mock" "$driver" "$root/target/release"
 cp deploy/setup.sh "$test_deploy/"
 cp helpers/agent-kakao-driver/build.sh "$driver/"
 touch "$driver/Package.swift" "$root/Cargo.toml"
-for cmd in bash cat chmod cp dirname head id ln mkdir readlink sed; do
+for cmd in bash cat chmod cmp cp dirname head id ln mkdir mktemp mv readlink rm sed shasum; do
   ln -s "$(command -v "$cmd")" "$mock/$cmd"
 done
 cat > "$mock/stub" <<'STUB'
@@ -144,23 +144,23 @@ for kind in file symlink dangling; do
   rm "$link"
 done
 [[ "$(cat deploy/service-id)" == "$label" ]] || exit 1
-for pass in first repeat; do
-  : > "$HOME/calls"
-  expect_exit 0 "$test_deploy/setup.sh"
-  grep -Fxq "agent-kakao-relay install" "$HOME/calls"
-  [[ "$(readlink "$link")" == "$bin/agent-kakao-relay" ]] || exit 1
-  grep -Fxq "sign agent-kakao-relay $label" "$HOME/calls"
-  grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
-  grep -Fxq "launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/$label.plist" "$HOME/calls"
-  [[ -d "$HOME/test-bus/outbox/pending" ]] || exit 1
-done
-# Even an old bundle containing the example must not seed its rooms or
-# start a second relay to create the config.
+# An existing account is left in place, even on explicit install consent.
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
+[[ ! -d "$HOME/test-bus" ]] || exit 1
+mv "$HOME/.agent-kakao-relay" "$root/previous"
 cp config.example.yaml "$test_deploy/config.example.yaml"
-rm "$HOME/.agent-kakao-relay/config.yaml"
 : > "$HOME/calls"
-expect_exit 0 "$test_deploy/setup.sh"
-[[ ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
-[[ -d "$HOME/kakao-relay-data/messages" ]] || exit 1
-if grep -Fxq "agent-kakao-relay " "$HOME/calls"; then exit 1; fi
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+[[ ! -s "$HOME/calls" && ! -e "$HOME/.agent-kakao-relay" && ! -L "$link" ]] || exit 1
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ "$(readlink "$link")" == "$bin/agent-kakao-relay" ]] || exit 1
+grep -Fxq "sign agent-kakao-relay $label" "$HOME/calls"
+grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
+if grep -Eq '^(brew|open|launchctl|xattr) |^agent-kakao-relay (install|doctor|setup)?$' "$HOME/calls"; then exit 1; fi
+[[ -f "$bin/installed.sha256" && ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
+[[ ! -e "$HOME/.agent-kakao-relay/state" && ! -e "$HOME/Documents" ]] || exit 1
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< 예
+[[ ! -s "$HOME/calls" ]] || exit 1
 echo "sign.sh: synthetic signing, setup and driver checks passed"

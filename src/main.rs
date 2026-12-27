@@ -32,6 +32,7 @@ macro_rules! out {
     ($($arg:tt)*) => { output::line(&format!($($arg)*)) };
 }
 
+mod onboarding;
 mod rooms_cli;
 fn main() -> ExitCode {
     // Set once, before threads, workers or child processes create any data.
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         return output::usage(Some(command), &format!("unexpected argument: {extra}"));
     }
     match command {
+        "permissions" | "setup" | "uninstall" => onboarding::run(command, rest),
         "install" => install(
             views::service_id(),
             &state::home_agents_dir(),
@@ -68,6 +70,9 @@ fn main() -> ExitCode {
             [] => print_status(false),
             [flag] if flag == "--json" => print_status(true),
             [flag] if flag == "--health" => print_health(),
+            [flag, lang] if flag == "--lang" && matches!(lang.as_str(), "en" | "ko") => {
+                onboarding::status(&health_report(), lang)
+            }
             _ if rest.iter().any(|arg| arg.starts_with("--health")) => output::usage(
                 Some(command),
                 "use --health once, without a value or --json",
@@ -132,6 +137,17 @@ fn repair_config_error(err: &ConfigError) -> ExitCode {
 
 #[tokio::main]
 async fn run_daemon() -> ExitCode {
+    let _installation = match onboarding::installation_lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            output::diagnostic(
+                "open installation",
+                "installation is busy or inaccessible",
+                None,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let config_path = config_path();
     if let Err(error) = room_rename::recover_rename(&state::default_state_dir(), &config_path) {
         // A missing directory component or denied parent may prevent both
@@ -339,11 +355,28 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let _ = std::fs::create_dir_all(state_dir);
+    let plist = launch_agent(label, &exe, state_dir);
+    let plist_path = agents_dir.join(format!("{label}.plist"));
+    let service = service(&plist_path);
+    if let Err(err) = std::fs::write(&plist_path, plist) {
+        output::diagnostic(
+            &format!("write {}", plist_path.display()),
+            &err.to_string(),
+            Some(&views::writable("~/Library/LaunchAgents")),
+        );
+        return ExitCode::FAILURE;
+    }
+    let replaced = service.plist == Plist::Present;
+    output::view(|report| views::installed(report, replaced, &service));
+    ExitCode::SUCCESS
+}
+
+fn launch_agent(label: &str, exe: &Path, state_dir: &Path) -> String {
     let exe = xml_text(&exe.display().to_string());
     let out = xml_text(&state_dir.join("launchd.out.log").display().to_string());
     let err_log = xml_text(&state_dir.join("launchd.err.log").display().to_string());
     // launchd opens the log files before main sets its umask. 63 is 0o077.
-    let plist = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -376,20 +409,7 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
         exe = exe,
         out = out,
         err_log = err_log,
-    );
-    let plist_path = agents_dir.join(format!("{label}.plist"));
-    let service = service(&plist_path);
-    if let Err(err) = std::fs::write(&plist_path, plist) {
-        output::diagnostic(
-            &format!("write {}", plist_path.display()),
-            &err.to_string(),
-            Some(&views::writable("~/Library/LaunchAgents")),
-        );
-        return ExitCode::FAILURE;
-    }
-    let replaced = service.plist == Plist::Present;
-    output::view(|report| views::installed(report, replaced, &service));
-    ExitCode::SUCCESS
+    )
 }
 
 fn xml_text(value: &str) -> String {
@@ -465,7 +485,7 @@ fn health_heartbeat() -> Result<serde_json::Value, views::HealthReason> {
 
 /// No service or desktop probes, recovery, or write test. A flag that cannot
 /// be checked must not be mistaken for an absent flag.
-fn print_health() -> ExitCode {
+fn health_report() -> serde_json::Value {
     let state_dir = state::default_state_dir();
     let flag = |path: PathBuf| match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(true),
@@ -473,12 +493,16 @@ fn print_health() -> ExitCode {
         _ => None,
     };
     let heartbeat = health_heartbeat();
-    let report = views::health(
+    views::health(
         heartbeat.as_ref().map_err(|reason| *reason),
         flag(state::paused_flag_path(&state_dir)),
         flag(state_dir.join(room_rename::JOURNAL)),
         jiff::Timestamp::now(),
-    );
+    )
+}
+
+fn print_health() -> ExitCode {
+    let report = health_report();
     output::json(&report.to_string());
     if report["state"] == "running" {
         ExitCode::SUCCESS

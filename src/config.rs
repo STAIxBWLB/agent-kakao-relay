@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SYNC_ROOT: &str = "~/kakao-relay-data";
+/// Only for an explicit first-run choice. Omitted keys in older profiles
+/// must continue using their original data folder.
+pub const SETUP_SYNC_ROOT: &str = "~/Documents/agent-kakao-relay";
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 300;
 pub const MIN_POLL_INTERVAL_SECONDS: u64 = 60;
