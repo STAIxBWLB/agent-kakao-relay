@@ -388,6 +388,12 @@ fn run_queue(
     );
 }
 
+// The scheduler's snapshot lock is process-local. Another relay can
+// publish a rename journal while a queue pass is still running.
+pub(crate) fn dispatch_held(state_dir: &Path) -> bool {
+    state::is_paused(state_dir) || crate::room_rename::pending(state_dir)
+}
+
 fn run_queue_with_current_config(
     config: &Config,
     sender: &dyn Sender,
@@ -403,7 +409,7 @@ fn run_queue_with_current_config(
     let Some(_lock) = queue_lock_or_log(state_dir) else {
         return;
     };
-    if state::is_paused(state_dir) {
+    if dispatch_held(state_dir) {
         return;
     }
     let sync_root = config.sync_root();
@@ -430,15 +436,15 @@ fn run_queue_with_current_config(
             return;
         }
     }
-    if state::is_paused(state_dir) {
+    if dispatch_held(state_dir) {
         return;
     }
     // One fresh scan serves the re-resolution check for the whole pass.
     let fresh = fresh();
     for (path, screened) in ready {
-        // A pause can arrive while the Chats scan is running or between
-        // requests. Leave the remaining pending files for the next pass.
-        if state::is_paused(state_dir) {
+        // A pause or rename can arrive during the scan or between sends.
+        // Leave the remaining requests pending.
+        if dispatch_held(state_dir) {
             break;
         }
         let current_config = match load_current_config() {
@@ -454,7 +460,7 @@ fn run_queue_with_current_config(
                 break;
             }
         };
-        if !current_config.send.enabled {
+        if !current_config.send.enabled || dispatch_held(state_dir) {
             break;
         }
         if current_config.sync_root() != sync_root {
@@ -693,55 +699,77 @@ fn screen_one(
         }
     };
 
-    if let Err(reason) = validate_schema(&request) {
-        return Err(fail(request, reason));
-    }
-    if request["id"].as_str() != Some(stem.as_str()) {
-        return Err(fail(
-            request,
-            "request id does not match pending filename".to_string(),
-        ));
-    }
-    let chat = request["chat"].as_str().unwrap_or_default().to_string();
-    let text = request["text"].as_str().unwrap_or_default().to_string();
-
-    // Text only, checked before the rails below so an attachment
-    // request always fails as unsupported; its text is not sent on its own.
-    if request
-        .get("attachment")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(fail(
-            request,
-            "attachments are not supported: only text is sent".to_string(),
-        ));
-    }
-
-    // Rail 1: reads and sends must both be enabled for this room.
-    let Some(room) = config
-        .chat(&chat)
-        .filter(|room| room.enabled && room.send_allowed)
-    else {
-        return Err(fail(
-            request,
-            format!("chat '{chat}' is not in the enabled send_allowed allowlist"),
-        ));
+    let (chat, text, kind) = match eligible_text(config, &stem, &request, now) {
+        Ok(fields) => fields,
+        Err(reason) => return Err(fail(request, reason)),
     };
-
-    if text.trim().is_empty() {
-        return Err(fail(request, "request has no text".to_string()));
-    }
-    if let Err(reason) = check_request_age(config, &request, now) {
-        return Err(fail(request, reason));
-    }
     Ok(Screened {
-        kind: room.kind,
+        kind,
         done_path,
         marker,
         request,
         chat,
         text,
     })
+}
+
+// The background probe must not archive, settle or edit the queue. Only a
+// request which would need the Chats scan can justify bringing the app forward.
+pub(crate) fn has_pending_send(config: &Config, state_dir: &Path) -> bool {
+    if !config.send.enabled {
+        return false;
+    }
+    let root = config.sync_root();
+    let now = SystemTime::now();
+    pending_files(&root).iter().any(|path| {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let done = root.join("outbox/done").join(format!("{stem}.json"));
+        matches!(record_exists(&done), Ok(false))
+            && matches!(record_exists(&marker_path(state_dir, stem)), Ok(false))
+            && fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(|mtime| !is_too_new(mtime, now))
+            })
+            && pending_preview(path)
+                .is_some_and(|request| eligible_text(config, stem, &request, now).is_ok())
+    })
+}
+
+fn eligible_text(
+    config: &Config,
+    stem: &str,
+    request: &serde_json::Value,
+    now: SystemTime,
+) -> Result<(String, String, Option<RoomKind>), String> {
+    validate_schema(request)?;
+    if request["id"].as_str() != Some(stem) {
+        return Err("request id does not match pending filename".into());
+    }
+    let chat = request["chat"].as_str().unwrap_or_default();
+    let text = request["text"].as_str().unwrap_or_default();
+    // An attachment request never sends its text on its own.
+    if request
+        .get("attachment")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err("attachments are not supported: only text is sent".into());
+    }
+
+    // Rail 1: reads and sends must both be enabled for this room.
+    let Some(room) = config
+        .chat(chat)
+        .filter(|room| room.enabled && room.send_allowed)
+    else {
+        return Err(format!(
+            "chat '{chat}' is not in the enabled send_allowed allowlist"
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err("request has no text".into());
+    }
+    check_request_age(config, request, now)?;
+    Ok((chat.to_owned(), text.to_owned(), room.kind))
 }
 
 fn check_existing(
@@ -922,6 +950,11 @@ fn send_one(
         );
     }
 
+    if dispatch_held(state_dir) {
+        return QueueOutcome::Deferred(
+            "Queue paused or room rename pending. Resume or finish the rename to continue.".into(),
+        );
+    }
     // Never retried: the in-flight marker goes down before the
     // driver runs, so a relay that stops mid-send settles it on its next
     // pass and never sends this id again. Without it, no send.
@@ -2833,6 +2866,50 @@ esac
         assert_eq!(sender.texts.lock().unwrap().len(), 1);
         assert_eq!(fx.done("scan-race").unwrap()["result"]["ok"], true);
         assert!(try_queue_lock(&fx.state_dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pending_rename_during_the_fresh_scan_holds_the_request() {
+        for during_scan in [true, false] {
+            let fx = Fixture::new(true);
+            let sender = MockSender::new();
+            let id = "rename-hold";
+            let request = valid_request(id, "Lantern Society");
+            let path = fx.write_pending(id, &request);
+            let journal = fx.state_dir.join(crate::room_rename::JOURNAL);
+            // Another relay can start a rename while this pass scans or
+            // reloads the configuration, after the scheduler's last check.
+            run_queue_with_current_config(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                future_now,
+                || Ok(false),
+                || {
+                    if during_scan {
+                        fs::write(&journal, "{}").unwrap();
+                    }
+                    fresh_chats()
+                },
+                || {
+                    if !during_scan {
+                        fs::write(&journal, "{}").unwrap();
+                    }
+                    Ok(fx.config.clone())
+                },
+            );
+            assert!(sender.texts.lock().unwrap().is_empty());
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(fs::read_to_string(path).unwrap(), request);
+            assert!(fx.done(id).is_none());
+            assert!(!marker_path(&fx.state_dir, id).exists());
+
+            fs::remove_file(journal).unwrap();
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (1, 1));
+            assert_eq!(queue_pass(&fx, &sender, Ok(false), fresh_chats()), (0, 0));
+            assert_eq!(sender.texts.lock().unwrap().len(), 1);
+            assert_eq!(fx.done(id).unwrap()["result"]["ok"], true);
+        }
     }
 
     #[test]

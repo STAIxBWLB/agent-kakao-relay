@@ -81,11 +81,13 @@ The sender is then:
 - otherwise `(me)`, **only** for a row on the own side
 - otherwise `(unknown)`
 
-The file pass uses the author resolved at the native message row index, including text and date rows between files. The manifest stores an unknown author as `null`. Older drivers without the row geometry can carry a name across consecutive files, but an intervening conversation row breaks the chain. The file parser accepts only a complete expiry label, so a filename can contain an expiry word or a date range.
+File capture follows the same sender chain across text and date rows. It excludes the filename even when it has no extension and uses its position to determine the side. The manifest stores an unknown author as `null`. Older drivers without row geometry can carry a name across consecutive files, but an intervening conversation row breaks the chain.
+
+Message extraction keeps the historical interpretation of extensionless names to preserve published IDs. The file parser accepts only a complete expiry label, so a filename can contain an expiry word or a date range.
 
 A wrong `(me)` is worse than `(unknown)`. Never guess the user.
 
-These labels are never a sender: times, dates, unread counts, `Edited` and `수정됨`, and the size and expiry labels of a file. On a file row, the file name is not one either.
+The reader excludes times, dates, unread counts, `Edited`, `수정됨`, file sizes and expiry labels when looking for a sender.
 
 The title of the profile button is known only for the English interface. In the Korean interface such rows are decided by the later signals.
 
@@ -98,7 +100,7 @@ The title of the profile button is known only for the English interface. In the 
 - Newer versions of KakaoTalk show the separator as an empty button in the middle. It ends the run, but gives no date.
 - A message without a readable date gets one from the time of the read, and `sent_at_estimated` is `true`.
 
-All times are Korean time (UTC+9). [#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5) tracks other time zones.
+The relay interprets dates and clock labels in the Mac time zone unless the top-level `timezone` setting names an IANA zone. Set `timezone: Asia/Seoul` to keep the previous calendar. At a daylight saving transition, a missing time moves forward by the size of the gap. A repeated time uses the first occurrence unless transcript order shows that the clock went back.
 
 ## Photos and files
 
@@ -142,7 +144,10 @@ A change to the rules for time, sender or text can therefore give an old message
 
 ## What the driver may press
 
-- `press-save TITLE v2:INDEX [--snapshot-dir DIR] [--accept-nonfriend-warning]` reads `{"name":"sample.pdf","size_label":"4 KB"}` on stdin. `INDEX` is the flattened index from `rows`. The driver requires one exact `Save` button and compares the filename and size label in NFC on that row only. A missing or changed target returns `[SAVE_ROW_CHANGED]` before any press. The relay refreshes the listing at most twice per room per pass and checks the remaining original occurrences. An older driver requires an integer and rejects `v2:INDEX` before accessing KakaoTalk. Update both binaries together. There is no fallback to a numeric index alone.
+- `rows` reports whether it found an exact `Save` button in `has_save`. The separate `complete` flag is false if the driver could not inspect the whole row. Empty labels from a successful read are harmless. An incomplete row, multiple exact `Save` buttons, a missing filename or a missing or ambiguous size leave the pass incomplete. The relay reports the affected row and continues with the other files.
+- `press-save TITLE v2:INDEX [--snapshot-dir DIR] [--accept-nonfriend-warning]` reads `{"name":"sample.pdf","size_label":"4 KB"}` on stdin. `INDEX` is the flattened index from `rows`. The driver requires a complete row with exactly one `Save` button. It compares the name and size in NFC. Both sides use the last label left after removing separators, clocks, unread counts, expiry dates and sizes. A size can appear alone or after `Size:` or `크기:`. The sender may look like a filename or have the same name.
+- A missing, unreadable or changed target returns `[SAVE_ROW_CHANGED]` before input. The relay refreshes the listing at most twice per room and checks only outstanding files from the original list. If the same file is still at the same index with the same size, the relay reports it and moves on. Repeated movement can end the pass. A refusal leaves no pending request, receipt or claim. A timeout during the press keeps the request pending and prevents a second press.
+- An older driver requires an integer and rejects `v2:INDEX` before accessing KakaoTalk. Update both binaries together. There is no fallback to a numeric index alone.
 - After `Save`, if the exact English warning about people who are not on the friends list appears, the driver presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
 - Photo downloads are experimental and disabled by default. They require `files.enabled` and `files.photos_enabled` globally, plus `enabled`, `files_allowed` and `photos_allowed` on the room. Only an opted-in `read TITLE --keep-window --pin-photos --limit N` returns `photo_sha256` when ready. It hashes the full ordered row JSON, including frames and labels, with sorted keys. The text-only fingerprint used by `expand` cannot distinguish adjacent images.
 - `download-photo TITLE INDEX PHOTO_SHA256 --limit N` requires the original transcript index from that read, a matching fresh snapshot, one focused standard room window and one large standalone image. It opens only that image's context menu with `AXShowMenu`. It presses exactly one enabled leaf item titled `Download` once. An unreadable menu, a missing item or duplicate titles block the press. The driver verifies closure after every menu attempt and uses `AXCancel` only on the opened menu if needed. It never answers a photo warning. The warning for non-friends has not been observed for photos.

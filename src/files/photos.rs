@@ -52,7 +52,7 @@ fn clear(state: &Path) -> Result<(), String> {
 
 /// Only retry the manifest write, never the menu action. Never guess which
 /// later file might belong to an interrupted press.
-pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
+pub(crate) fn recover(config: &Config, state: &Path, ring: &mut FileRing) -> Result<(), String> {
     let file = match open_regular(&state.join(JOURNAL)) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -61,6 +61,9 @@ pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
     let attempt: Attempt = serde_json::from_reader(file.take(65536))
         .map_err(|err| format!("Invalid {JOURNAL}: {err}. {UNCERTAIN}"))?;
     let entry = attempt.verified.ok_or(UNCERTAIN)?;
+    if let Some(error) = &ring.read_error {
+        return Err(format!("{error}. {UNCERTAIN}"));
+    }
     let saved = Path::new(&entry.saved_path);
     if config.sync_root() != attempt.root
         || !config
@@ -76,14 +79,15 @@ pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
     {
         return Err(UNCERTAIN.into());
     }
+    // The same receipt identifies a retry if the process stopped after
+    // appending the manifest but before persisting the claim.
+    append_capture(&attempt.root, &entry, Some((ring, &attempt.id)))?;
     if !has_link(&attempt.root, &attempt.id)? {
-        append_capture(&attempt.root, &entry, true)?;
-        if !has_link(&attempt.root, &attempt.id)? {
-            return Err(format!(
-                "Cannot verify the photo manifest link. {UNCERTAIN}"
-            ));
-        }
+        return Err(format!(
+            "Cannot verify the photo manifest link. {UNCERTAIN}"
+        ));
     }
+    ring.persist()?;
     clear(state)
 }
 
@@ -180,7 +184,7 @@ pub(crate) fn capture(
         return Ok(false);
     }
     let root = config.sync_root();
-    recover(config, state)?;
+    recover(config, state, ring)?;
     if has_link(&root, &message.id)? {
         return Ok(false);
     }
@@ -249,13 +253,12 @@ pub(crate) fn capture(
         expiry: None,
         time_raw: Some(raw.time_raw.clone()),
         saved_path: photo.to_str().ok_or(UNCERTAIN)?.to_owned(),
-        captured_at: config.now_string(),
+        captured_at: super::capture_time(ring),
         adopted: false,
         message_id: Some(message.id.clone()),
     });
     save(state, &attempt)?;
-    recover(config, state)?;
-    ring.claim_path(&photo);
+    recover(config, state, ring)?;
     Ok(true)
 }
 
@@ -413,7 +416,7 @@ echo '{"ok":true,"menu_closed":true}'
         assert!(attempt(&config, &driver, 7, 1).is_err());
         fs::remove_dir(root.join("media/captured.jsonl")).unwrap();
         let state = root.join("state");
-        recover(&config, &state).unwrap();
+        recover(&config, &state, &mut FileRing::load(&state)).unwrap();
         assert!(!attempt(&config, &driver, 7, 1).unwrap());
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
         assert!(has_link(root, &photo(7, 1).1.id).unwrap());

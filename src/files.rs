@@ -85,7 +85,7 @@ const MAX_ROW_RELISTS: usize = 2;
 /// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
 pub const DRIVER_NAME: &str = "agent-kakao-driver";
-/// Marks a driver call the relay cut off at its time bound.
+/// The driver or one of its Accessibility calls reached its time bound.
 pub const DRIVER_TIMEOUT: &str = "[TIMEOUT]";
 /// The same binary's earlier name. Still accepted as a
 /// `files.helper` value; a binary of that name is no longer run.
@@ -105,10 +105,8 @@ const PRESS_SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 const HELPER_OUTPUT_LIMITS: OutputLimits = OutputLimits::new(4 * 1024 * 1024, 8192);
 /// Verified size must be within this fraction of the label's byte count.
 const SIZE_TOLERANCE: f64 = 0.05;
-/// Extensions that hint a text is the filename when more than one candidate
-/// remains after `parse_rows` strips the known metadata texts off a file
-/// row. Not a gate: an extensionless or unrecognised-extension name is still
-/// accepted structurally (see `parse_rows`).
+/// A hint for following senders on older rows without a Save button.
+/// On a Save row, position identifies the filename regardless of extension.
 const FILE_EXTENSIONS: &[&str] = &[
     "pdf", "hwpx", "hwp", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "zip", "txt", "csv", "jpeg",
     "jpg", "png", "gif", "mp4", "mp3", "json", "md", "mov", "pages", "key", "7z", "rtf", "tar",
@@ -127,6 +125,8 @@ pub struct RowSnapshot {
     pub texts: Vec<String>,
     /// Whether a `Save` button lives inside this row.
     pub has_save: bool,
+    /// An incomplete or ambiguous row cannot be used for adoption or Save.
+    pub save_error: Option<&'static str>,
     /// Native sender, including an explicit unknown. Absent on older drivers.
     pub native_sender: Option<String>,
 }
@@ -185,12 +185,13 @@ fn is_sender_candidate(text: &str) -> bool {
         && !is_time(trimmed)
         && !crate::kakao::is_unread_count(trimmed)
         && !has_known_extension(trimmed)
+        && !is_expiry_text(trimmed)
 }
 
 /// Only the whole annotation counts. Both label words and date ranges can
 /// appear in a filename, including a filename with no extension.
 pub(crate) fn is_expiry_text(text: &str) -> bool {
-    parse_expiry(text).is_some()
+    expiry_parts(text).is_some()
 }
 
 /// True for a `Size: ...` / `크기: ...` label.
@@ -206,7 +207,7 @@ fn is_size_text(text: &str) -> bool {
 /// `·` bubble separator, empty, a clock time, an unread count shown on its
 /// own (it drains, so as a sender it would flip the capture key), an
 /// expiry label, or a size label.
-fn is_row_noise(text: &str) -> bool {
+pub(crate) fn is_row_noise(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.is_empty()
         || trimmed == "·"
@@ -214,6 +215,7 @@ fn is_row_noise(text: &str) -> bool {
         || crate::kakao::is_unread_count(trimmed)
         || is_expiry_text(trimmed)
         || is_size_text(trimmed)
+        || parse_size(trimmed).is_some()
 }
 
 /// Drop a leading `Size:` / `크기:` label, keeping the value only.
@@ -248,10 +250,8 @@ pub fn parse_size(label: &str) -> Option<u64> {
     Some((number * multiplier).round() as u64)
 }
 
-/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
-/// and `~2026-08-26`: a four-digit first component means year-first,
-/// otherwise the US month/day/year order is assumed.
-pub fn parse_expiry(text: &str) -> Option<Date> {
+// Even an impossible calendar date is still a metadata label.
+fn expiry_parts(text: &str) -> Option<[&str; 3]> {
     let text = text.trim();
     let token = match text
         .strip_prefix("Expiry")
@@ -273,13 +273,16 @@ pub fn parse_expiry(text: &str) -> Option<Date> {
     {
         return None;
     }
-    let parts: Vec<&str> = token
-        .split(['/', '.', '-'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.len() != 3 {
-        return None;
-    }
+    let mut parts = token.split(['/', '.', '-']).filter(|part| !part.is_empty());
+    let date = [parts.next()?, parts.next()?, parts.next()?];
+    parts.next().is_none().then_some(date)
+}
+
+/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
+/// and `~2026-08-26`: a four-digit first component means year-first,
+/// otherwise the US month/day/year order is assumed.
+pub fn parse_expiry(text: &str) -> Option<Date> {
+    let parts = expiry_parts(text)?;
     let mut nums = [0i16; 3];
     for (slot, part) in nums.iter_mut().zip(parts) {
         *slot = part.parse().ok()?;
@@ -294,15 +297,10 @@ pub fn parse_expiry(text: &str) -> Option<Date> {
 
 /// Resolve the file rows of one window snapshot.
 ///
-/// A row that owns a `Save` button is a file row, and its filename is found
-/// structurally rather than by extension: drop every text that is noise
-/// (see `is_row_noise`), then among what remains prefer a text with a known
-/// extension (`FILE_EXTENSIONS`, a hint only); otherwise the last remaining
-/// text is the filename (the observed order is `sender, filename, Expiry,
-/// Size`) and the text right before it, if any, is the sender. A row with
-/// nothing left after filtering yields no file. A row without a `Save`
-/// button never yields a file, but when it carries a recognisable extension
-/// it still moves the carried-forward sender along.
+/// The last non-metadata label on a Save row is the filename. A sender
+/// can have an extension, or even the same name as the file. The driver's
+/// final check uses the same positions (tests/fixtures/save-labels.json).
+/// A row without Save can still update the carried sender on older dumps.
 ///
 /// The native reader resolves the side, sender and clock over the complete
 /// conversation. For older snapshots only adjacent attachments can share a
@@ -330,9 +328,14 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
     let mut out = Vec::new();
     let mut last_sender: Option<String> = None;
     for (position, row) in rows.iter().enumerate() {
+        if row.save_error.is_some() {
+            last_sender = None;
+            continue;
+        }
         if row.has_save
             && position > 0
             && rows[position - 1].has_save
+            && rows[position - 1].save_error.is_none()
             && rows[position - 1].texts == row.texts
         {
             continue;
@@ -356,44 +359,33 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
             }
             continue;
         }
-        let remaining: Vec<&str> = row
-            .texts
-            .iter()
-            .map(String::as_str)
-            .filter(|text| !is_row_noise(text))
-            .collect();
-        let Some(name_pos) = remaining
-            .iter()
-            .position(|text| has_known_extension(text))
-            .or_else(|| remaining.len().checked_sub(1))
-        else {
+        let mut labels = row.texts.iter().rev().filter(|text| !is_row_noise(text));
+        let Some(name) = labels.next() else {
             continue;
         };
-        let sender = remaining[..name_pos]
-            .last()
-            .map(|text| text.trim().to_string());
+        let sender = labels.next().map(|text| text.trim().to_string());
         last_sender = match row.native_sender.as_deref() {
             Some(crate::kakao::UNKNOWN_AUTHOR) => None,
             Some(author) => Some(author.to_owned()),
             None => sender.or(last_sender),
         };
-        let (size_label, size_bytes) = row
+        let mut sizes = row
             .texts
             .iter()
-            .find_map(|text| {
-                parse_size(text).map(|bytes| (strip_size_label(text).to_string(), Some(bytes)))
-            })
-            .unwrap_or_default();
+            .filter(|s| is_size_text(s) || parse_size(s).is_some());
+        let (size_label, size_bytes) = match (sizes.next(), sizes.next()) {
+            (Some(text), None) => parse_size(text)
+                .map(|bytes| (strip_size_label(text).to_string(), Some(bytes)))
+                .unwrap_or_default(),
+            _ => Default::default(),
+        };
         out.push(FileRow {
             index: row.index,
             sender: last_sender.clone(),
             time_raw: nearest_time(&times, position).map(str::to_string),
-            name: remaining[name_pos].trim().to_string(),
-            expiry: row
-                .texts
-                .iter()
-                .filter(|text| text.as_str() != remaining[name_pos])
-                .find_map(|text| parse_expiry(text)),
+            name: name.trim().to_string(),
+            // Complete expiry labels were already excluded from the filename candidates.
+            expiry: row.texts.iter().find_map(|text| parse_expiry(text)),
             size_label,
             size_bytes,
         });
@@ -564,6 +556,32 @@ pub struct PressReply {
     pub confirmed: Option<bool>,
 }
 
+// A manifest write can survive the loss of the following files.json update.
+// Keep the proof separately, under the same writer lock as the append. The
+// local index contains no paths, room titles or raw file metadata.
+const RECEIPTS: &str = "file-receipts.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileReceipt {
+    captured_at: String,
+    identity: String,
+    request: String,
+}
+
+type Receipts = HashMap<String, Vec<FileReceipt>>;
+
+fn load_receipts(dir: &Path) -> Result<Receipts, String> {
+    match crate::atomic_file::open_regular(&dir.join(RECEIPTS)) {
+        Ok(file) => serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| {
+            format!("cannot read {RECEIPTS}: {err}. Restore the file before retrying capture.")
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Receipts::new()),
+        Err(err) => Err(format!(
+            "cannot open {RECEIPTS}: {err}. Restore read access before retrying capture."
+        )),
+    }
+}
+
 /// Per-room rolling ring of captured file keys, the file counterpart of
 /// `poller::DedupeStore`.
 #[derive(Debug, Default)]
@@ -573,6 +591,7 @@ pub struct FileRing {
     pub(crate) read_error: Option<String>,
     /// The active collection's zone, never persisted in the ring.
     pub(crate) timezone: Option<jiff::tz::TimeZone>,
+    receipts: Receipts,
     origins: HashMap<String, String>,
     /// room name -> keys, newest first.
     rings: HashMap<String, VecDeque<String>>,
@@ -664,11 +683,18 @@ impl FileRing {
     /// A missing or successfully backed-up corrupt snapshot starts fresh.
     /// Any other error leaves the ring unavailable for the entire cycle.
     pub fn load(state_dir: &Path) -> Self {
-        let empty = Self {
+        let mut empty = Self {
             seeded: true,
             state_dir: Some(state_dir.to_path_buf()),
             ..Self::default()
         };
+        match load_receipts(state_dir) {
+            Ok(receipts) => empty.receipts = receipts,
+            Err(error) => {
+                empty.read_error = Some(error);
+                return empty;
+            }
+        }
         let file = match crate::atomic_file::load_snapshot::<FileRingFile>(
             state_dir,
             "files.json",
@@ -710,6 +736,7 @@ impl FileRing {
         let mut ring = Self {
             read_error: None,
             timezone: None,
+            receipts: empty.receipts,
             origins: file.origins,
             rings,
             stable,
@@ -722,15 +749,13 @@ impl FileRing {
             dropped: file.dropped,
             state_dir: Some(state_dir.to_path_buf()),
         };
-        // Upgrade path-only claims in place. Keep an inaccessible claim
-        // until its file is readable again, but forget missing/replaced files.
+        // Retain the previous identity as evidence for an older-mtime
+        // replacement. path_claimed excludes only the same occupant.
         ring.claimed_paths
             .retain(|path| match file_identity(Path::new(path)) {
                 Ok(identity) => {
-                    ring.claimed_files
-                        .entry(path.clone())
-                        .or_insert_with(|| identity.clone())
-                        == &identity
+                    ring.claimed_files.entry(path.clone()).or_insert(identity);
+                    true
                 }
                 Err(err) => err.kind() != std::io::ErrorKind::NotFound,
             });
@@ -1201,15 +1226,17 @@ impl FileRing {
 /// The local ring stores an opaque fingerprint only. No file identity
 /// fields are added to the synced manifest.
 fn file_identity(path: &Path) -> std::io::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = path.symlink_metadata()?;
+    Ok(identity_from_stat(&rustix::fs::lstat(path)?))
+}
+
+fn identity_from_stat(meta: &rustix::fs::Stat) -> String {
     let mut hash = Sha256::new();
-    hash.update(meta.dev().to_le_bytes());
-    hash.update(meta.ino().to_le_bytes());
-    hash.update(meta.len().to_le_bytes());
-    hash.update(meta.mtime().to_le_bytes());
-    hash.update(meta.mtime_nsec().to_le_bytes());
-    Ok(format!("{:x}", hash.finalize()))
+    // A remount can change st_dev without changing the file.
+    hash.update(meta.st_ino.to_le_bytes());
+    hash.update(meta.st_size.to_le_bytes());
+    hash.update(meta.st_mtime.to_le_bytes());
+    hash.update(meta.st_mtime_nsec.to_le_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 /// Readers must never quarantine a corrupt snapshot or inspect download
@@ -1441,7 +1468,7 @@ pub fn lock_manifest(sync_root: &Path) -> Result<fs::File, String> {
 /// mid-file; readers must skip any unparseable line. See README.md,
 /// "Manifest (`media/captured.jsonl`)" write guarantees.
 pub fn append_manifest(sync_root: &Path, entry: &Captured) -> Result<(), String> {
-    append_capture(sync_root, entry, false).map(|_| ())
+    append_capture(sync_root, entry, None).map(|_| ())
 }
 
 /// True only when this cycle added a line. Restoring a lost ring update
@@ -1449,70 +1476,131 @@ pub fn append_manifest(sync_root: &Path, entry: &Captured) -> Result<(), String>
 fn append_capture(
     sync_root: &Path,
     entry: &Captured,
-    check_existing: bool,
+    capture: Option<(&mut FileRing, &str)>,
 ) -> Result<bool, String> {
     let _lock = lock_manifest(sync_root)?;
     let path = sync_root.join("media").join("captured.jsonl");
-    // A crash can lose the ring update in either folder layout. Compare
-    // under the append lock, retaining path-based recovery for old lines.
-    if check_existing {
-        use std::io::BufRead;
-        match crate::atomic_file::open_regular(&path) {
-            Ok(file) => {
-                for line in std::io::BufReader::new(file).split(b'\n') {
-                    let line = line.map_err(|err| {
-                        format!("cannot check prior capture: {err}; check bus access")
-                    })?;
-                    let Ok(old) = serde_json::from_slice::<Captured>(&line) else {
-                        continue;
-                    };
-                    if old.schema != MANIFEST_SCHEMA {
-                        continue;
-                    }
-                    if old.saved_path == entry.saved_path
-                        && (old.chat == entry.chat
-                            || (!entry.room_slug.is_empty() && old.room_slug == entry.room_slug))
-                    {
-                        // New entries retain sub-second precision. Legacy entries
-                        // could have been written at any point in that second.
-                        if let (Some(when), Ok(modified)) = (
-                            state::parse_rfc3339(&old.captured_at)
-                                .and_then(|at| SystemTime::try_from(at).ok()),
-                            fs::metadata(&entry.saved_path).and_then(|m| m.modified()),
-                        ) {
-                            let precision = if old.captured_at.contains('.') {
-                                Duration::ZERO
-                            } else {
-                                Duration::from_secs(1)
-                            };
-                            if modified > when + precision {
-                                continue;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-            Err(err) => {
-                return Err(format!(
-                    "cannot check prior capture: {err}; check bus access"
-                ))
-            }
-        }
-    }
     let mut line = serde_json::to_string(entry)
         .map_err(|err| format!("cannot serialize manifest entry: {err}"))?;
     line.push('\n');
-    let mut file = fs::OpenOptions::new()
-        .mode(0o600)
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .map(|_| true)
-        .map_err(|err| format!("cannot append to {}: {err}", path.display()))
+    let write = || {
+        let mut file = fs::OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+        file.write_all(line.as_bytes())
+            .map_err(|err| format!("cannot append to {}: {err}", path.display()))
+    };
+    let Some((ring, key)) = capture else {
+        return write().map(|()| true);
+    };
+    let saved = Path::new(&entry.saved_path);
+    let identity = file_identity(saved).map_err(|err| {
+        format!("cannot identify downloaded file: {err}. Check the download and retry.")
+    })?;
+    let slot = format!("{:x}", Sha256::digest(entry.saved_path.as_bytes()));
+    let request = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let (last, reused) = latest_capture(&path, &entry.saved_path)?;
+    let receipts = ring.receipts.entry(slot).or_default();
+    // Keep the last committed receipt until its successor actually appears
+    // in the manifest. An interrupted append cannot authorize settlement.
+    receipts.retain(|r| {
+        last.as_ref()
+            .is_some_and(|old| old.captured_at == r.captured_at)
+    });
+    let mut added = true;
+    if let Some(old) = last {
+        let unclear = "cannot distinguish a replacement from a retry. Check the saved file and capture manifest before retrying.";
+        if let Some(receipt) = receipts.last() {
+            if receipt.identity == identity {
+                if receipt.request != request
+                    || (old.chat != entry.chat
+                        && (entry.room_slug.is_empty() || old.room_slug != entry.room_slug))
+                {
+                    return Err(unclear.into());
+                }
+                added = false;
+            }
+        } else {
+            // Legacy lines have no receipt. A known different claim or a
+            // file strictly newer than the old line proves a replacement.
+            let changed = ring
+                .claimed_files
+                .get(&entry.saved_path)
+                .is_some_and(|old| *old != identity);
+            let newer = state::parse_rfc3339(&old.captured_at)
+                .and_then(|at| SystemTime::try_from(at).ok())
+                .is_some_and(|when| {
+                    let precision = if old.captured_at.contains('.') {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    saved
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|mtime| mtime > when + precision)
+                });
+            // With several lines an old claim may refer to an earlier
+            // occupant. Without its receipt it cannot identify the last one.
+            if !newer && (!changed || reused) {
+                return Err(unclear.into());
+            }
+        }
+        if added && old.captured_at == entry.captured_at {
+            return Err(unclear.into());
+        }
+    }
+    if added {
+        receipts.push(FileReceipt {
+            captured_at: entry.captured_at.clone(),
+            identity: identity.clone(),
+            request,
+        });
+        if let Some(dir) = &ring.state_dir {
+            let bytes = serde_json::to_vec(&ring.receipts).map_err(|err| err.to_string())?;
+            crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(
+                |err| {
+                    format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
+                },
+            )?;
+        }
+        write()?;
+    }
+    // Claim the identity checked for this append, even if the path has
+    // already been reused by the time the ring is persisted.
+    ring.claimed_paths.insert(entry.saved_path.clone());
+    ring.claimed_files
+        .insert(entry.saved_path.clone(), identity);
+    Ok(added)
+}
+
+fn latest_capture(path: &Path, saved_path: &str) -> Result<(Option<Captured>, bool), String> {
+    use std::io::BufRead;
+    let file = match crate::atomic_file::open_regular(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, false)),
+        Err(err) => {
+            return Err(format!(
+                "cannot check prior capture: {err}. Check bus access."
+            ))
+        }
+    };
+    let mut last = None;
+    let mut reused = false;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let line =
+            line.map_err(|err| format!("cannot check prior capture: {err}. Check bus access."))?;
+        if let Ok(old) = serde_json::from_slice::<Captured>(&line) {
+            if old.schema == MANIFEST_SCHEMA && old.saved_path == saved_path {
+                reused = last.is_some();
+                last = Some(old);
+            }
+        }
+    }
+    Ok((last, reused))
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,6 +2124,7 @@ fn parse_row_lines(raw: &str) -> Vec<RowSnapshot> {
             Some(RowSnapshot {
                 index,
                 native_sender: None,
+                save_error: None,
                 texts: texts
                     .split('\u{1f}')
                     .map(str::trim)
@@ -2097,8 +2186,8 @@ pub struct AxHelperUi {
     pub accept_nonfriend_warning: bool,
 }
 
-/// One driver row. Only the diagnostic reads button labels. Presses
-/// still depend on the driver's exact Save match.
+/// Older drivers omit completeness. An exact Save is still checked
+/// by the driver at press time.
 #[derive(Deserialize)]
 struct HelperRow {
     #[serde(default)]
@@ -2108,6 +2197,8 @@ struct HelperRow {
     texts: Vec<String>,
     #[serde(default)]
     has_save: bool,
+    #[serde(default)]
+    complete: Option<bool>,
     #[serde(default)]
     items: Option<Vec<crate::native::DumpItem>>,
     #[serde(default)]
@@ -2169,6 +2260,24 @@ fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowS
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
                 .collect();
+            let saves = row
+                .buttons
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|button| button.as_str() == Some("Save"))
+                .count();
+            let save_error = if saves > 1 {
+                Some("multiple Save buttons")
+            } else if row.complete == Some(false) || (saves == 1 && !row.has_save) {
+                // Before the separate flag, an incomplete read reported
+                // has_save=false even if the list contained an exact Save.
+                Some("incomplete row")
+            } else if row.has_save && texts.iter().all(|text| is_row_noise(text)) {
+                Some("missing filename")
+            } else {
+                None
+            };
             if !row.has_save && attachment_metadata(&texts) {
                 for button in row.buttons.as_array().into_iter().flatten() {
                     labels.insert(match button.as_str() {
@@ -2199,6 +2308,7 @@ fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowS
                 }),
                 texts,
                 has_save: row.has_save,
+                save_error,
             }
         })
         .collect()
@@ -2230,7 +2340,7 @@ pub(crate) fn run_driver(
     run_driver_with_input(binary, args, None, timeout)
 }
 
-/// `run_driver` with `input` on the driver's stdin (`send`'s text).
+/// `run_driver` with text for `send` or a file target for `press-save` on stdin.
 pub(crate) fn run_driver_with_input(
     binary: &Path,
     args: &[&str],
@@ -2360,7 +2470,7 @@ pub enum FileUiBackend {
 /// where `deploy/setup.sh` and the helper's `build.sh` put it), then the
 /// install directory.
 fn driver_dirs() -> Vec<PathBuf> {
-    std::env::current_exe()
+    crate::cli_path::relay_executable()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .into_iter()
@@ -2662,26 +2772,34 @@ pub fn capture_room(
         };
         *cause = Some(err.clone());
     }
-    let mut scroll_refused = false;
-    if let Err(err) = ui.scroll_to_bottom(room) {
-        report.scroll_failed = true;
-        // A driver refusal is final for the room: no listing, no press,
-        // and no close unless it is about a dialog elsewhere.
-        scroll_refused = err.contains("[REFUSED]");
-        if err.contains(DIALOG_OPEN) {
-            report.dialog_refusals += 1;
-        } else {
-            report.keep_windows = scroll_refused;
-        }
-        report
-            .errors
-            .push(format!("scroll {room} to bottom: {err}"));
-    }
     match cfg.download_dir_path() {
         None => report
             .errors
             .push(format!("files.download_dir is not set; {room} skipped")),
         Some(download_dir) => {
+            // The folder may have become inaccessible since cycle preflight.
+            // Reopen it before scrolling without scanning every entry again.
+            if let Err(err) = fs::read_dir(&download_dir) {
+                let error = download_error(&download_dir, err);
+                report.deferred = Some(error.clone());
+                report.errors.push(error);
+                return counts.finish(report);
+            }
+            let mut scroll_refused = false;
+            if let Err(err) = ui.scroll_to_bottom(room) {
+                report.scroll_failed = true;
+                // A driver refusal is final for the room: no listing, no press,
+                // and no close unless it is about a dialog elsewhere.
+                scroll_refused = err.contains("[REFUSED]");
+                if err.contains(DIALOG_OPEN) {
+                    report.dialog_refusals += 1;
+                } else {
+                    report.keep_windows = scroll_refused;
+                }
+                report
+                    .errors
+                    .push(format!("scroll {room} to bottom: {err}"));
+            }
             let downloads = Downloads {
                 root: &download_dir,
                 room_folders: cfg.room_folders,
@@ -2697,6 +2815,8 @@ pub fn capture_room(
             // here cannot double up with an adoption above.
             let mut claimed: HashSet<PathBuf> = ring.claimed_paths_seed();
             let mut relists = 0;
+            // The occurrence key already includes the expected name and size.
+            let mut refused_at = HashMap::new();
             let mut remaining: Option<HashSet<String>> = None;
             'pass: loop {
                 if scroll_refused {
@@ -2719,6 +2839,18 @@ pub fn capture_room(
                         break 'pass;
                     }
                 };
+                for row in &rows {
+                    if let Some(reason) = row.save_error {
+                        let error = format!(
+                            "{room}: row {} skipped ({reason}). Check the file in the room and collect again",
+                            row.index
+                        );
+                        if !report.errors.contains(&error) {
+                            report.skipped += 1;
+                            report.errors.push(error);
+                        }
+                    }
+                }
                 let files = counts.listed_files(&rows);
                 if seed.is_err() {
                     return counts.finish(report);
@@ -2744,6 +2876,23 @@ pub fn capture_room(
                             counts.too_big += 1;
                         }
                         report.skipped += 1;
+                        continue;
+                    }
+                    // No input occurred. These files do not consume a Save
+                    // slot and cannot be adopted on a partial match.
+                    let problem = if file.size_bytes.is_none() {
+                        Some("no single readable file size")
+                    } else if refused_at.get(&key) == Some(&file.index) {
+                        Some("the driver refused this unchanged row")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = problem {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{room}: {:?} skipped ({reason}). Check the file in the room and collect again",
+                            file.name
+                        ));
                         continue;
                     }
                     // A parked press is still a press: it counts against the
@@ -2823,11 +2972,20 @@ pub fn capture_room(
                                 Ok(pressed) => (pressed, false),
                                 Err(err) if err == SAVE_ROW_CHANGED => {
                                     if relists == MAX_ROW_RELISTS {
+                                        if refused_at.contains_key(&key) {
+                                            report.errors.push(format!(
+                                                "{room}: file rows kept changing after {relists} refreshes. Wait for the transcript to settle and collect again"
+                                            ));
+                                            break 'pass;
+                                        }
+                                        report.skipped += 1;
                                         report.errors.push(format!(
-                                            "{room}: file rows kept changing after {relists} refreshes. Wait for the transcript to settle and collect again"
+                                            "{room}: {:?} refused after the refresh limit. Collect again when the transcript is stable",
+                                            file.name
                                         ));
-                                        break 'pass;
+                                        continue;
                                     }
+                                    refused_at.insert(key.clone(), file.index);
                                     relists += 1;
                                     report.notes.push(format!(
                                         "{room}: file row changed before Save. Refreshing the list ({relists}/{MAX_ROW_RELISTS})"
@@ -3034,10 +3192,9 @@ pub fn capture_room(
                     // Record only once the manifest line is durably written:
                     // a key marked captured with no manifest line would be
                     // lost for good, since the ring never offers it again.
-                    match append_capture(sync_root, &entry, true) {
+                    match append_capture(sync_root, &entry, Some((ring, &key))) {
                         Ok(added) => {
                             ring.settle(room, &key, stable.as_deref());
-                            ring.claim_path(&saved);
                             report.captured += u32::from(added);
                             if let Err(err) = ring.persist() {
                                 report
@@ -3216,6 +3373,8 @@ fn reconcile_room(
             for dir in std::iter::once(downloads.root).chain(folder.as_deref()) {
                 let scope = (dir != downloads.root).then_some(entry.slug.as_str());
                 let best = |name: &str, size, modified| {
+                    // A changed identity proves path reuse. A file modified
+                    // before this Save could still belong to another message.
                     modified >= cutoff
                         && pending_owner(ring, scope, name, size, modified)
                             == Some((room, entry.key.as_str()))
@@ -3278,10 +3437,9 @@ fn reconcile_room(
             };
             // Same order as capture_room: the manifest line first, the ring
             // only once it is durably written.
-            match append_capture(sync_root, &captured, true) {
+            match append_capture(sync_root, &captured, Some((ring, &entry.key))) {
                 Ok(added) => {
                     ring.settle(room, &entry.key, None);
-                    ring.claim_path(&saved);
                     report.promoted += u32::from(added);
                     if let Err(err) = ring.persist() {
                         report
@@ -3361,6 +3519,9 @@ pub(crate) mod tests {
         let root = tmp.path().to_path_buf();
         let manifest = root.join("media/captured.jsonl");
         let lock = lock_manifest(&root).unwrap();
+        let mut ring = FileRing::load(&root);
+        let saved = root.join("a.png");
+        fs::write(&saved, [0; 1024]).unwrap();
         let entry = Captured {
             schema: MANIFEST_SCHEMA.to_string(),
             chat: "room".into(),
@@ -3371,14 +3532,14 @@ pub(crate) mod tests {
             size_bytes: Some(1024),
             expiry: None,
             time_raw: None,
-            saved_path: "/x/a.png".into(),
-            captured_at: "2026-10-03 10:00:00".into(),
+            saved_path: saved.display().to_string(),
+            captured_at: capture_time(&ring),
             adopted: false,
             message_id: None,
         };
         let writer = std::thread::spawn({
             let root = root.clone();
-            move || append_manifest(&root, &entry)
+            move || append_capture(&root, &entry, Some((&mut ring, "key")))
         });
         std::thread::sleep(Duration::from_millis(150));
         assert!(!writer.is_finished(), "append must wait for the lock");
@@ -3389,7 +3550,8 @@ pub(crate) mod tests {
         assert_eq!(line.lines().count(), 1);
         let mut renamed: Captured = serde_json::from_str(&line).unwrap();
         renamed.chat = "Renamed".into();
-        assert!(!append_capture(&root, &renamed, true).unwrap());
+        let mut ring = FileRing::load(&root);
+        assert!(!append_capture(&root, &renamed, Some((&mut ring, "key"))).unwrap());
         assert_eq!(fs::read_to_string(&manifest).unwrap(), line);
     }
 
@@ -3397,6 +3559,7 @@ pub(crate) mod tests {
         RowSnapshot {
             index,
             native_sender: None,
+            save_error: None,
             texts: texts.iter().map(|t| (*t).to_string()).collect(),
             has_save,
         }
@@ -3617,6 +3780,68 @@ pub(crate) mod tests {
             row(2, true, &["second.pdf"]),
         ]);
         assert_eq!(older[1].sender, None);
+    }
+
+    #[test]
+    fn an_extensionless_filename_can_equal_a_separate_sender_label() {
+        let save = |index: usize, texts: &[&str]| {
+            let mut items: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    serde_json::json!({
+                        "role": "AXStaticText", "value": text,
+                        "frame": {"x": 70, "y": 120, "w": 140, "h": 32}
+                    })
+                })
+                .collect();
+            items.push(serde_json::json!({"role": "AXButton", "title": "Save"}));
+            serde_json::json!({
+                "index": index, "message_index": index, "has_save": true,
+                "transcript": {"x": 0, "y": 0, "w": 600, "h": 700},
+                "texts": texts, "items": items
+            })
+            .to_string()
+        };
+        let raw = [
+            save(0, &["Brook", "first.pdf"]),
+            save(1, &["Reed", "Reed"]),
+            save(2, &["Sprout"]),
+        ]
+        .join("\n");
+        let files = parse_rows(&parse_helper_rows(&raw, &mut BTreeSet::new()));
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].sender.as_deref(), Some("Brook"));
+        assert_eq!(files[1].name, "Reed");
+        assert_eq!(files[1].sender.as_deref(), Some("Reed"));
+        assert_eq!(files[2].name, "Sprout");
+        assert_eq!(files[2].sender.as_deref(), Some("Reed"));
+    }
+
+    #[test]
+    fn parse_rows_excludes_invalid_expiry_labels_from_names_and_senders() {
+        for label in ["Expiry : ~13/40/2026", "만료 : ~2026.2.30", "~2032.06.31"] {
+            let files = parse_rows(&[
+                row(0, true, &[label, "Size: 1KB"]),
+                row(1, true, &["Orchard", "notes", label, "Size: 1KB"]),
+                row(2, true, &[label, "draft.pdf"]),
+                row(3, false, &[label, "previous.pdf"]),
+                row(4, true, &["next.pdf"]),
+            ]);
+            assert_eq!(files.len(), 3);
+            assert_eq!(files[0].name, "notes");
+            assert_eq!(files[0].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[1].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[2].sender, None);
+            assert!(files.iter().all(|file| file.expiry.is_none()));
+        }
+        for name in [
+            "Expiry notes",
+            "만료 예정",
+            "~2032.06.31 draft",
+            "~2032.06.31.pdf",
+        ] {
+            assert!(!is_expiry_text(name));
+        }
     }
 
     #[test]
@@ -3847,6 +4072,29 @@ pub(crate) mod tests {
         assert_eq!(parsed[0].size_bytes, Some(12288));
         assert_eq!(parsed[1].sender.as_deref(), Some("최라온"));
         assert_eq!(parsed[1].name, "report.pages");
+    }
+
+    #[test]
+    fn save_labels_match_the_driver() {
+        let examples: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/save-labels.json")).unwrap();
+        let mut mismatches = Vec::new();
+        for example in examples {
+            let texts: Vec<_> = example["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap())
+                .collect();
+            let files = parse_rows(&[row(0, true, &texts)]);
+            if files.len() != 1
+                || files[0].name != example["name"]
+                || files[0].size_label != example["size"]
+            {
+                mismatches.push(example["label"].clone());
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     #[test]
@@ -4190,9 +4438,14 @@ pub(crate) mod tests {
                 fs::hard_link(&target, &source).unwrap();
             }
             let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])]);
-            // The second invocation loses just the ring update after append.
+            // Lose only the ring update after the append, preserving the
+            // private receipt just as a restart after the append would.
+            let state = TempDir::new().unwrap();
             for expected in [1, 0] {
-                let mut ring = FileRing::default();
+                if expected == 0 {
+                    fs::remove_file(state.path().join("files.json")).unwrap();
+                }
+                let mut ring = FileRing::load(state.path());
                 let report = capture_room(
                     &ui,
                     &mut ring,
@@ -4863,6 +5116,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn childless_final_row_leaves_the_file_pass_complete() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let rows = parse_helper_rows(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":true}
+{"index":1,"texts":["sprout.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":true}
+{"index":2,"texts":[],"buttons":[],"has_save":false,"complete":true}"#,
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(rows.len(), 3);
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "leaf.pdf", 4)
+            .with_save(1, "sprout.pdf", 4);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::default(),
+            &files_config(downloads.path()),
+            "Garden",
+            "garden",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(report.captured, 2);
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0", "save:1"]);
+    }
+
+    #[test]
     fn moving_window_does_not_repress_a_saved_occurrence() {
         let downloads = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
@@ -5124,7 +5409,44 @@ pub(crate) mod tests {
             "{:?}",
             report.errors
         );
-        assert!(!ui.calls().contains(&"close".to_string()));
+        assert!(ui.calls().is_empty());
+    }
+
+    #[test]
+    fn unavailable_file_storage_stops_before_any_file_ui_call() {
+        let temp = TempDir::new().unwrap();
+        let downloads = temp.path().join("downloads");
+        let ui = FakeUi::new(&downloads, vec![verified_rows()[0].clone()]);
+        for cause in ["download folder", RECEIPTS, "files.json"] {
+            if cause != "download folder" {
+                fs::create_dir_all(&downloads).unwrap();
+                fs::create_dir(temp.path().join(cause)).unwrap();
+            }
+            let mut ring = FileRing::load(temp.path());
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &files_config(&downloads),
+                "Garden",
+                "garden",
+                temp.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(
+                report
+                    .deferred
+                    .as_deref()
+                    .is_some_and(|e| e.contains(cause)),
+                "{report:?}"
+            );
+            assert!(ui.calls().is_empty(), "{cause}");
+            if cause != "download folder" {
+                fs::remove_dir(temp.path().join(cause)).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -5978,6 +6300,8 @@ pub(crate) mod tests {
             reloaded.pending_for("방")[0].awaiting.as_deref(),
             Some(AWAITING_PRESS_UNKNOWN)
         );
+        assert!(reloaded.receipts.is_empty());
+        assert!(reloaded.claimed_paths.is_empty() && reloaded.claimed_files.is_empty());
         assert!(
             reloaded.has_awaiting(),
             "next-room guard must keep stray windows"
@@ -6447,20 +6771,11 @@ pub(crate) mod tests {
             None,
         );
 
-        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
-        assert!(
-            ui.calls().iter().any(|call| call == "save:0"),
-            "{:?}",
-            ui.calls()
-        );
-        assert!(
-            !report.notes.iter().any(|note| note.contains("adopted")),
-            "{:?}",
-            report.notes
-        );
-        let lines = manifest_lines(sync.path());
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("보고서 (1).hwp"), "{lines:?}");
+        assert_eq!((report.captured, report.failed, report.pending), (0, 0, 0));
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert!(report.errors.iter().any(|e| e.contains("file size")));
+        assert!(ring.claimed_paths.is_empty() && ring.receipts.is_empty());
+        assert!(manifest_lines(sync.path()).is_empty());
     }
 
     #[test]
@@ -6551,6 +6866,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_claim_survives_a_changed_device_number() {
+        let state = TempDir::new().unwrap();
+        let path = state.path().join("orchard.pdf");
+        fs::write(&path, b"fixture").unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.claim_path(&path);
+        // Simulate the previous mount without changing the actual filesystem.
+        let mut previous = rustix::fs::lstat(&path).unwrap();
+        previous.st_dev = previous.st_dev.wrapping_add(1);
+        ring.claimed_files
+            .insert(path.display().to_string(), identity_from_stat(&previous));
+        ring.persist().unwrap();
+
+        let loaded = FileRing::load(state.path());
+        assert!(loaded.path_claimed(&path));
+        assert!(loaded.claimed_paths_seed().contains(&path));
+        fs::write(&path, b"larger replacement").unwrap();
+        assert!(!loaded.path_claimed(&path));
+    }
+
+    #[test]
     fn moving_a_claimed_file_allows_a_late_replacement_but_never_an_unchanged_file() {
         let downloads = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
@@ -6611,6 +6947,174 @@ pub(crate) mod tests {
         let report = reconcile_pending(&mut ring, dir.path(), sync.path(), today());
         assert_eq!(report.promoted, 1, "{:?}", report.errors);
         assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    fn older_replacement(path: &Path) {
+        fs::rename(path, path.with_extension("moved")).unwrap();
+        fs::write(path, [1; 1024]).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    #[test]
+    fn adoption_records_a_replacement_with_an_older_mtime() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        fs::write(&path, [0; 1024]).unwrap();
+        let adopt = |sender: &str| {
+            let ui = FakeUi::new(
+                downloads.path(),
+                vec![row(0, true, &[sender, "garden.pdf", "Size: 1KB"])],
+            );
+            let report = capture_room(
+                &ui,
+                &mut FileRing::load(state.path()),
+                &files_config(downloads.path()),
+                "Garden",
+                "garden",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+            assert_eq!(report.captured, 1, "{:?}", report.errors);
+        };
+        adopt("Brook");
+        older_replacement(&path);
+        adopt("Reed");
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["sender"], "Reed");
+        assert_eq!(lines[1]["adopted"], true);
+    }
+
+    #[test]
+    fn reconcile_records_an_older_replacement_once_even_after_losing_the_ring_update() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        fs::write(&path, [0; 1024]).unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.add_pending(
+            "Garden",
+            pending_entry("first", "garden.pdf", 1024, &pressed),
+        );
+        assert_eq!(run(&mut ring).promoted, 1);
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+        let snapshot = state.path().join("files.json");
+        let before = fs::read(&snapshot).unwrap();
+        older_replacement(&path);
+        let report = run(&mut FileRing::load(state.path()));
+        assert_eq!(report.promoted, 1, "{:?}", report.errors);
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 2);
+        let receipts = state.path().join(RECEIPTS);
+        assert!(!sync.path().join(RECEIPTS).exists());
+        assert!(!fs::read_to_string(&receipts)
+            .unwrap()
+            .contains("garden.pdf"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(receipts.metadata().unwrap().permissions().mode() & 0o077, 0);
+
+        // The append survived but the ring still claims the first occupant.
+        fs::write(&snapshot, &before).unwrap();
+        let mut restarted = FileRing::load(state.path());
+        let retry = run(&mut restarted);
+        assert_eq!((retry.promoted, retry.still_pending), (0, 0));
+        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
+        assert!(restarted.pending_for("Garden").is_empty());
+        assert!(restarted.path_claimed(&path));
+        assert_eq!(manifest_lines(sync.path()), lines);
+
+        // With both the new claim and its receipt gone, the first claim
+        // alone cannot prove which file the second line recorded.
+        fs::write(&snapshot, before).unwrap();
+        fs::remove_file(receipts).unwrap();
+        let uncertain = run(&mut FileRing::load(state.path()));
+        assert_eq!((uncertain.promoted, uncertain.still_pending), (0, 1));
+        assert!(!uncertain.errors.is_empty());
+        assert_eq!(manifest_lines(sync.path()), lines);
+    }
+
+    #[test]
+    fn a_failed_receipt_write_leaves_no_line_and_retries_without_a_press() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+        let saved = downloads.path().join("garden.pdf");
+        fs::write(&saved, [0; 1024]).unwrap();
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        let receipts = state.path().join(RECEIPTS);
+        fs::create_dir(&receipts).unwrap();
+        let blocked = run(&mut ring);
+        assert_eq!((blocked.promoted, blocked.still_pending), (0, 1));
+        assert!(blocked.errors.iter().any(|err| err.contains(RECEIPTS)));
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert!(!ring.path_claimed(&saved));
+        assert!(FileRing::load(state.path()).read_error.is_some());
+
+        fs::remove_dir(&receipts).unwrap();
+        assert_eq!(run(&mut FileRing::load(state.path())).promoted, 1);
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        fs::write(&receipts, "{").unwrap();
+        assert!(FileRing::load(state.path()).read_error.is_some());
+        assert_eq!(fs::read(&receipts).unwrap(), b"{");
+    }
+
+    #[test]
+    fn ambiguous_manifest_match_keeps_the_request_open() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
+        fs::write(&path, [0; 1024]).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let mut ring = FileRing::load(state.path());
+        let line = serde_json::json!({
+            "schema": MANIFEST_SCHEMA, "chat": "Garden", "room_slug": "bang",
+            "name": "garden.pdf", "size_label": "1KB", "saved_path": path,
+            "captured_at": capture_time(&ring),
+        });
+        append_manifest(sync.path(), &serde_json::from_value(line).unwrap()).unwrap();
+        ring.add_pending(
+            "Garden",
+            pending_entry("unknown", "garden.pdf", 1024, &pressed),
+        );
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!((report.promoted, report.still_pending), (0, 1));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("cannot distinguish")));
+        assert_eq!(ring.pending_for("Garden").len(), 1);
+        assert!(!ring.path_claimed(&path));
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
     }
 
     #[test]
@@ -6736,11 +7240,12 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_local_string();
+        // Keep the press clear of the filesystem's mtime rounding boundary.
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().seconds(2)));
         // The pending entry's name is NFC, as read from the accessibility
         // tree; the file KakaoTalk actually wrote to disk is NFD, as macOS
         // stores Korean filenames.
-        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &pressed));
         let nfd_name: String = "보고서.hwp".nfd().collect();
         fs::write(downloads.path().join(&nfd_name), vec![b'x'; 1024]).unwrap();
 
@@ -6948,6 +7453,45 @@ pub(crate) mod tests {
         fs::write(&suffix, [1; 1024]).unwrap();
         assert_eq!(run(&mut ring).promoted, 1);
         assert!(ring.path_claimed(&suffix) && !ring.path_claimed(&exact));
+    }
+
+    #[test]
+    fn a_replacement_at_a_claimed_path_must_reach_the_pending_press_time() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        fs::write(&path, [0; 1024]).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        ring.claim_path(&path);
+        assert!(ring.path_claimed(&path));
+        let pressed = now_local_string();
+        let cutoff = SystemTime::try_from(state::parse_rfc3339(&pressed).unwrap()).unwrap();
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+
+        older_replacement(&path);
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(cutoff - Duration::from_secs(1)).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        let before = run(&mut ring);
+        assert_eq!((before.promoted, before.still_pending), (0, 1));
+        assert_eq!(ring.pending_for("Garden")[0].key, "next");
+        assert!(!ring.path_claimed(&path));
+        assert!(manifest_lines(sync.path()).is_empty());
+
+        file.set_modified(cutoff).unwrap();
+        let at_press = run(&mut ring);
+        assert_eq!((at_press.promoted, at_press.still_pending), (1, 0));
+        assert!(ring.pending_for("Garden").is_empty());
+        assert!(ring.path_claimed(&path));
+        assert_eq!(run(&mut FileRing::load(state_dir.path())).promoted, 0);
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
     }
 
     #[test]
@@ -7455,6 +7999,123 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn check_unusable_row(first: &str, problem: &str, refused: bool) {
+        let temp = TempDir::new().unwrap();
+        let downloads = temp.path().join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        fs::write(temp.path().join("first"), format!("{first}\n")).unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "row-driver",
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  scroll-bottom) echo '{"ok":true}' ;;
+  rows)
+    echo list >> lists
+    cat first
+    echo '{"index":1,"texts":["next.pdf","Size: 4 B"],"has_save":true}' ;;
+  press-save)
+    cat >/dev/null
+    echo "$3" >> requests
+    if test "$3" = v2:0; then
+      echo '{"error":"[SAVE_ROW_CHANGED] file row no longer matches"}'
+      exit 1
+    fi
+    printf data > downloads/next.pdf
+    echo '{"ok":true}' ;;
+esac
+"#,
+        );
+        let ui = AxHelperUi {
+            binary,
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+        let mut cfg = files_config(&downloads);
+        cfg.per_cycle_limit = 1;
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(temp.path()),
+            &cfg,
+            "Garden",
+            "garden",
+            temp.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!((report.captured, report.pending), (1, 0), "{report:?}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(problem)),
+            "{report:?}"
+        );
+        let requests = fs::read_to_string(temp.path().join("requests")).unwrap();
+        let lists = fs::read_to_string(temp.path().join("lists")).unwrap();
+        assert_eq!(requests, if refused { "v2:0\nv2:1\n" } else { "v2:1\n" });
+        assert_eq!(lists.lines().count(), if refused { 2 } else { 1 });
+        let ring = FileRing::load(temp.path());
+        assert!(ring.pending_for("Garden").is_empty() && ring.pending_aliases.is_empty());
+        assert_eq!(ring.ring_len("Garden"), 1);
+        assert_eq!((ring.receipts.len(), ring.claimed_paths.len()), (1, 1));
+        let lines = manifest_lines(temp.path());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("next.pdf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_save_row_is_reported_and_other_files_continue() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":false}"#,
+            "incomplete",
+            false,
+        );
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":false,"complete":false}"#,
+            "incomplete",
+            false,
+        );
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":false}"#,
+            "incomplete",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiple_save_buttons_are_reported_without_pressing_either() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save","Save"],"has_save":true}"#,
+            "multiple Save",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_size_does_not_stop_the_next_file() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: ?"],"has_save":true}"#,
+            "size",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_refused_row_does_not_stop_the_next_file() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"has_save":true}"#,
+            "unchanged",
+            true,
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn save_rechecks_the_file_and_reloads_only_the_original_targets() {
         for moving in [false, true] {
@@ -7473,7 +8134,9 @@ case "$1" in
   scroll-bottom) echo '{"ok":true}' ;;
   rows)
     echo list >> lists
-    if test -e shifted; then
+    if test -e moving && test -e shifted-again; then
+      echo '{"index":2,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
+    elif test -e shifted; then
       echo '{"index":0,"texts":["other.pdf","Size: 4 B"],"has_save":true}'
       echo '{"index":1,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
     else
@@ -7481,6 +8144,7 @@ case "$1" in
     fi ;;
   press-save)
     cat > expected
+    if test -e shifted; then touch shifted-again; fi
     touch shifted
     if test "$3" = v2:0 || test -e moving; then
       echo '{"error":"[SAVE_ROW_CHANGED] file row no longer matches"}'
@@ -7497,9 +8161,12 @@ esac
                 snapshot_dir: None,
                 accept_nonfriend_warning: false,
             };
+            let state_dir = temp.path().join("state");
+            fs::create_dir(&state_dir).unwrap();
+            let mut ring = FileRing::load(&state_dir);
             let report = capture_room(
                 &ui,
-                &mut FileRing::default(),
+                &mut ring,
                 &files_config(&downloads),
                 "Garden",
                 "garden",
@@ -7520,6 +8187,16 @@ esac
             if moving {
                 assert_eq!(lists.lines().count(), 3);
                 assert!(!presses.exists());
+                assert!(!state_dir.join(RECEIPTS).exists());
+                assert!(manifest_lines(temp.path()).is_empty());
+                for current in [&ring, &FileRing::load(&state_dir)] {
+                    assert!(current.read_error.is_none());
+                    assert!(current.pending_for("Garden").is_empty());
+                    assert!(current.pending_aliases.is_empty());
+                    assert!(current.receipts.is_empty());
+                    assert!(current.claimed_paths.is_empty() && current.claimed_files.is_empty());
+                    assert_eq!(current.ring_len("Garden"), 0);
+                }
                 assert_eq!(report.captured, 0);
                 assert!(report
                     .errors
@@ -7592,12 +8269,14 @@ esac
                 RowSnapshot {
                     index: 0,
                     native_sender: None,
+                    save_error: None,
                     texts: vec!["박다온".to_string(), "보고서.hwp".to_string()],
                     has_save: true,
                 },
                 RowSnapshot {
                     index: 1,
                     native_sender: None,
+                    save_error: None,
                     texts: vec!["3:13 PM".to_string()],
                     has_save: false,
                 },

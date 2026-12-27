@@ -26,6 +26,8 @@ pub const DEFAULT_FILES_MAX_PAGES: u32 = 5;
 pub const DEFAULT_FILES_HELPER: &str = "auto";
 pub const DEFAULT_FILES_ROOM_TIME_BUDGET_SECS: u64 = 120;
 
+pub(crate) const CONFIG_CHANGED: &str = "Config changed on disk. Reload the relay";
+
 /// The one log line for a config that still has the removed `kmsg:` block:
 /// `self_chat` is migrated, every other `kmsg.*` key is ignored.
 const KMSG_NOTE: &str = "config: the kmsg: section was removed; kmsg.self_chat was migrated to kakao.self_chat, every other kmsg.* key is ignored";
@@ -471,7 +473,7 @@ impl Config {
         if serde_yaml::to_value(&disk).map_err(|e| e.to_string())?
             != serde_yaml::to_value(self).map_err(|e| e.to_string())?
         {
-            return Err("Config changed on disk. Reload the relay".into());
+            return Err(CONFIG_CHANGED.into());
         }
         Ok(())
     }
