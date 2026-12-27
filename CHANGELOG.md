@@ -3,7 +3,7 @@
 ## 0.3.0 (unreleased)
 
 - Read full English and Korean dates from centred separator buttons so messages after a day change no longer inherit the previous day's date or time. Full-width markers leave message runs intact.
-- Setup and the relay now use the driver's regular chat list check. On a two-button header, select Chats manually if OpenChat is active. An uncertain selection blocks room access. A successful `tab` command returns only `chats`, `open_chat`, `other` or `unknown` in the `tab` field. Collection retries failed inspections without pressing the tab again. Update the relay and driver together.
+- Setup and the relay now use the driver's regular chat list check. On a two-button header, select Chats manually if OpenChat is active. An uncertain selection blocks room access. A successful `tab` command returns only `chats`, `open_chat`, `other` or `unknown` in the `tab` field. Collection retries failed inspections without pressing the tab again. For each of the six tab errors, the dashboard suggests a next step in Korean above the original message. Update the relay and driver together.
 
 - Guided setup now distinguishes a stopped app, missing main window, missing Chats label, unsupported macOS, driver failure and timeout. It suggests a next step in English or Korean without repeating room titles or driver output.
 - Confirmed uninstall removes the relay's backups of damaged `dedupe.json` and `files.json` snapshots, which can contain room titles and pending filenames. Declining guided setup exits successfully.

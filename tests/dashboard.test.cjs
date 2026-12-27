@@ -277,13 +277,42 @@ test('a blocked interval after a successful read stays visible through restart',
   assert.equal(restarted.messages, undefined);
 });
 
+const windowSource = require('node:fs').readFileSync(require.resolve('../src/kakao_window.rs'), 'utf8');
+
 test('guard dialogs take precedence over generic chat and permission hints', () => {
-  const source = require('node:fs').readFileSync(require.resolve('../src/kakao_window.rs'), 'utf8');
-  const [, dialog] = source.match(/pub const DIALOG_OPEN: &str = "([^"]+)";/);
+  const [, dialog] = windowSource.match(/pub const DIALOG_OPEN: &str = "([^"]+)";/);
   const line = 'chats-tab guard: 1:2: execution error: ' + dialog + ' (-2700)';
   const hint = View.diagnostic(line);
   assert.match(hint, /^DIALOG_OPEN .*대화상자.*닫/);
   assert.ok(hint.endsWith(line));
+});
+
+for (const [name, hint] of [
+  ['READ_FAILED', /드라이버.*손쉬운 사용 권한/],
+  ['INVALID_REPLY', /릴레이.*드라이버.*함께 업데이트/],
+  ['OPEN_CHAT', /카카오톡에서 채팅.*선택/],
+  ['UNKNOWN_TAB', /카카오톡에서 채팅.*선택.*버전.*지원/],
+  ['OTHER_TAB', /카카오톡에서 채팅.*선택/],
+  ['PRESS_FAILED', /카카오톡에서 채팅.*선택/],
+]) {
+  test('tab diagnostic preserves the original message and explains ' + name, () => {
+    const [, message] = windowSource.match(new RegExp('const ' + name + ': &str =\\s*"([^"]+)";'));
+    for (const raw of [message, '503 ' + message]) {
+      const shown = View.diagnostic(raw);
+      assert.match(shown.split('\n')[0], hint);
+      assert.ok(!shown.includes(View.ko.storage));
+      assert.ok(shown.endsWith('\n' + raw));
+    }
+  });
+}
+
+test('storage diagnostics keep their hint even for similar file names', () => {
+  for (const raw of ['Cannot read the KakaoTalk tab settings file.', 'Cannot read the KakaoTalk tab.json',
+    'cannot persist state', 'permission denied']) {
+    assert.equal(View.diagnostic(raw), View.ko.storage + '\n' + raw);
+  }
+  const raw = 'read failed for OpenChat is selected. Sample: no match';
+  assert.equal(View.diagnostic(raw), raw);
 });
 
 test('an older history entry cannot replace a newer completed cycle with blocked totals', () => {
