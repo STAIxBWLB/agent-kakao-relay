@@ -64,10 +64,6 @@ const DOWNLOAD_POLL: Duration = Duration::from_millis(300);
 /// A pending entry whose file never showed up is dropped after this many
 /// days: the press did not take and the row is long gone.
 const PENDING_MAX_AGE_DAYS: i64 = 3;
-/// Reconciliation only accepts a candidate file whose mtime is at or after
-/// the press's `pressed_at`, minus this much slack for clock/rounding skew
-/// between the file system and `state::now_kst`.
-const RECONCILE_CLOCK_SKEW: Duration = Duration::from_secs(60);
 /// Pre-press adoption (see `adopt_existing_file`) refuses a candidate file
 /// older than this: a much older same-name file is a leftover, not today's
 /// attachment.
@@ -479,8 +475,8 @@ pub struct PendingFile {
     pub size_label: String,
     /// `YYYY-MM-DD`, as in the manifest.
     pub expiry: Option<String>,
-    /// RFC3339 KST; the entry is dropped once it is older than
-    /// [`PENDING_MAX_AGE_DAYS`].
+    /// Start of the Save request in RFC3339 KST, to the second.
+    /// Ordinary entries age out after [`PENDING_MAX_AGE_DAYS`].
     pub pressed_at: String,
     /// The envelope id resolved at press time, written to the manifest
     /// line on promotion. Absent in entries parked before the link existed.
@@ -1511,38 +1507,20 @@ fn wait_for_candidates(
 /// file saved by hand, or one queued behind a big download and landed since,
 /// is a capture, not something to press `Save` for again.
 ///
-/// `min_mtime`, when given, rejects a candidate older than it: a reconciled
-/// file must have appeared no earlier than the press that is waiting for it,
-/// or a stale same-name leftover gets attributed to the wrong press (see
-/// `reconcile_room`). Pre-press adoption passes `None` here and applies its
-/// own [`ADOPT_MAX_AGE_DAYS`] rule via `recently_modified` instead.
+/// Filter by the press time or the adoption cutoff on every poll. Only
+/// eligible files compete for the exact name ahead of numbered copies.
 fn settled_file(
     dir: &Path,
     name: &str,
     expected: Option<u64>,
     claimed: &HashSet<PathBuf>,
-    min_mtime: Option<SystemTime>,
+    min_mtime: SystemTime,
 ) -> Option<PathBuf> {
-    let candidates = || download_candidates(dir, name, expected, claimed, min_mtime);
+    let candidates = || download_candidates(dir, name, expected, claimed, Some(min_mtime));
     if candidates().is_empty() {
         return None;
     }
     wait_for_candidates(DOWNLOAD_POLL, candidates)
-}
-
-/// True when `path`'s mtime is no older than [`ADOPT_MAX_AGE_DAYS`]. A file
-/// modified in the future (clock skew) is never treated as stale.
-fn recently_modified(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    match SystemTime::now().duration_since(modified) {
-        Ok(age) => age <= Duration::from_secs(ADOPT_MAX_AGE_DAYS * 24 * 60 * 60),
-        Err(_) => true,
-    }
 }
 
 /// Adopt an already-downloaded file for `name` instead of pressing `Save`
@@ -1559,8 +1537,9 @@ fn adopt_existing_file(
     claimed: &HashSet<PathBuf>,
 ) -> Option<PathBuf> {
     let expected = size_bytes?;
-    let path = settled_file(dir, name, Some(expected), claimed, None)?;
-    recently_modified(&path).then_some(path)
+    let cutoff =
+        SystemTime::now().checked_sub(Duration::from_secs(ADOPT_MAX_AGE_DAYS * 24 * 60 * 60))?;
+    settled_file(dir, name, Some(expected), claimed, cutoff)
 }
 
 // KakaoTalk creates these files in a different process, outside our umask.
@@ -2583,6 +2562,8 @@ pub fn capture_room(
                         }
                         None => {
                             let before = dir_snapshot(&download_dir);
+                            // A file can land before the driver returns from Save.
+                            let pressed_at = state::now_kst_string();
                             let (pressed, cut_off) = match ui.press_save(room, file.index) {
                                 Ok(pressed) => (pressed, false),
                                 // Nothing was pressed: no failure, and no
@@ -2651,7 +2632,7 @@ pub fn capture_room(
                                     size_bytes: file.size_bytes,
                                     size_label: file.size_label.clone(),
                                     expiry: expiry.clone(),
-                                    pressed_at: state::fmt_kst(&state::now_kst()),
+                                    pressed_at,
                                     message_id: message_id.clone(),
                                     awaiting: if cut_off {
                                         Some(AWAITING_PRESS_UNKNOWN.to_string())
@@ -2915,12 +2896,9 @@ pub(crate) fn reconcile_pending_with_folders(
 /// `capture_room`, with that room's adoption pass too), so one physical file
 /// is never promoted twice.
 ///
-/// A candidate file is only accepted if it appeared at or after the press
-/// (`entry.pressed_at`, minus [`RECONCILE_CLOCK_SKEW`] slack): a same-name
-/// file that already existed before the press is a stale leftover, not the
-/// download this entry is waiting for, and must not be promoted onto it. An
-/// entry whose `pressed_at` cannot be parsed is unverifiable and is never
-/// promoted; it is left to the ordinary too-old pending expiry to drop.
+/// A file must have been modified at or after the recorded press time.
+/// An unparseable `pressed_at` cannot establish that a file is new enough,
+/// so the entry follows the normal expiry path without promotion.
 fn reconcile_room(
     ring: &mut FileRing,
     room: &str,
@@ -2934,10 +2912,6 @@ fn reconcile_room(
     for entry in ring.pending_for(room).to_vec() {
         let pressed =
             chrono::DateTime::parse_from_str(&entry.pressed_at, "%Y-%m-%dT%H:%M:%S%:z").ok();
-        let min_mtime = pressed.map(|pressed| {
-            let pressed = SystemTime::from(pressed);
-            pressed.checked_sub(RECONCILE_CLOCK_SKEW).unwrap_or(pressed)
-        });
         let folder = match downloads.room_dir(&entry.slug) {
             Ok(folder) => folder,
             Err(err) => {
@@ -2948,25 +2922,11 @@ fn reconcile_room(
                 continue;
             }
         };
-        let promotable = min_mtime.and_then(|min_mtime| {
-            // Keep the flat directory's exact-name precedence. In a room
-            // folder an older occupant can force the move to a suffix, so
-            // filter each candidate by press time before picking a winner.
-            settled_file(downloads.root, &entry.name, entry.size_bytes, claimed, None)
-                .filter(|path| {
-                    fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t >= min_mtime)
-                })
-                .or_else(|| {
-                    settled_file(
-                        folder.as_deref()?,
-                        &entry.name,
-                        entry.size_bytes,
-                        claimed,
-                        Some(min_mtime),
-                    )
-                })
+        let promotable = pressed.and_then(|time| {
+            let cutoff = SystemTime::from(time);
+            let find =
+                |dir: &Path| settled_file(dir, &entry.name, entry.size_bytes, claimed, cutoff);
+            find(downloads.root).or_else(|| folder.as_deref().and_then(find))
         });
         if let Some(saved) = promotable {
             let recovered = folder.is_some() && folder.as_deref() == saved.parent();
@@ -5857,6 +5817,72 @@ pub(crate) mod tests {
         assert!(ring.path_claimed(&downloads.path().join("보고서.hwp")));
     }
 
+    // Same name and size, but only the suffixed download is recent.
+    fn late_pair(dir: &Path) -> (PathBuf, PathBuf) {
+        let exact = dir.join("garden.pdf");
+        let suffix = dir.join("garden (1).pdf");
+        fs::write(&exact, [0; 1024]).unwrap();
+        fs::File::open(&exact)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(5 * 24 * 60 * 60))
+            .unwrap();
+        fs::write(&suffix, [1; 1024]).unwrap();
+        (exact, suffix)
+    }
+
+    #[test]
+    fn adoption_finds_a_recent_suffix_without_pressing_save() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let (exact, suffix) = late_pair(downloads.path());
+        let ui = FakeUi::new(
+            downloads.path(),
+            vec![row(0, true, &["garden.pdf", "Size: 1.0KB"])],
+        )
+        .with_save(0, "garden (2).pdf", 1024);
+        let mut ring = FileRing::default();
+        let report = capture_room(
+            &ui,
+            &mut ring,
+            &files_config(downloads.path()),
+            "Orchard",
+            "orchard",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert_eq!(report.captured, 1);
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["adopted"], true);
+        assert_eq!(lines[0]["saved_path"], suffix.display().to_string());
+        assert!(!ring.path_claimed(&exact));
+        assert!(adopt_existing_file(
+            downloads.path(),
+            "garden.pdf",
+            Some(1024),
+            &ring.claimed_paths_seed()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn an_eligible_exact_name_still_beats_a_newer_suffix() {
+        let downloads = TempDir::new().unwrap();
+        let (exact, _) = late_pair(downloads.path());
+        fs::File::open(&exact)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        assert_eq!(
+            adopt_existing_file(downloads.path(), "garden.pdf", Some(1024), &HashSet::new()),
+            Some(exact)
+        );
+    }
+
     #[test]
     fn capture_room_does_not_adopt_a_stale_file_and_presses_save_instead() {
         let downloads = TempDir::new().unwrap();
@@ -6194,6 +6220,81 @@ pub(crate) mod tests {
             report.errors
         );
         assert!(manifest_lines(sync.path()).is_empty());
+    }
+
+    fn check_late_suffix(awaiting: bool) {
+        let root = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        // An unrecognised arrival here would be dropped or declared declined.
+        let pressed = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let mut entry = pending_entry("late", "garden.pdf", 1024, &pressed);
+        if awaiting {
+            entry.awaiting = Some(AWAITING_CONFIRMATION.into());
+            entry.dialog = Some(test_dialog());
+        }
+        ring.add_pending("Orchard", entry);
+        let (exact, suffix) = late_pair(root.path());
+        let run = |ring: &mut FileRing| reconcile_pending(ring, root.path(), sync.path(), today());
+        let result = run(&mut ring);
+        assert_eq!(
+            (result.promoted, result.expired, result.declined),
+            (1, 0, 0)
+        );
+        assert!(ring.pending_for("Orchard").is_empty());
+        let mut restarted = FileRing::load(state_dir.path());
+        assert!(restarted.path_claimed(&suffix) && !restarted.path_claimed(&exact));
+        restarted.add_pending(
+            "Grove",
+            pending_entry("other", "garden.pdf", 1024, &pressed),
+        );
+        assert_eq!(run(&mut restarted).promoted, 0);
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["saved_path"], suffix.display().to_string());
+        assert!(lines[0].get("adopted").is_none());
+    }
+
+    #[test]
+    fn an_ordinary_pending_press_finds_a_late_suffix() {
+        check_late_suffix(false);
+    }
+
+    #[test]
+    fn a_confirmed_download_finds_a_late_suffix() {
+        check_late_suffix(true);
+    }
+
+    #[test]
+    fn a_file_one_second_before_the_press_stays_unclaimed_in_both_folders() {
+        for in_room in [false, true] {
+            let root = TempDir::new().unwrap();
+            let sync = TempDir::new().unwrap();
+            let mut ring = FileRing::default();
+            let pressed = state::now_kst() - chrono::Duration::minutes(2);
+            let entry = pending_entry("p", "garden.pdf", 1024, &state::fmt_kst(&pressed));
+            let dir = if in_room {
+                root.path().join(&entry.slug)
+            } else {
+                root.path().to_owned()
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let exact = dir.join(&entry.name);
+            fs::write(&exact, [0; 1024]).unwrap();
+            let cutoff =
+                SystemTime::from(chrono::DateTime::parse_from_rfc3339(&entry.pressed_at).unwrap());
+            let file = fs::File::open(&exact).unwrap();
+            file.set_modified(cutoff - Duration::from_secs(1)).unwrap();
+            ring.add_pending("Orchard", entry);
+            let result = reconcile_pending(&mut ring, root.path(), sync.path(), today());
+            assert_eq!((result.promoted, result.still_pending), (0, 1));
+            assert!(manifest_lines(sync.path()).is_empty());
+
+            file.set_modified(cutoff).unwrap();
+            let at_press = reconcile_pending(&mut ring, root.path(), sync.path(), today());
+            assert_eq!(at_press.promoted, 1);
+        }
     }
 
     #[test]
