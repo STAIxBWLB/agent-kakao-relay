@@ -159,12 +159,17 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     for (grants, input) in [
         (("denied", "granted"), yes),
         (("granted", "unknown"), yes),
-        (GRANTED, ""),
-        (GRANTED, "\n\n"),
-        (GRANTED, "\nSample Buddy\nno\n"),
+        (GRANTED, "\nBad\tTitle\n"),
         (GRANTED, "~/Documents\nSample Buddy\nyes\n"),
     ] {
         run(home, &setup, grants, input, 1);
+        assert!(!calls.exists() && !config.exists() && !profile.join("state").exists());
+        assert!(!data.exists() && !home.join("Library").exists());
+    }
+    for input in ["", "\n\n", "\nSample Buddy\nno\n"] {
+        let cancelled = run(home, &setup, GRANTED, input, 0);
+        assert!(String::from_utf8_lossy(&cancelled.stdout).contains("취소했습니다"));
+        assert!(cancelled.stderr.is_empty());
         assert!(!calls.exists() && !config.exists() && !profile.join("state").exists());
         assert!(!data.exists() && !home.join("Library").exists());
     }
@@ -269,6 +274,31 @@ fn uninstall_removes_generated_dedupe_backups_only() {
 }
 
 #[test]
+fn uninstall_removes_generated_dumps_but_keeps_unrelated_files() {
+    let tmp = rig();
+    let home = tmp.path();
+    let state = home.join(".agent-kakao-relay/state");
+    let dumps = [
+        "snapshots/status-20261125-120000-123.json",
+        "snapshots/dialog-20261125-120000-124.json",
+        "stale-dumps/20261125-120000-123-sample-room.json",
+        "would-skip-dumps/20261125-120000-123456789.json",
+    ];
+    for name in dumps {
+        let file = state.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "{}").unwrap();
+    }
+    let unrelated = state.join("snapshots/status-notes.json");
+    fs::write(&unrelated, "keep").unwrap();
+    run(home, &["uninstall"], GRANTED, "yes\n", 0);
+    for name in dumps {
+        assert!(!state.join(name).exists(), "{name}");
+    }
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
 fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
     let tmp = rig();
     let home = tmp.path();
@@ -325,7 +355,13 @@ fn localized_status_reports_collection_problems_without_changing_health() {
     )
     .unwrap();
     fs::create_dir_all(home.join("bus/status")).unwrap();
-    for (ready, failing) in [(false, false), (true, true), (false, true), (true, false)] {
+    for (ready, failing, blocked) in [
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, false, true),
+    ] {
         let rooms = if failing {
             json!([{"slug":"fixture-room","count":2}])
         } else {
@@ -333,10 +369,11 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         };
         let heartbeat = json!({
             "state":"running", "heartbeat_at": jiff::Timestamp::now().to_string(),
-            "kakao":{"ready":ready,"detail":"fixture-detail"}, "rooms_failing":rooms
+            "kakao":{"ready":ready,"detail":"fixture-detail",
+                "block":blocked.then_some("fixture-state-error")}, "rooms_failing":rooms
         });
         fs::write(home.join("bus/status/relay.json"), heartbeat.to_string()).unwrap();
-        let code = i32::from(!ready || failing);
+        let code = i32::from(!ready || failing || blocked);
         for (lang, kakao, room, ok) in [
             (
                 "en",
@@ -348,6 +385,12 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         ] {
             let out = run(home, &["status", "--lang", lang], GRANTED, "", code);
             let text = String::from_utf8(out.stdout).unwrap();
+            let step = if lang == "ko" {
+                "대시보드"
+            } else {
+                "dashboard"
+            };
+            assert_eq!(text.contains(step), blocked);
             assert_eq!(text.contains(kakao), !ready);
             assert_eq!(text.contains(room), failing);
             assert_eq!(text.contains("akakao status"), failing);

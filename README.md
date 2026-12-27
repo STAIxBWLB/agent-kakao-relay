@@ -148,7 +148,7 @@ macOS may attribute access to the app starting the check. The program and identi
 
 ### Upgrading an existing installation
 
-Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. Identical programs stay in place. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
+Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. The installer leaves both programs in place when both signed files match byte for byte. Rebuilding the same version with a different signing time can change those bytes and trigger replacement. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
 
 - **Missing command link.** After verifying the programs and receipt, setup offers to restore only the missing `akakao` link. Confirm to restore it, then rerun setup to upgrade. A different command at that path stays untouched.
 - **Profile left after removal.** If both `bin` and `bin.previous` are absent, confirm a fresh installation to add the programs and link. Existing settings, state, UI token and unrelated files stay in place. Review the settings before starting.
@@ -228,7 +228,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If collection is blocked, a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
