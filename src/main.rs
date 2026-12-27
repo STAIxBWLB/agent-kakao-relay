@@ -427,7 +427,7 @@ const RENAME_EDITED: &str =
 fn is_rename_block(line: &str) -> bool {
     line == room_rename::BLOCK
         || line.split_once(' ').is_some_and(|(at, message)| {
-            message == room_rename::BLOCK && chrono::DateTime::parse_from_rfc3339(at).is_ok()
+            message == room_rename::BLOCK && state::parse_rfc3339(at).is_some()
         })
 }
 
@@ -474,7 +474,7 @@ fn print_health() -> ExitCode {
         heartbeat.as_ref().map_err(|reason| *reason),
         flag(state::paused_flag_path(&state_dir)),
         flag(state_dir.join(room_rename::JOURNAL)),
-        state::now_kst(),
+        jiff::Timestamp::now(),
     );
     output::json(&report.to_string());
     if report["state"] == "running" {
@@ -522,7 +522,7 @@ fn print_status(json: bool) -> ExitCode {
             service: &service(
                 &state::home_agents_dir().join(format!("{}.plist", views::service_id())),
             ),
-            now: state::now_kst(),
+            now: jiff::Timestamp::now(),
         };
         output::view(|report| views::status(report, &view));
     };

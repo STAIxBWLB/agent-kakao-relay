@@ -1,7 +1,7 @@
 //! Decide what to file in transcript order.
 use super::{occurrence_counts, read_window, DedupeStore, RawMessage};
 use crate::kakao;
-use chrono::{DateTime, FixedOffset};
+use jiff::{Timestamp, ZonedDateTime};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader};
@@ -64,7 +64,7 @@ struct Capture {
 #[derive(serde::Deserialize)]
 struct CapturedMessage {
     id: String,
-    sent_at: DateTime<FixedOffset>,
+    sent_at: Timestamp,
     sender: String,
     text: String,
 }
@@ -76,7 +76,7 @@ pub(super) struct Published {
 
 impl CapturedMessage {
     fn timestamp(&self) -> String {
-        crate::state::fmt_kst(&self.sent_at.with_timezone(&crate::state::kst()))
+        crate::state::fmt_kst(&self.sent_at.to_zoned_datetime(crate::state::kst()))
     }
 }
 
@@ -311,7 +311,7 @@ pub(crate) fn filing_plan(
     limit: usize,
     room: &str,
     slug: &str,
-    reference: &DateTime<FixedOffset>,
+    reference: &ZonedDateTime,
     engine: &str,
     store: &mut DedupeStore,
 ) -> Vec<FilingRow> {
@@ -419,7 +419,10 @@ mod phase_two_model {
         fail: Option<usize>,
     ) -> Vec<usize> {
         let mut store = DedupeStore::load(dir).unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let now = "2026-12-02T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let plan = filing_plan(view, limit, "0", "0", &now, "native", &mut store);
         let mut written = Vec::new();
         for (i, row) in plan.iter().enumerate() {
@@ -459,7 +462,10 @@ mod phase_two_model {
     fn rename_across_restarts_preserves_retry_and_both_keys() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let now = "2026-12-02T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let mut view: Vec<_> = (0..100)
             .map(|i| RawMessage {
                 body: i.to_string(),
@@ -657,7 +663,10 @@ mod phase_two_model {
     #[test]
     fn pipe_previous_preview_matches_only_the_same_expansion() {
         let tmp = tempfile::tempdir().unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let now = "2026-12-02T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let raw = RawMessage {
             author: "A|B".into(),
             body: "a preview…".into(),
@@ -693,7 +702,10 @@ mod phase_two_model {
     #[test]
     fn pipe_file_links_require_the_old_sender_and_text() {
         let tmp = tempfile::tempdir().unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let now = "2026-12-02T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let first = RawMessage {
             author: "A|B".into(),
             body: "C".into(),
@@ -727,7 +739,10 @@ mod phase_two_model {
     fn legacy_ring_skips_existing_envelopes_and_files_link_to_the_original() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let now = "2026-12-02T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let raw = RawMessage {
             has_attachment: true,
             ..row(1)
@@ -800,7 +815,10 @@ for seed in range(4000):
     print(json.dumps((days,[f.random()<.2 for _ in range(140)])))
 "#;
         type Day = (Vec<(u8, u8, u8)>, usize);
-        let now = DateTime::parse_from_rfc3339("2025-12-11T03:00:00+09:00").unwrap();
+        let now = "2025-12-11T03:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         // Same-minute twins split by the short window now recover 17 of
         // the 151 previously skipped rows in the two-text failure stream.
         for (texts, expected_skips) in [(2, 134), (40, 7)] {

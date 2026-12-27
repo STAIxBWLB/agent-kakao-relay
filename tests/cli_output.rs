@@ -261,7 +261,7 @@ fn health_is_offline_read_only_and_private_even_on_operational_errors() {
         check("indeterminate", &["heartbeat_invalid"], false);
     }
     let mut beat = json!({
-        "state":"running", "heartbeat_at":chrono::Utc::now().to_rfc3339(),
+        "state":"running", "heartbeat_at":jiff::Timestamp::now().to_string(),
         "rooms":[{"name":"fixture-title","message":"fixture-message"}],
         "last_error":"fixture-error", "kakao":{"ready":false, "detail":"fixture-detail"}
     });

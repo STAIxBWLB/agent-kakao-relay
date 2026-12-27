@@ -6,7 +6,7 @@ use crate::files::DRIVER_NAME;
 use crate::kakao::{KakaoProbe, NO_CHAT_UI};
 use crate::repair::{EngineRepairPlan, Failure, RepairPlan, SenderRepairPlan};
 use crate::service::{Goal, Launchd, Service};
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde_json::Value;
 use staix_cli_output::{
     cell_width, terminal_text, Counts, KvOptions, MarkerName, Report, Role, TableOptions,
@@ -97,8 +97,8 @@ fn span(secs: i64) -> String {
     }
 }
 
-fn relative(at: &DateTime<FixedOffset>, now: &DateTime<FixedOffset>) -> String {
-    let secs = (*now - *at).num_seconds();
+fn relative(at: &Timestamp, now: &Timestamp) -> String {
+    let secs = now.duration_since(*at).as_secs();
     match secs {
         0 => "now".to_string(),
         1.. => format!("{} ago", span(secs)),
@@ -106,8 +106,8 @@ fn relative(at: &DateTime<FixedOffset>, now: &DateTime<FixedOffset>) -> String {
     }
 }
 
-fn time(value: &Value) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(value.as_str()?).ok()
+fn time(value: &Value) -> Option<Timestamp> {
+    crate::state::parse_rfc3339(value.as_str()?)
 }
 
 /// A next step: a command to copy, or an instruction in words.
@@ -328,7 +328,7 @@ pub struct StatusView<'a> {
     /// Files whose Save press timed out: a dialog may or may not be open.
     pub unknown_presses: usize,
     pub service: &'a Service,
-    pub now: DateTime<FixedOffset>,
+    pub now: Timestamp,
 }
 
 const BUILD_DRIVER: &str =
@@ -401,7 +401,7 @@ pub fn health(
     heartbeat: Result<&Value, HealthReason>,
     paused: Option<bool>,
     rename_pending: Option<bool>,
-    now: DateTime<FixedOffset>,
+    now: Timestamp,
 ) -> Value {
     use HealthReason::*;
     let mut primary = None;
@@ -411,7 +411,7 @@ pub fn health(
         reasons.push(reason);
     };
     let data = heartbeat.as_ref().copied().unwrap_or(&Value::Null);
-    let age = time(&data["heartbeat_at"]).map(|at| (now - at).num_seconds());
+    let age = time(&data["heartbeat_at"]).map(|at| now.duration_since(at).as_secs());
     let reported_pause = match data["state"].as_str() {
         Some("running") => Some(false),
         Some("paused") => Some(true),
@@ -470,7 +470,7 @@ pub fn status(report: &mut Report, view: &StatusView) {
     let empty = Value::Null;
     let data = view.heartbeat.unwrap_or(&empty);
     let beat = time(&data["heartbeat_at"]);
-    let age = beat.map(|at| (view.now - at).num_seconds());
+    let age = beat.map(|at| view.now.duration_since(at).as_secs());
     let live = age.is_some_and(fresh);
     // A future or unreadable time says nothing about the daemon.
     let undated = view.heartbeat.is_some() && !live && age.is_none_or(|secs| secs < 0);
@@ -518,7 +518,7 @@ pub fn status(report: &mut Report, view: &StatusView) {
             Some(at) if undated => (
                 format!(
                     "The heartbeat is dated {} from now.",
-                    span((*at - view.now).num_seconds())
+                    span(at.duration_since(view.now).as_secs())
                 ),
                 vec![Step::Do(format!(
                     "Check this Mac's clock, then run {NEW_HEARTBEAT}"
@@ -641,7 +641,7 @@ pub fn status(report: &mut Report, view: &StatusView) {
     if let Some(error) = data["last_error"].as_str().filter(|text| !text.is_empty()) {
         // `push_error` puts the time in front.
         let stamped = error.split_once(' ').and_then(|(at, rest)| {
-            let at = DateTime::parse_from_rfc3339(at).ok()?;
+            let at = crate::state::parse_rfc3339(at)?;
             Some(format!("Last error, {}: {rest}", relative(&at, &view.now)))
         });
         findings.push(Finding {

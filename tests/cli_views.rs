@@ -62,9 +62,13 @@ fn heartbeat() -> Value {
 #[test]
 fn health_freezes_the_wire_shape_clock_boundaries_and_state_precedence() {
     let beat = heartbeat();
-    let at = chrono::DateTime::parse_from_rfc3339(beat["heartbeat_at"].as_str().unwrap()).unwrap();
+    let at = beat["heartbeat_at"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
     let check = |data: &Value, age, paused, rename, state: &str, reasons: &[&str]| {
-        let now = at + chrono::Duration::seconds(age);
+        let now = at + jiff::SignedDuration::from_secs(age);
         assert_eq!(
             health(Ok(data), Some(paused), Some(rename), now),
             json!({"version":1, "state":state, "heartbeat_age_seconds":age, "reasons":reasons})
@@ -216,7 +220,7 @@ fn show_status(name: &str, color: bool, data: Option<&Value>, now: &str, paused:
             "status-service-unknown" => service(Launchd::Unknown, Plist::Present),
             _ => service(Launchd::Loaded, Plist::Present),
         },
-        now: chrono::DateTime::parse_from_rfc3339(now).unwrap(),
+        now: now.parse().unwrap(),
     };
     golden(name, color, |report| status(report, &view))
 }
@@ -303,7 +307,7 @@ fn every_status_finding_fits_its_source() {
             awaiting,
             unknown_presses,
             service: &service(Launchd::Loaded, Plist::Present),
-            now: chrono::DateTime::parse_from_rfc3339("2026-12-01T08:15:12+09:00").unwrap(),
+            now: "2026-12-01T08:15:12+09:00".parse().unwrap(),
         };
         let mut report = Report::new(None, false, Default::default());
         status(&mut report, &view);

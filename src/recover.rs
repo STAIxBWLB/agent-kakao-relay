@@ -3,15 +3,13 @@ use crate::{
     kakao::{self, normalize_hash_input, Envelope},
     native, poller, rooms, state,
 };
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::Path,
 };
-
-type Time = DateTime<FixedOffset>;
 
 #[derive(Default)]
 pub struct Report {
@@ -29,7 +27,7 @@ pub struct Report {
 
 #[derive(Deserialize)]
 struct Marks {
-    high_water: HashMap<String, Time>,
+    high_water: HashMap<String, Timestamp>,
     #[serde(default)]
     origins: HashMap<String, String>,
 }
@@ -44,8 +42,8 @@ struct Record {
     id: String,
     sender: String,
     text: String,
-    sent_at: Time,
-    captured_at: Time,
+    sent_at: Timestamp,
+    captured_at: Timestamp,
     #[serde(default)]
     engine: String,
 }
@@ -117,7 +115,7 @@ fn history(root: &Path) -> Result<Vec<Record>, String> {
 struct Row {
     envelope: Envelope,
     previous: Option<poller::filing::PreviousPipe>,
-    sent: Time,
+    sent: Timestamp,
     sender: String,
     text: String,
     preview: bool,
@@ -135,8 +133,8 @@ impl Row {
         self.envelope.message.id == old.id
             || self.previous.as_ref().is_some_and(|prior| {
                 prior.matches_stored(&old.id, &old.sender, &old.text)
-                    && self.sent.timestamp().div_euclid(60)
-                        == old.sent_at.timestamp().div_euclid(60)
+                    && self.sent.as_second().div_euclid(60)
+                        == old.sent_at.as_second().div_euclid(60)
             })
     }
 
@@ -151,8 +149,8 @@ impl Row {
         let eligible = match pass {
             0 => {
                 sender
-                    && self.sent.timestamp().div_euclid(60)
-                        == old.sent_at.timestamp().div_euclid(60)
+                    && self.sent.as_second().div_euclid(60)
+                        == old.sent_at.as_second().div_euclid(60)
             }
             1 => sender && old.captured_at >= self.sent,
             _ => old.captured_at >= self.sent,
@@ -208,7 +206,7 @@ fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
             continue;
         }
         groups
-            .entry((row.sender.clone(), row.sent.timestamp().div_euclid(60)))
+            .entry((row.sender.clone(), row.sent.as_second().div_euclid(60)))
             .or_insert_with(Vec::new)
             .push(row);
     }
@@ -220,7 +218,7 @@ fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
             .filter(|(old, taken)| {
                 !**taken
                     && old.sender == sender
-                    && old.sent_at.timestamp().div_euclid(60) == minute
+                    && old.sent_at.as_second().div_euclid(60) == minute
                     && !group.iter().any(|row| row.conflicting_fields(old))
             })
             .count();
@@ -278,7 +276,7 @@ fn plan_room(
     dump: native::ReadDump,
     slug: &str,
     bus: &Path,
-    mark: Option<&Time>,
+    mark: Option<&Timestamp>,
     origin: Option<&str>,
 ) -> Result<(Report, Vec<Envelope>), String> {
     let output = native::extract_messages(&dump, u32::MAX);
@@ -297,7 +295,7 @@ fn plan_room(
     };
     // A dump has minute precision. A capture partway through the first
     // minute can still have missed other messages from that minute.
-    let first_minute = first.captured_at.timestamp().div_euclid(60);
+    let first_minute = first.captured_at.as_second().div_euclid(60);
     let plan = poller::filing::filing_plan(
         &output.messages,
         crate::config::MAX_READ_LIMIT as usize,
@@ -313,11 +311,11 @@ fn plan_room(
         // preview ID and mark the stored text just like a refused expansion.
         row.envelope.message.text_truncated = raw.long_preview_row.is_some();
         let msg = &row.envelope.message;
-        let sent = Time::parse_from_rfc3339(&msg.sent_at)
-            .map_err(|_| "Invalid timestamp. Check the date and time in the dump.")?;
+        let sent = state::parse_rfc3339(&msg.sent_at)
+            .ok_or("Invalid timestamp. Check the date and time in the dump.")?;
         let candidate = !msg.sent_at_estimated
             && !raw.is_photo_only()
-            && sent.timestamp().div_euclid(60) >= first_minute
+            && sent.as_second().div_euclid(60) >= first_minute
             && sent < *mark;
         report.candidates += usize::from(candidate);
         rows.push(Row {
@@ -464,8 +462,8 @@ mod tests {
         native::parse_dump(include_str!("../tests/fixtures/button-separator.json")).unwrap()
     }
 
-    fn stamp(s: &str) -> Time {
-        Time::parse_from_rfc3339(s).unwrap()
+    fn stamp(s: &str) -> Timestamp {
+        state::parse_rfc3339(s).unwrap()
     }
 
     fn seed(dir: &Path) -> Envelope {

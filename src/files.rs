@@ -41,7 +41,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -132,7 +132,7 @@ pub struct FileRow {
     pub sender: Option<String>,
     pub time_raw: Option<String>,
     pub name: String,
-    pub expiry: Option<NaiveDate>,
+    pub expiry: Option<Date>,
     pub size_label: String,
     pub size_bytes: Option<u64>,
 }
@@ -246,7 +246,7 @@ pub fn parse_size(label: &str) -> Option<u64> {
 /// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
 /// and `~2026-08-26`: a four-digit first component means year-first,
 /// otherwise the US month/day/year order is assumed.
-pub fn parse_expiry(text: &str) -> Option<NaiveDate> {
+pub fn parse_expiry(text: &str) -> Option<Date> {
     let tail = match text.split_once('~') {
         Some((_, rest)) => rest,
         None => text.split_once(':').map_or(text, |(_, rest)| rest),
@@ -259,7 +259,7 @@ pub fn parse_expiry(text: &str) -> Option<NaiveDate> {
     if parts.len() != 3 {
         return None;
     }
-    let mut nums = [0i32; 3];
+    let mut nums = [0i16; 3];
     for (slot, part) in nums.iter_mut().zip(parts) {
         *slot = part.parse().ok()?;
     }
@@ -268,12 +268,12 @@ pub fn parse_expiry(text: &str) -> Option<NaiveDate> {
     } else {
         (nums[2], nums[0], nums[1])
     };
-    NaiveDate::from_ymd_opt(year, u32::try_from(month).ok()?, u32::try_from(day).ok()?)
+    Date::new(year, month.try_into().ok()?, day.try_into().ok()?).ok()
 }
 
 /// An expiry text must be labelled or use the `~` marker; a filename that
 /// happens to contain dots must never be read as a date.
-fn row_expiry(text: &str) -> Option<NaiveDate> {
+fn row_expiry(text: &str) -> Option<Date> {
     if !(text.contains('~') || text.contains("Expiry") || text.contains("만료")) {
         return None;
     }
@@ -840,7 +840,7 @@ impl FileRing {
 
     // Seed only at migration, before the first pass can add partial results
     // of its own. Missing or corrupt state continues to start empty.
-    fn seed(&mut self, bus: &Path, today: NaiveDate) -> Result<(), String> {
+    fn seed(&mut self, bus: &Path, today: Date) -> Result<(), String> {
         if self.seeded {
             return Ok(());
         }
@@ -869,11 +869,7 @@ impl FileRing {
         self.persist()
     }
 
-    fn seed_lines(
-        &mut self,
-        reader: impl std::io::BufRead,
-        today: NaiveDate,
-    ) -> std::io::Result<()> {
+    fn seed_lines(&mut self, reader: impl std::io::BufRead, today: Date) -> std::io::Result<()> {
         // Restart the numbering each KST day. Inserting a key twice is
         // idempotent, so only the largest same-day multiplicity survives.
         let mut nights: HashMap<_, u32> = HashMap::new();
@@ -888,7 +884,7 @@ impl FileRing {
             {
                 continue;
             }
-            let Ok(time) = chrono::DateTime::parse_from_rfc3339(&entry.captured_at) else {
+            let Some(time) = state::parse_rfc3339(&entry.captured_at) else {
                 continue;
             };
             // A later occurrence can land while an earlier one failed.
@@ -906,7 +902,7 @@ impl FileRing {
                 &entry.name,
                 &entry.size_label,
             );
-            let day = time.with_timezone(&state::kst()).date_naive();
+            let day = time.to_zoned_datetime(state::kst()).date();
             // Every legacy row counts, even without an expiry. Only live
             // stable entries get their own separate ordinal.
             let legacy_count = legacy_counts.entry((day, legacy.clone())).or_default();
@@ -915,7 +911,7 @@ impl FileRing {
             let Some(expiry) = entry.expiry.as_deref() else {
                 continue;
             };
-            if !expiry.parse::<NaiveDate>().is_ok_and(|date| date >= today) {
+            if !Date::strptime("%Y-%m-%d", expiry).is_ok_and(|date| date >= today) {
                 continue;
             }
             let base = stable_key(origin, &entry.name, &entry.size_label, expiry);
@@ -2400,7 +2396,7 @@ pub fn capture_room(
     room: &str,
     slug: &str,
     sync_root: &Path,
-    today: NaiveDate,
+    today: Date,
     messages: &MessageIndex,
     should_stop: &dyn Fn() -> bool,
     deadline: Option<Instant>,
@@ -2859,7 +2855,7 @@ pub fn reconcile_pending(
     ring: &mut FileRing,
     download_dir: &Path,
     sync_root: &Path,
-    today: NaiveDate,
+    today: Date,
 ) -> ReconcileReport {
     reconcile_pending_with_folders(ring, download_dir, sync_root, today, false, |_| true)
 }
@@ -2868,7 +2864,7 @@ pub(crate) fn reconcile_pending_with_folders(
     ring: &mut FileRing,
     download_dir: &Path,
     sync_root: &Path,
-    today: NaiveDate,
+    today: Date,
     room_folders: bool,
     allowed: impl Fn(&str) -> bool,
 ) -> ReconcileReport {
@@ -2913,14 +2909,13 @@ fn reconcile_room(
     room: &str,
     downloads: Downloads<'_>,
     sync_root: &Path,
-    today: NaiveDate,
+    today: Date,
     claimed: &mut HashSet<PathBuf>,
     report: &mut ReconcileReport,
 ) {
     let now = state::now_kst();
     for entry in ring.pending_for(room).to_vec() {
-        let pressed =
-            chrono::DateTime::parse_from_str(&entry.pressed_at, "%Y-%m-%dT%H:%M:%S%:z").ok();
+        let pressed = jiff::Timestamp::strptime("%Y-%m-%dT%H:%M:%S%:z", &entry.pressed_at).ok();
         let folder = match downloads.room_dir(&entry.slug) {
             Ok(folder) => folder,
             Err(err) => {
@@ -2932,7 +2927,7 @@ fn reconcile_room(
             }
         };
         let promotable = pressed.and_then(|time| {
-            let recorded = SystemTime::from(time);
+            let recorded = SystemTime::try_from(time).ok()?;
             let find = |cutoff| {
                 let in_dir =
                     |dir: &Path| settled_file(dir, &entry.name, entry.size_bytes, claimed, cutoff);
@@ -3001,7 +2996,10 @@ fn reconcile_room(
             continue;
         }
         let too_old = match pressed {
-            Some(pressed) => (now - pressed).num_days() >= PENDING_MAX_AGE_DAYS,
+            Some(pressed) => {
+                now.timestamp().duration_since(pressed)
+                    >= jiff::SignedDuration::from_hours(PENDING_MAX_AGE_DAYS * 24)
+            }
             // A timestamp that cannot be read cannot be aged, or verified
             // against a candidate's mtime above: drop it.
             None => true,
@@ -3009,7 +3007,7 @@ fn reconcile_room(
         let expired = entry
             .expiry
             .as_deref()
-            .and_then(|date| date.parse::<NaiveDate>().ok())
+            .and_then(|date| Date::strptime("%Y-%m-%d", date).ok())
             .is_some_and(|expiry| expiry < today);
         if (too_old || expired) && entry.awaiting.as_deref() == Some(AWAITING_PRESS_UNKNOWN) {
             report.still_pending += 1;
@@ -3154,7 +3152,7 @@ pub(crate) mod tests {
             parsed[0].name,
             "가람마을도서관 봄소풍준비물(Picnic Checklist) 안내문서_0507.pdf"
         );
-        assert_eq!(parsed[0].expiry, NaiveDate::from_ymd_opt(2026, 8, 26));
+        assert_eq!(parsed[0].expiry, Date::new(2026, 8, 26).ok());
         assert_eq!(parsed[0].size_label, "62.3KB");
         assert_eq!(parsed[0].size_bytes, Some(63795));
 
@@ -3168,7 +3166,7 @@ pub(crate) mod tests {
         assert_eq!(parsed[2].sender.as_deref(), Some("박다온 ABC-HI"));
         assert_eq!(parsed[2].time_raw.as_deref(), Some("3:13 PM"));
         assert_eq!(parsed[2].name, "도서관 방문 관련 감상기록.hwp");
-        assert_eq!(parsed[2].expiry, NaiveDate::from_ymd_opt(2026, 6, 3));
+        assert_eq!(parsed[2].expiry, Date::new(2026, 6, 3).ok());
         assert_eq!(parsed[2].size_bytes, Some(37376));
     }
 
@@ -3375,7 +3373,10 @@ pub(crate) mod tests {
             crate::native::parse_dump(include_str!("../fixtures/native/own-file-run-label.json"))
                 .unwrap();
         let out = crate::native::extract_messages(&dump, 30);
-        let reference = chrono::DateTime::parse_from_rfc3339("2026-10-03T17:00:00+09:00").unwrap();
+        let reference = "2026-10-03T17:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
         let mut index = MessageIndex::default();
         for message in &out.messages {
             if message.attachment_names.is_empty() {
@@ -3450,7 +3451,7 @@ pub(crate) mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].sender.as_deref(), Some("최라온"));
         assert_eq!(parsed[0].name, "회의록");
-        assert_eq!(parsed[0].expiry, NaiveDate::from_ymd_opt(2026, 9, 30));
+        assert_eq!(parsed[0].expiry, Date::new(2026, 9, 30).ok());
         assert_eq!(parsed[0].size_bytes, Some(12288));
         assert_eq!(parsed[1].sender.as_deref(), Some("최라온"));
         assert_eq!(parsed[1].name, "report.pages");
@@ -3472,13 +3473,13 @@ pub(crate) mod tests {
 
     #[test]
     fn parse_expiry_handles_us_and_korean_forms() {
-        let expected = NaiveDate::from_ymd_opt(2026, 8, 26);
+        let expected = Date::new(2026, 8, 26).ok();
         assert_eq!(parse_expiry("Expiry : ~8/26/2026"), expected);
         assert_eq!(parse_expiry("만료 : ~2026.8.26"), expected);
         assert_eq!(parse_expiry("~2026-08-26"), expected);
         assert_eq!(
             parse_expiry("Expiry : ~6/3/2026"),
-            NaiveDate::from_ymd_opt(2026, 6, 3)
+            Date::new(2026, 6, 3).ok()
         );
         assert_eq!(parse_expiry("Expiry : ~13/40/2026"), None);
         assert_eq!(parse_expiry("Size: 36.5KB"), None);
@@ -3718,8 +3719,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 9, 2).unwrap()
+    fn today() -> Date {
+        Date::new(2026, 9, 2).unwrap()
     }
 
     #[test]
@@ -4248,7 +4249,7 @@ pub(crate) mod tests {
             "",
             "",
             sync.path(),
-            NaiveDate::MIN,
+            Date::MIN,
             &MessageIndex::default(),
             &|| false,
             None,
@@ -4459,7 +4460,7 @@ pub(crate) mod tests {
         let state = TempDir::new().unwrap();
         let cfg = files_config(downloads.path());
         let name = &verified_rows()[0].texts[1];
-        let pass = |night: u64, copies: u32| {
+        let pass = |night: i64, copies: u32| {
             let mut rows = Vec::new();
             for index in 0..copies {
                 rows.push(row(
@@ -4487,7 +4488,7 @@ pub(crate) mod tests {
                 "",
                 "",
                 sync.path(),
-                today() + chrono::Days::new(night),
+                today() + jiff::Span::new().days(night),
                 &MessageIndex::default(),
                 &|| false,
                 None,
@@ -5591,7 +5592,7 @@ pub(crate) mod tests {
             assert!(next.keep_windows);
             assert_eq!(ui.calls(), ["scroll", "list", "save:0"]);
         }
-        let future = today() + chrono::Duration::days(4);
+        let future = today() + jiff::Span::new().days(4);
         let reconciled = reconcile_pending(&mut reloaded, downloads.path(), sync.path(), future);
         assert_eq!(
             (
@@ -5680,7 +5681,7 @@ pub(crate) mod tests {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
         let key = file_key("방", Some("박다온"), None, "a.pdf", "1.0KB");
-        let long_ago = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let long_ago = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
         ring.add_pending(
             "방",
             PendingFile {
@@ -6216,7 +6217,7 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let long_ago = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let long_ago = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
         ring.add_pending("방", pending_entry("k1", "오래된.pdf", 1024, &long_ago));
         let mut expired = pending_entry("k2", "만료.pdf", 1024, &now_kst_string());
         expired.expiry = Some("2026-08-01".to_string());
@@ -6249,7 +6250,7 @@ pub(crate) mod tests {
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
         // An unrecognised arrival here would be dropped or declared declined.
-        let pressed = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
         let mut entry = pending_entry("late", "garden.pdf", 1024, &pressed);
         if awaiting {
             entry.awaiting = Some(AWAITING_CONFIRMATION.into());
@@ -6289,7 +6290,7 @@ pub(crate) mod tests {
 
     fn legacy_pending_ring(state_dir: &Path, awaiting: Option<&str>) -> (FileRing, SystemTime) {
         // The old writer stamped the entry after Save returned, even on timeout.
-        let recorded = state::fmt_kst(&(state::now_kst() - chrono::Duration::days(4)));
+        let recorded = state::fmt_kst(&(state::now_kst() - jiff::Span::new().days(4)));
         let file = serde_json::json!({
             "rings": {}, "seeded": true,
             "pending": {"Orchard": [{
@@ -6299,8 +6300,8 @@ pub(crate) mod tests {
             }]}
         });
         fs::write(state_dir.join("files.json"), file.to_string()).unwrap();
-        let time = chrono::DateTime::parse_from_rfc3339(&recorded).unwrap();
-        (FileRing::load(state_dir), time.into())
+        let time = state::parse_rfc3339(&recorded).unwrap();
+        (FileRing::load(state_dir), time.try_into().unwrap())
     }
 
     #[test]
@@ -6328,9 +6329,8 @@ pub(crate) mod tests {
 
             // Adding a new press and restarting must preserve each entry's cutoff.
             let current = pending_entry("new", "seed.pdf", 1024, &now_kst_string());
-            let start = SystemTime::from(
-                chrono::DateTime::parse_from_rfc3339(&current.pressed_at).unwrap(),
-            );
+            let start =
+                SystemTime::try_from(state::parse_rfc3339(&current.pressed_at).unwrap()).unwrap();
             let seed = root.path().join(&current.name);
             fs::write(&seed, [0; 1024]).unwrap();
             fs::File::open(&seed)
@@ -6390,7 +6390,7 @@ pub(crate) mod tests {
             let root = TempDir::new().unwrap();
             let sync = TempDir::new().unwrap();
             let mut ring = FileRing::default();
-            let pressed = state::now_kst() - chrono::Duration::minutes(2);
+            let pressed = state::now_kst() - jiff::Span::new().minutes(2);
             let entry = pending_entry("p", "garden.pdf", 1024, &state::fmt_kst(&pressed));
             let dir = if in_room {
                 root.path().join(&entry.slug)
@@ -6401,7 +6401,7 @@ pub(crate) mod tests {
             let exact = dir.join(&entry.name);
             fs::write(&exact, [0; 1024]).unwrap();
             let cutoff =
-                SystemTime::from(chrono::DateTime::parse_from_rfc3339(&entry.pressed_at).unwrap());
+                SystemTime::try_from(state::parse_rfc3339(&entry.pressed_at).unwrap()).unwrap();
             let file = fs::File::open(&exact).unwrap();
             file.set_modified(cutoff - Duration::from_secs(1)).unwrap();
             ring.add_pending("Orchard", entry);
