@@ -36,26 +36,65 @@ next_steps() {
   log "Choose a room and data folder / 방 및 저장 경로 선택: $AKAKAO_LINK setup --lang en"
   log "한국어 안내: $AKAKAO_LINK setup --lang ko"
 }
-if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
-  if [[ ! -L "$INSTALL_DIR" && ! -L "$BIN_DIR" && -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" &&
-        -L "$AKAKAO_LINK" && -f "$BIN_DIR/installed.sha256" ]] &&
-     (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256); then
-    log "Already installed. No changes / 이미 설치되어 있습니다. 변경 사항이 없습니다."
-    next_steps
-    exit 0
+previous="$INSTALL_DIR/bin.previous"
+verify_install() {
+  local file
+  [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" ]] ||
+    die "Check the profile owner and directory links / 프로필 소유자와 링크를 확인하세요."
+  if [[ -e "$previous" || -L "$previous" ]]; then
+    die "Interrupted upgrade. Check bin.previous and follow README recovery steps / 이전 설치 폴더를 확인하고 README에 따라 복구하세요."
   fi
-  die "Existing profile kept. Review it before installation / 기존 프로필을 보존했습니다. 설치 전 내용을 확인하세요."
+  [[ ! -L "$BIN_DIR" && -d "$BIN_DIR" && -O "$BIN_DIR" ]] ||
+    die "Check the bin folder and its owner / bin 폴더와 소유자를 확인하세요."
+  [[ ! -L "$BIN_DIR/installed.sha256" && -f "$BIN_DIR/installed.sha256" ]] ||
+    die "Missing bin/installed.sha256. Back up the profile and follow README upgrade steps / 설치 기록이 없습니다. 프로필을 백업하고 README를 확인하세요."
+  for file in "$BIN" "$BIN_DIR/agent-kakao-driver" "$BIN_DIR/installed.sha256"; do
+    [[ ! -L "$file" && -f "$file" && -O "$file" ]] ||
+      die "Check program and receipt ownership and links / 프로그램과 설치 기록의 소유자 및 링크를 확인하세요."
+  done
+  # Never remove unrelated files when retiring the old directory.
+  (shopt -s dotglob nullglob; files=("$BIN_DIR"/*); [[ ${#files[@]} == 3 ]]) ||
+    die "Move unrelated files out of bin first / bin 안의 다른 파일을 먼저 옮기세요."
+  [[ -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" && -L "$AKAKAO_LINK" ]] &&
+    (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256) ||
+    die "Check the akakao link and installed program hashes / akakao 링크와 설치한 프로그램의 해시를 확인하세요."
+}
+
+upgrade=false
+if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+  verify_install
+  upgrade=true
+  log "Stop the relay and its login job first. Upgrade both programs? No service will be started or restarted."
+  log "릴레이와 로그인 작업을 먼저 중지하세요. 두 프로그램을 업데이트할까요? 서비스를 시작하거나 재시작하지 않습니다."
+else
+  log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
 fi
-printf '%s\n' "Install the relay, driver and akakao link? Source builds use a local signing identity in your login keychain." \
-  "릴레이, 드라이버와 akakao 링크를 설치할까요? 소스 빌드는 로그인 키체인의 로컬 서명 인증서를 사용합니다." \
-  "Type yes to confirm / 동의하면 예를 입력하세요."
+log "Source builds use a local signing identity in your login keychain / 소스 빌드는 로그인 키체인의 로컬 서명 인증서를 사용합니다."
+log "Type yes to confirm / 동의하면 예를 입력하세요."
 if ! IFS= read -r consent || [[ "$consent" != yes && "$consent" != 예 ]]; then
   log "Cancelled / 취소했습니다."
   exit 0
 fi
 
-# No installation profile exists during build and signing.
-stage="$(mktemp -d "$HOME/.akakao-install.XXXXXXXX")"
+# The daemon, onboarding and uninstall lock the receipt. The shell keeps
+# both open file descriptions locked through the directory replacement.
+lock_receipt() {
+  perl -MFcntl=:flock -e '
+    flock(STDIN, LOCK_EX | LOCK_NB) or exit 1;
+    my @opened = stat STDIN;
+    my @current = lstat $ARGV[0];
+    exit 1 unless @current && $opened[0] == $current[0] && $opened[1] == $current[1];
+  ' "$1" || die "Installation busy or changed. Stop the relay and retry / 설치 중이거나 변경됐습니다. 릴레이를 중지하고 다시 시도하세요."
+}
+stage_parent="$HOME"
+if $upgrade; then
+  exec 9< "$BIN_DIR/installed.sha256"
+  lock_receipt "$BIN_DIR/installed.sha256" <&9
+  stage_parent="$INSTALL_DIR"
+fi
+
+# Stage both programs and the receipt before changing the profile.
+stage="$(mktemp -d "$stage_parent/.akakao-install.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 BIN_DIR="$stage/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
@@ -93,15 +132,46 @@ fi
 "$BIN" --help >/dev/null 2>&1 || die "Check archive and signatures / 원본 파일과 서명을 확인하세요."
 log "Relay and driver ready / 릴레이와 드라이버 준비 완료"
 
+for program in "$BIN" "$BIN_DIR/agent-kakao-driver"; do
+  [[ -f "$program" && ! -L "$program" && -x "$program" ]] ||
+    die "Check staged program permissions / 준비한 실행 파일의 권한을 확인하세요."
+done
 (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver > installed.sha256)
 # Refuse a profile or link created by another process during the build.
 BIN_DIR="$INSTALL_DIR/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
 check_akakao_link
-mkdir "$INSTALL_DIR"
-mv "$stage/bin" "$BIN_DIR"
-if [[ ! -L "$AKAKAO_LINK" ]]; then
-  mkdir -p "$(dirname "$AKAKAO_LINK")"
-  ln -s "$BIN" "$AKAKAO_LINK"
+upgrade_install() {
+  verify_install
+  if cmp -s "$stage/bin/installed.sha256" "$BIN_DIR/installed.sha256"; then
+    log "Already installed. No changes / 이미 설치되어 있습니다. 변경 사항이 없습니다."
+    return
+  fi
+  lock_receipt "$BIN_DIR/installed.sha256" <&9
+  exec 8< "$stage/bin/installed.sha256"
+  lock_receipt "$stage/bin/installed.sha256" <&8
+  # Each rename moves a complete pair with its receipt. The old directory
+  # stays outside the disposable stage until the new pair is in place.
+  mv "$BIN_DIR" "$previous"
+  if ! mv "$stage/bin" "$BIN_DIR"; then
+    if [[ ! -e "$BIN_DIR" && ! -L "$BIN_DIR" ]]; then
+      mv "$previous" "$BIN_DIR" || die "Restore bin.previous as bin / bin.previous를 bin으로 복구하세요."
+    fi
+    die "Upgrade failed. Check bin before retrying / 업데이트 실패. bin 폴더를 확인하세요."
+  fi
+  rm "$previous/agent-kakao-relay" "$previous/agent-kakao-driver" "$previous/installed.sha256"
+  rmdir "$previous"
+  log "Upgraded. Start the relay when ready / 업데이트했습니다. 준비되면 릴레이를 시작하세요."
+}
+
+if $upgrade; then
+  upgrade_install
+else
+  mkdir "$INSTALL_DIR"
+  mv "$stage/bin" "$BIN_DIR"
+  if [[ ! -L "$AKAKAO_LINK" ]]; then
+    mkdir -p "$(dirname "$AKAKAO_LINK")"
+    ln -s "$BIN" "$AKAKAO_LINK"
+  fi
 fi
 next_steps

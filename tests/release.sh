@@ -8,9 +8,10 @@ mock="$root/mock"
 repo="$root/repo"
 mkdir -p "$mock" "$root/home" "$repo"/{docs,scripts,deploy,vendor/cli-output}
 for cmd in bash awk cat chmod cmp cp dirname grep gzip head id install jq ln mkdir mktemp mv \
-           python3 readlink rm sed shasum tar tr; do
+           perl python3 readlink rm rmdir sed tar tr; do
   ln -s "$(command -v "$cmd")" "$mock/$cmd"
 done
+ln -s "$(command -v shasum)" "$mock/real-shasum"
 # Keep the policy gate out of every credential-bearing workflow path.
 if grep -E 'APPLE_|KEYCHAIN_PASSWORD|secrets[.[]|pull_request_target' .github/workflows/ci.yml; then
   echo "PR checks must be credential-free" >&2; exit 1
@@ -66,6 +67,7 @@ cat > "$mock/tool" <<'STUB'
 #!/bin/bash
 set -eu
 tool="${0##*/}"
+g2=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
 last="${!#}"
 [[ -z "${APPLE_CERTIFICATE:-}${APPLE_CERTIFICATE_PASSWORD:-}${KEYCHAIN_PASSWORD:-}${APPLE_API_KEY:-}${APPLE_API_KEY_ID:-}${APPLE_API_ISSUER_ID:-}" ]]
 case "$tool" in
@@ -81,10 +83,66 @@ case "$tool" in
     echo 'mock driver' > "$5/agent-kakao-driver" ;;
   security)
     case "$1" in
-      create-keychain|unlock-keychain|set-keychain-settings|import|set-key-partition-list|delete-keychain) ;;
-      find-identity) printf '1) %040d "Developer ID Application: Test"\n' 1 ;;
+      list-keychains)
+        [[ "$2" == -d && "$3" == user ]]
+        if [[ $# == 3 ]]; then
+          if [[ "${MODE:-}" == bad-list ]]; then echo unreadable; exit 0; fi
+          printf '    "%s"\n' "$HOME/key chains/first" "$HOME/second"
+          echo saved >> "$HOME/events"
+        else
+          [[ "$4" == -s ]]
+          shift 4
+          if [[ $# == 3 ]]; then
+            [[ "$1" == "$RUNNER_TEMP"/relay-sign.*/signing.keychain-db ]]
+            echo added >> "$HOME/events"
+            shift
+          else
+            [[ $# == 2 ]]
+            echo restored >> "$HOME/events"
+          fi
+          [[ "$1" == "$HOME/key chains/first" && "$2" == "$HOME/second" ]]
+        fi ;;
+      create-keychain) grep -Fxq saved "$HOME/events" ;;
+      unlock-keychain|set-keychain-settings|set-key-partition-list) ;;
+      delete-keychain)
+        grep -Fxq restored "$HOME/events"
+        echo deleted >> "$HOME/events" ;;
+      find-certificate)
+        [[ "$*" == "-a -Z -c Developer ID Certification Authority" ]]
+        grep -Fxq added "$HOME/events"
+        if [[ "${MODE:-}" == unavailable ]]; then exit 1; fi
+        if [[ "${MODE:-}" == accepted ]]; then exit 44; fi
+        if [[ "${MODE:-}" == preinstalled ]]; then
+          echo "SHA-256 hash: $g2"
+        else
+          echo "SHA-256 hash: different"
+        fi ;;
+      import)
+        if [[ "$2" == */DeveloperIDG2CA.cer ]]; then
+          [[ $# == 4 && "$3" == -k && "$4" == "${2%/*}/signing.keychain-db" ]]
+          echo intermediate >> "$HOME/events"
+        else
+          [[ "$2" == */identity.p12 ]]
+        fi ;;
+      find-identity)
+        grep -Fxq added "$HOME/events"
+        if [[ "${MODE:-}" != preinstalled ]]; then grep -Fxq intermediate "$HOME/events"; fi
+        printf '1) %040d "Developer ID Application: Test"\n' 1 ;;
       *) exit 40 ;;
     esac ;;
+  curl)
+    [[ "$last" == https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer ]]
+    [[ "$*" == *" --proto =https "* ]]
+    echo fetch >> "$HOME/events"
+    echo fixture ;;
+  shasum)
+    if [[ "$last" == */DeveloperIDG2CA.cer ]]; then
+      [[ "$1" == -a && "$2" == 256 && "$(cat "$last")" == fixture ]]
+      if [[ "${MODE:-}" == wrong-digest ]]; then g2=invalid; fi
+      printf '%s  %s\n' "$g2" "$last"
+    else
+      exec real-shasum "$@"
+    fi ;;
   base64) cat >/dev/null; echo synthetic ;;
   codesign)
     service=com.staix.agent-kakao-relay
@@ -125,11 +183,11 @@ case "$tool" in
 esac
 STUB
 chmod +x "$mock/tool"
-for cmd in cargo swift security base64 codesign ditto xcrun spctl uname launchctl open; do ln -s tool "$mock/$cmd"; done
+for cmd in cargo swift security curl shasum base64 codesign ditto xcrun spctl uname launchctl open; do ln -s tool "$mock/$cmd"; done
 cd "$repo"
 isolated() {
   env -i PATH="$mock" HOME="$root/home" TMPDIR="$root" RUNNER_TEMP="$root" \
-    GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF_PROTECTED=true \
+    CI=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=macOS GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF_PROTECTED=true \
     GITHUB_REF=refs/tags/v0.3.0-rc.1 GITHUB_REF_NAME=v0.3.0-rc.1 GITHUB_SHA="$(printf '%040d' 1)" \
     APPLE_TEAM_ID=TEAMSAMPLE "$@"
 }
@@ -146,11 +204,24 @@ isolated scripts/build-candidate.sh comparison
 cmp unsigned/service.sha256 comparison/service.sha256
 echo excluded > unsigned/first/unrelated
 refused isolated scripts/sign-macos-release.sh unsigned
+refused sign_pair CI=false
+refused sign_pair RUNNER_ENVIRONMENT=self-hosted
+refused sign_pair RUNNER_OS=Linux
 refused sign_pair GITHUB_EVENT_NAME=pull_request
 refused sign_pair GITHUB_REF=refs/heads/main
 refused sign_pair GITHUB_REF_PROTECTED=false
 refused sign_pair APPLE_API_KEY=
 [[ ! -e "$root/home/events" ]]
+refused sign_pair MODE=bad-list
+[[ ! -e "$root/home/events" ]]
+refused sign_pair MODE=unavailable
+grep -q 'G2' "$root/log"
+[[ "$(cat "$root/home/events")" == "$(printf 'saved\nadded\nrestored\ndeleted')" ]]
+: > "$root/home/events"
+refused sign_pair MODE=wrong-digest
+grep -q 'G2' "$root/log"
+[[ "$(cat "$root/home/events")" == "$(printf 'saved\nadded\nfetch\nrestored\ndeleted')" ]]
+: > "$root/home/events"
 refused sign_pair MODE=mismatch
 refused sign_pair STAMP=none
 refused sign_pair TEAM=OTHER
@@ -158,8 +229,13 @@ refused sign_pair MODE=refused
 if grep -Eq 'accepted|assess' "$root/home/events"; then exit 1; fi
 [[ ! -e output ]]
 : > "$root/home/events"
+sign_pair MODE=preinstalled
+if grep -Eq 'fetch|intermediate' "$root/home/events"; then exit 1; fi
+grep -Fxq restored "$root/home/events"
+: > "$root/home/events"
 sign_pair MODE=accepted
 [[ "$(grep -c '^sign$' "$root/home/events")" == 4 ]]
+[[ "$(grep -v '^sign$' "$root/home/events")" == "$(printf 'saved\nadded\nfetch\nintermediate\naccepted\nrestored\ndeleted')" ]]
 refused isolated SOURCE='Unnotarized Developer ID' deploy/build-bundle.sh unsigned output
 [[ ! -e output ]]
 : > "$root/home/events"
@@ -186,4 +262,28 @@ for program in agent-kakao-relay agent-kakao-driver; do
   cmp "unsigned/first/$program" "$root/home/.agent-kakao-relay/bin/$program"
 done
 [[ "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
-echo "release: synthetic signing, archive, policy and setup checks passed"
+# Upgrade from another verified pair without signing either program locally.
+profile="$root/home/.agent-kakao-relay"
+mkdir "$profile/state"
+echo example > "$profile/config.yaml"
+echo fixture > "$profile/state/dedupe.json"
+echo sample > "$profile/ui.token"
+echo '# next version' >> "$bundle/bin/agent-kakao-relay-arm64"
+echo 'next version' >> "$driver"
+isolated "$bundle/setup.sh" > "$root/log" <<< no
+cmp unsigned/first/agent-kakao-relay "$profile/bin/agent-kakao-relay"
+refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
+for program in agent-kakao-relay agent-kakao-driver; do
+  cmp "unsigned/first/$program" "$profile/bin/$program"
+done
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+grep -q Upgraded "$root/log"
+for program in agent-kakao-relay agent-kakao-driver; do
+  cmp "$bundle/bin/$program-arm64" "$profile/bin/$program"
+done
+(cd "$profile/bin" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp - installed.sha256)
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+grep -q 'Already installed' "$root/log"
+[[ "$(cat "$profile/config.yaml")" == example && "$(cat "$profile/state/dedupe.json")" == fixture ]]
+[[ "$(cat "$profile/ui.token")" == sample && "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
+echo "release: synthetic signing, archive, policy, setup and upgrade checks passed"
