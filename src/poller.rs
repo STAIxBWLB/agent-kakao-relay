@@ -517,7 +517,7 @@ fn poll_once_with_guard(
     let published = match crate::rooms::read_rooms_file(&sync_root) {
         Ok(file) => file,
         Err(error) => {
-            block_collection(&mut report, runtime, state_dir, error);
+            registry_blocked(&mut report, runtime, state_dir, error);
             return report;
         }
     };
@@ -575,7 +575,7 @@ fn poll_once_with_guard(
     runtime.kakao_detail = Some(probe.detail);
 
     if let Some(reason) = probe.block {
-        block_collection(&mut report, runtime, state_dir, reason);
+        driver_blocked(&mut report, runtime, state_dir, reason);
         return report;
     }
     // Before the first guard: an awaiting Save confirmation turns off its
@@ -595,7 +595,7 @@ fn poll_once_with_guard(
         Ok(true) => state::log_line(state_dir, "chats-tab guard: switched KakaoTalk to Chats"),
         Ok(false) => {}
         Err(err) => {
-            block_collection(&mut report, runtime, state_dir, err);
+            driver_blocked(&mut report, runtime, state_dir, err);
             return report;
         }
     }
@@ -614,12 +614,12 @@ fn poll_once_with_guard(
     // and filing, and do not derive fresh assignments if it disappeared.
     let latest = match crate::rooms::read_rooms_file(&sync_root) {
         Ok(None) if published.is_some() => {
-            block_collection(&mut report, runtime, state_dir, "Cannot load rooms/rooms.json after scanning. Restore the registry before retrying.".into());
+            registry_blocked(&mut report, runtime, state_dir, "Cannot load rooms/rooms.json after scanning. Restore the registry before retrying.".into());
             return report;
         }
         Ok(file) => file,
         Err(error) => {
-            block_collection(&mut report, runtime, state_dir, error);
+            registry_blocked(&mut report, runtime, state_dir, error);
             return report;
         }
     };
@@ -829,7 +829,7 @@ fn poll_once_with_guard(
             state_dir,
             quiet,
         ) {
-            block_collection(&mut report, runtime, state_dir, err);
+            driver_blocked(&mut report, runtime, state_dir, err);
             break;
         }
         // A protected Save owner must stay open even if its file backend is disabled.
@@ -891,7 +891,7 @@ fn poll_once_with_guard(
                 chat.name,
                 focus_retry_delays.len(),
             );
-            block_collection(&mut report, runtime, state_dir, reason);
+            driver_blocked(&mut report, runtime, state_dir, reason);
             break;
         }
         count.native_failures = u32::from(read.is_err());
@@ -1345,7 +1345,7 @@ fn poll_once_with_guard(
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
-            block_collection(
+            driver_blocked(
                 &mut report,
                 runtime,
                 state_dir,
@@ -1712,13 +1712,26 @@ fn kst_today() -> jiff::civil::Date {
     crate::rooms::today_kst()
 }
 
-fn block_collection(
+fn registry_blocked(
+    report: &mut CycleReport,
+    runtime: &mut RuntimeInfo,
+    state_dir: &Path,
+    error: String,
+) {
+    runtime.driver_block = None;
+    report.collection_blocked = true;
+    runtime.last_cycle_finished = Some(state::now_kst_string());
+    note_block(state_dir, runtime, &error);
+}
+
+fn driver_blocked(
     report: &mut CycleReport,
     runtime: &mut RuntimeInfo,
     state_dir: &Path,
     error: String,
 ) {
     report.collection_blocked = true;
+    runtime.driver_block = Some(error.clone());
     runtime.kakao_ready = Some(false);
     runtime.kakao_detail = Some(error.clone());
     runtime.last_cycle_finished = Some(state::now_kst_string());
@@ -1767,9 +1780,60 @@ impl BlockBackoff {
     }
 }
 
+/// A blocked manual attempt or yesterday's daily run can otherwise hold
+/// sends until the next scheduled collection. No runtime lock spans I/O.
+#[derive(Default)]
+struct IdleRecovery {
+    backoff: BlockBackoff,
+    retry: Option<std::time::Instant>,
+}
+
+impl IdleRecovery {
+    fn check(
+        &mut self,
+        dir: &Path,
+        runtime: &std::sync::RwLock<RuntimeInfo>,
+        now: std::time::Instant,
+        probe: impl FnOnce() -> bool,
+    ) {
+        let reason = {
+            let rt = runtime.read().unwrap();
+            rt.driver_block
+                .clone()
+                .filter(|r| rt.block_logged.as_ref() == Some(r))
+        };
+        let Some(reason) = reason else {
+            *self = Self::default();
+            return;
+        };
+        if state::is_paused(dir) || crate::room_rename::pending(dir) {
+            return;
+        }
+        if self.retry.is_none() {
+            self.retry = Some(now + self.backoff.next_delay());
+            return;
+        }
+        if !retry_ready(now, self.retry) {
+            return;
+        }
+        self.retry = Some(now + self.backoff.next_delay());
+        if !probe() || state::is_paused(dir) || crate::room_rename::pending(dir) {
+            return;
+        }
+        let mut rt = runtime.write().unwrap();
+        if rt.block_logged.as_ref() == Some(&reason) && rt.driver_block.as_ref() == Some(&reason) {
+            rt.kakao_ready = Some(true);
+            rt.kakao_detail = Some("KakaoTalk is ready".into());
+            note_unblocked(dir, &mut rt);
+            *self = Self::default();
+        }
+    }
+}
+
 /// Any cycle that ends unblocked, scheduled or manual, ends the logged block
 /// state, so the next block is logged again.
 fn note_unblocked(state_dir: &Path, runtime: &mut RuntimeInfo) {
+    runtime.driver_block = None;
     if runtime.block_logged.take().is_some() {
         state::log_line(state_dir, "collection unblocked");
     }
@@ -1796,6 +1860,9 @@ fn blocked_before_cycle(
     state_dir: &Path,
     runtime: &mut RuntimeInfo,
 ) -> Duration {
+    if !error.starts_with(CONFIG_BLOCK) {
+        runtime.driver_block = Some(error.to_owned());
+    }
     note_block(state_dir, runtime, error);
     backoff.next_delay()
 }
@@ -2090,6 +2157,7 @@ pub fn run_loop(
     let mut last_send_attempt: Option<std::time::Instant> = None;
     let mut backoff = BlockBackoff::default();
     let mut config_backoff = BlockBackoff::default();
+    let mut recovery = IdleRecovery::default();
     let mut claim_logged: Option<jiff::civil::Date> = None;
     let mut kmsg_note_logged = false;
     loop {
@@ -2243,13 +2311,28 @@ pub fn run_loop(
             ));
         }
 
+        if config.send.enabled
+            && !ran_cycle
+            && config.schedule.is_some()
+            && !collection_due(&config, &state_dir, &now, elapsed)
+        {
+            recovery.check(&state_dir, &runtime, std::time::Instant::now(), || {
+                let Ok(_workflow) = kakao::WORKFLOW.try_lock() else {
+                    return false;
+                };
+                KakaoClient::resolve(&config)
+                    .is_ok_and(|client| kakao::passive_ready(client.driver()))
+            });
+        } else {
+            recovery = IdleRecovery::default();
+        }
         // Sending remains independent of collection cadence and is still
         // completely gated by send.enabled.
         let send_due = send_queue_due(
             &config,
             &runtime.read().unwrap(),
             ran_cycle,
-            state::is_paused(&state_dir),
+            state::is_paused(&state_dir) || crate::room_rename::pending(&state_dir),
             last_send_attempt,
         );
         if send_due {
@@ -3137,6 +3220,7 @@ pub(crate) mod tests {
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
+  probe) cat "$0.probe" ;;
   status)
     reply="$0.status"
     if [ -f "$reply" ]; then cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0; fi
@@ -5260,7 +5344,7 @@ esac
             take_pending_manual(&mut rt).unwrap();
             let mut report = CycleReport::default();
             if outcome == ManualState::Blocked {
-                block_collection(&mut report, &mut rt, dir, "driver locked".into());
+                driver_blocked(&mut report, &mut rt, dir, "driver locked".into());
             } else {
                 report.rooms = vec![RoomCycleCount::default(); attempted];
                 if failed > 0 {
@@ -5460,6 +5544,122 @@ esac
                 assert!(!dir.join("dedupe.json").exists());
             }
         }
+    }
+
+    #[test]
+    fn idle_queue_recovers_after_a_blocked_manual_run_or_midnight() {
+        for manual in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, driver) = native_rig(dir, &["Fixture"]);
+            config.schedule = Some(crate::config::ScheduleConfig::default());
+            config.send.enabled = true;
+            let evening = jiff::civil::Date::new(2026, 8, 23)
+                .unwrap()
+                .at(23, 59, 0, 0)
+                .to_zoned_datetime(state::kst())
+                .unwrap();
+            let when = if manual {
+                assert!(state::claim_daily_run(dir, evening.date()).unwrap());
+                evening
+            } else {
+                assert!(collection_due(&config, dir, &evening, None));
+                jiff::civil::Date::new(2026, 8, 24)
+                    .unwrap()
+                    .at(0, 1, 0, 0)
+                    .to_zoned_datetime(state::kst())
+                    .unwrap()
+            };
+            let mut rt = RuntimeInfo {
+                cycle_kind: Some(if manual { "manual" } else { "scheduled" }),
+                ..Default::default()
+            };
+            let report = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| {
+                Err("temporary window block".into())
+            });
+            assert!(report.collection_blocked && report.rooms.is_empty());
+            assert!(!collection_due(&config, dir, &when, None));
+            let rt = std::sync::RwLock::new(rt);
+            let mut recovery = IdleRecovery::default();
+            let now = std::time::Instant::now();
+            let due = || {
+                send_queue_due(
+                    &config,
+                    &rt.read().unwrap(),
+                    false,
+                    state::is_paused(dir),
+                    None,
+                )
+            };
+            let calls = driver_args(&driver).len();
+            let probe = || kakao::passive_ready(&driver);
+            recovery.check(dir, &rt, now, || panic!("wait for backoff"));
+            assert!(!due());
+            std::fs::write(
+                driver.with_extension("probe"),
+                r#"{"ok":true,"ready":false}"#,
+            )
+            .unwrap();
+            recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
+            assert!(!due());
+            let retry = now + BLOCK_RETRY_MIN * 3;
+            recovery.check(dir, &rt, retry - Duration::from_secs(1), || {
+                panic!("too soon")
+            });
+            std::fs::write(
+                driver.with_extension("probe"),
+                r#"{"ok":true,"ready":true}"#,
+            )
+            .unwrap();
+            state::set_paused(dir, true).unwrap();
+            recovery.check(dir, &rt, retry, || panic!("paused"));
+            assert!(!due());
+            state::set_paused(dir, false).unwrap();
+            let journal = dir.join(crate::room_rename::JOURNAL);
+            std::fs::write(&journal, "{}").unwrap();
+            recovery.check(dir, &rt, retry, || panic!("rename pending"));
+            assert!(!due());
+            std::fs::remove_file(journal).unwrap();
+            recovery.check(dir, &rt, retry, probe);
+            assert!(due());
+            assert_eq!(&driver_args(&driver)[calls..], ["probe", "probe"]);
+            assert!(!dir.join("dedupe.json").exists());
+        }
+    }
+
+    #[test]
+    fn idle_queue_rejects_unknown_replies_and_unrelated_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (_, _, driver) = native_rig(dir, &["Fixture"]);
+        for raw in [
+            "",
+            "{}",
+            r#"{"ok":false,"ready":true}"#,
+            r#"{"ok":true,"ready":"yes"}"#,
+        ] {
+            std::fs::write(driver.with_extension("probe"), raw).unwrap();
+            assert!(!kakao::passive_ready(&driver));
+        }
+        let mut rt = RuntimeInfo::default();
+        registry_blocked(
+            &mut CycleReport::default(),
+            &mut rt,
+            dir,
+            "missing registry".into(),
+        );
+        let rt = std::sync::RwLock::new(rt);
+        let mut recovery = IdleRecovery::default();
+        for now in [
+            std::time::Instant::now(),
+            std::time::Instant::now() + BLOCK_RETRY_MAX,
+        ] {
+            recovery.check(dir, &rt, now, || panic!("not a driver block"));
+        }
+        assert_eq!(
+            rt.read().unwrap().block_logged.as_deref(),
+            Some("missing registry")
+        );
     }
 
     /// A driver block keeps requests pending until a cycle ends it.

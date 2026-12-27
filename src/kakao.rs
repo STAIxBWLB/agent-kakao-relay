@@ -447,6 +447,20 @@ pub struct DriverStatus {
     pub snapshot: Option<String>,
 }
 
+/// Only an explicit ready reply permits an idle queue to recover. Never
+/// fall back to status, which may launch or activate the application.
+pub(crate) fn passive_ready(driver: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        ok: bool,
+        ready: bool,
+    }
+    crate::files::run_driver(driver, &["probe"], DRIVER_STATUS_TIMEOUT)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Reply>(&raw).ok())
+        .is_some_and(|reply| reply.ok && reply.ready)
+}
+
 /// `agent-kakao-driver status`, saving any snapshot under `snapshot_dir`.
 pub fn driver_status(driver: &Path, snapshot_dir: &Path) -> Result<DriverStatus, String> {
     let dir = snapshot_dir.to_string_lossy();

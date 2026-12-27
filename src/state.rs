@@ -765,6 +765,9 @@ pub struct RuntimeInfo {
     /// A driver, rename or configuration block also stops the send queue.
     #[serde(skip)]
     pub block_logged: Option<String>,
+    /// Only this reason may be cleared by a passive driver probe.
+    #[serde(skip)]
+    pub driver_block: Option<String>,
     /// The block a config that would not load replaced: back in force once
     /// the config loads, since only a cycle that runs unblocked ends it.
     #[serde(skip)]

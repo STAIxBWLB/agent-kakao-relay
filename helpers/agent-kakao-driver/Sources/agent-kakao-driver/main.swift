@@ -2007,6 +2007,18 @@ func commandCheck() {
 
 // MARK: - status
 
+/// An idle queue must not launch or activate KakaoTalk, press a button,
+/// open a room or record a snapshot. An unreadable window stays blocked.
+func commandProbe() {
+    guard AXIsProcessTrusted(), let running = runningKakao() else {
+        emit(["ok": true, "ready": false])
+        return
+    }
+    let app = appElement(running, timeout: nativeMessagingTimeout)
+    let windows = elements(app, "AXWindows").map(windowSummary)
+    emit(["ok": true, "ready": readiness(windows).chatUI == true])
+}
+
 /// `status [--snapshot-dir DIR]`: the driver's Accessibility grant,
 /// whether KakaoTalk runs (launching it if not), its main window, and the
 /// readiness `DriverCore.readiness` decides over the window summaries. A
@@ -2206,6 +2218,7 @@ case "open": commandOpen(args)
 case "read": commandRead(args)
 case "chats": commandChats(args)
 case "check": commandCheck()
+case "probe": commandProbe()
 case "status": commandStatus(args)
 case "send": commandSend(args)
 case "expand": commandExpand(CommandLine.arguments)
