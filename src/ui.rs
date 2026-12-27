@@ -2815,7 +2815,7 @@ chats:
         assert!(saved.chat("Next").unwrap().enabled && saved.chat("Existing").is_none());
         assert_eq!(state::LastRead::load(dir).date_of(&slug, "Next"), Some(day));
         assert!(state::RoomsFailing::load(dir).rooms.is_empty());
-        let store = crate::poller::DedupeStore::load(dir);
+        let store = crate::poller::DedupeStore::load(dir).unwrap();
         assert!(store.seen("Next", "hash"));
         store.save(dir).unwrap();
         let data: serde_json::Value = crate::room_rename::read(&dir.join("dedupe.json")).unwrap();

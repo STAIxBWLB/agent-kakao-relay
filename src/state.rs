@@ -237,6 +237,51 @@ fn forbid_real_home_state_dir(state_dir: &Path) {
     );
 }
 
+pub(crate) struct StateLock(pub(crate) fs::File);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can still hold a descriptor between fork and
+        // exec. End the lock with this pass instead of waiting for last close.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+/// The lock file is stable and intentionally never removed: unlinking it
+/// could let two processes lock different inodes at the same path.
+pub(crate) fn try_state_lock(
+    state_dir: &Path,
+    filename: &str,
+    label: &str,
+) -> Result<Option<StateLock>, String> {
+    crate::atomic_file::create_private_dir_all(state_dir)
+        .map_err(|error| format!("cannot create state dir: {error}"))?;
+    let path = state_dir.join(filename);
+    let fd = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map_err(|error| format!("cannot open {label} lock: {error}"))?;
+    let file = fs::File::from(fd);
+    if !file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {label} lock: {error}"))?
+        .is_file()
+    {
+        return Err(format!("{label} lock is not a regular file"));
+    }
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(StateLock(file))),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(format!("cannot lock {label}: {error}")),
+    }
+}
+
 /// Append one timestamped line to `relay.log`, rotating to `relay.log.old`
 /// when the file grows past the size cap.
 pub fn log_line(state_dir: &Path, message: &str) {

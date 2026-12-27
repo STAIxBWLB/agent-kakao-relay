@@ -6,6 +6,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use agent_kakao_relay::config::Config;
 use agent_kakao_relay::kakao::KakaoClient;
@@ -125,6 +128,130 @@ fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[test]
+fn unreadable_dedupe_keeps_prior_marks_after_read_access_returns() {
+    std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    let dedupe = rig.state_dir.join("dedupe.json");
+    // Only the 19:01 message is above the mark. Starting over files all three.
+    let original = br#"{"rings":{},"high_water":{"Sample Buddy":"2026-09-10T19:00:00+09:00"}}"#;
+    fs::write(&dedupe, original).unwrap();
+    fs::set_permissions(&dedupe, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut runtime = RuntimeInfo::default();
+    let cycle = |rt: &mut RuntimeInfo| poll_once(&rig.config, &rig.client, &rig.state_dir, rt);
+    let blocked = cycle(&mut runtime);
+    fs::set_permissions(&dedupe, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(blocked.collection_blocked && blocked.new_messages == 0);
+    assert!(runtime
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("dedupe.json"));
+    assert!(!rig.driver.with_extension("args").exists());
+    assert!(envelope_files(&rig.sync_root).is_empty());
+    assert_eq!(fs::read(&dedupe).unwrap(), original);
+    assert_eq!(cycle(&mut runtime).new_messages, 1);
+    assert_eq!(cycle(&mut runtime).new_messages, 0);
+}
+
+#[test]
+fn malformed_dedupe_is_backed_up_byte_for_byte_and_named_in_log() {
+    std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    let malformed = b"{ malformed synthetic dedupe bytes\n";
+    let dedupe = rig.state_dir.join("dedupe.json");
+    fs::write(&dedupe, malformed).unwrap();
+    let report = poll_once(
+        &rig.config,
+        &rig.client,
+        &rig.state_dir,
+        &mut RuntimeInfo::default(),
+    );
+    assert_eq!(report.new_messages, 3);
+    let _: serde_json::Value = serde_json::from_slice(&fs::read(&dedupe).unwrap()).unwrap();
+    let backups: Vec<_> = fs::read_dir(&rig.state_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| fs::read(p).is_ok_and(|bytes| bytes == malformed))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let name = backups[0].file_name().unwrap().to_str().unwrap();
+    let log = fs::read_to_string(rig.state_dir.join("relay.log")).unwrap();
+    assert!(log.contains(name) && !log.contains("malformed synthetic"));
+}
+
+#[test]
+fn collectors_sharing_state_refuse_overlap_across_processes() {
+    std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
+    let mut r = rig();
+    const CHILD: &str = "AGENT_KAKAO_RELAY_TEST_SECOND_COLLECTOR";
+    if std::env::var_os(CHILD).is_some() {
+        let root = std::env::current_dir().unwrap();
+        assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(root.join("agent-kakao-driver.entered").is_file());
+        r.config.ui.bind = "127.0.0.1:8892".into();
+        let mut runtime = RuntimeInfo::default();
+        let blocked = poll_once(&r.config, &r.client, &root.join("state"), &mut runtime);
+        assert!(blocked.collection_blocked);
+        assert!(runtime
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("another collector"));
+        assert!(!r.driver.with_extension("args").exists());
+        return;
+    }
+
+    // Keep the first read in progress until the second process has exited.
+    // A blocking lock would let the fake read time out and fail the test.
+    r.config.ui.bind = "127.0.0.1:8891".into();
+    let script = fs::read_to_string(&r.driver).unwrap().replace(
+        "  read)\n",
+        r#"  read)
+    : > "$0.entered"
+    n=0
+    while [ ! -f "$0.release" ]; do
+      [ "$n" -lt 120 ] || exit 4
+      sleep 0.05
+      n=$((n + 1))
+    done
+"#,
+    );
+    fs::write(&r.driver, script).unwrap();
+    let entered = r.driver.with_extension("entered");
+    let release = r.driver.with_extension("release");
+    let root = r._tmp.path().to_owned();
+    let first = thread::spawn(move || {
+        let _keep = r._tmp;
+        run_manual_cycle(
+            &r.config,
+            &r.config.managed_chats(),
+            &r.client,
+            &r.state_dir,
+            &Default::default(),
+        )
+    });
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !entered.exists() && Instant::now() < limit {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(entered.exists());
+    let second = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "collectors_sharing_state_refuse_overlap_across_processes",
+        ])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    fs::write(release, "").unwrap();
+    let result = first.join().unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(result.new_messages, 3);
 }
 
 #[test]
