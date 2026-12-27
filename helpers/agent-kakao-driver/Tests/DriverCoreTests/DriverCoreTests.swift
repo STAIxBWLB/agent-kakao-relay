@@ -6,6 +6,14 @@ import Testing
 
 let title = "Garden Club"
 
+@Test func rowChildrenPreserveStrictReadFailuresAndAcceptChildlessRows() {
+    #expect(rowChildren(nil, as: String.self) == nil)
+    #expect(rowChildren(["AXChildren": "wrong" as NSString], as: String.self) == nil)
+    #expect(rowChildren([:], as: String.self) == [])
+    #expect(rowChildren(["AXChildren": [] as NSArray], as: String.self) == [])
+    #expect(rowChildren(["AXChildren": ["leaf"] as NSArray], as: String.self) == ["leaf"])
+}
+
 @Test func saveChecksBothFileLabelsAndRejectsLegacyArguments() {
     #expect(checkedSaveIndex("v2:3") == 3)
     #expect(checkedSaveIndex("3") == nil)

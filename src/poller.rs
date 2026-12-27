@@ -566,11 +566,16 @@ fn poll_once_with_guard(
             .filter(|_| files_requested)
             .and_then(|dir| files::dir_snapshot(&dir).err())
     });
-    if let Some(reason) = unavailable {
-        let error = format!("files: no file saved: {reason}");
-        state::log_line(state_dir, &error);
-        runtime.push_error(error);
-        report.files_deferred = Some(reason);
+    if unavailable != runtime.files_preflight_logged {
+        if let Some(reason) = &unavailable {
+            let error = format!("files: no file saved: {reason}");
+            state::log_line(state_dir, &error);
+            runtime.push_error(error);
+        }
+        runtime.files_preflight_logged.clone_from(&unavailable);
+    }
+    if unavailable.is_some() {
+        report.files_deferred = unavailable;
         files_on = false;
         files_requested = false;
     }
@@ -6365,6 +6370,49 @@ esac
                 .as_deref()
                 .is_some_and(|e| e.contains(cause)));
         }
+    }
+
+    #[test]
+    fn blocked_retries_report_file_preflight_once_until_it_changes_or_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+        set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+        let mut runtime = RuntimeInfo::default();
+        let mut cycle = |reason: Option<&str>, logged: usize| {
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            match reason {
+                Some(cause) => assert!(report
+                    .files_deferred
+                    .as_deref()
+                    .is_some_and(|s| s.contains(cause))),
+                None => assert!(report.files_deferred.is_none()),
+            }
+            let prefix = "files: no file saved:";
+            assert_eq!(log_count(dir, prefix), logged);
+            assert_eq!(
+                runtime.errors.iter().filter(|e| e.contains(prefix)).count(),
+                logged
+            );
+        };
+
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 1);
+        cycle(Some("download folder"), 1);
+        let ring = dir.join("files.json");
+        std::fs::create_dir(&ring).unwrap();
+        cycle(Some("files.json"), 2);
+        cycle(Some("files.json"), 2);
+        std::fs::remove_dir(&ring).unwrap();
+        cycle(Some("download folder"), 3);
+        std::fs::create_dir(&downloads).unwrap();
+        cycle(None, 3);
+        std::fs::remove_dir(&downloads).unwrap();
+        cycle(Some("download folder"), 4);
+        assert_eq!(log_count(dir, "collection blocked:"), 1);
     }
 
     #[test]

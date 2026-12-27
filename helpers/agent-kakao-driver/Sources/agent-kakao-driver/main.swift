@@ -605,18 +605,15 @@ func rowInfo(_ row: AXUIElement) -> RowInfo {
             default:
                 break
             }
-            if let children = attrs["AXChildren"] {
-                guard let kids = children as? [AXUIElement] else {
-                    info.complete = false
-                    continue
-                }
-                walk(kids, depth: depth + 1)
+            guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
+                info.complete = false
+                continue
             }
+            walk(kids, depth: depth + 1)
         }
     }
-    guard let attrs = try? readAttrs(row, ["AXChildren"], strict: true).get(),
-        let kids = attrs["AXChildren"] as? [AXUIElement]
-    else {
+    let attrs = try? readAttrs(row, ["AXChildren"], strict: true).get()
+    guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
         info.complete = false
         return info
     }

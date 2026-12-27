@@ -324,6 +324,16 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
         && deadItems == 0
 }
 
+/// A successful strict read can omit AXChildren for a leaf, including
+/// the final transcript row. A failed read or malformed value is unsafe.
+public func rowChildren<Element>(
+    _ attributes: [String: AnyObject]?, as _: Element.Type
+) -> [Element]? {
+    guard let attributes else { return nil }
+    guard let children = attributes["AXChildren"] else { return [] }
+    return children as? [Element]
+}
+
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).
 public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
 

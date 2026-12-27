@@ -5105,6 +5105,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn childless_final_row_leaves_the_file_pass_complete() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let rows = parse_helper_rows(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":true}
+{"index":1,"texts":["sprout.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":true}
+{"index":2,"texts":[],"buttons":[],"has_save":false,"complete":true}"#,
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(rows.len(), 3);
+        let ui = FakeUi::new(downloads.path(), rows)
+            .with_save(0, "leaf.pdf", 4)
+            .with_save(1, "sprout.pdf", 4);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::default(),
+            &files_config(downloads.path()),
+            "Garden",
+            "garden",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(report.captured, 2);
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+        assert_eq!(ui.calls(), ["scroll", "list", "save:0", "save:1"]);
+    }
+
+    #[test]
     fn moving_window_does_not_repress_a_saved_occurrence() {
         let downloads = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
