@@ -13,7 +13,7 @@
 # instead gets a designated requirement anchored to the *certificate*
 # (issuer + leaf hash) plus `--identifier`, both of which are constant
 # across local rebuilds signed with this same identity.
-# Public release signing is tracked separately in issue #8.
+# Only source checkouts use this identity. Release bundles keep Developer ID.
 # If the identity is lost or rotated, reapprove each grant. Treat the
 # keychain item it creates as a durable asset of the Mac that runs the relay,
 # not as build output.

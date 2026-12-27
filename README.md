@@ -105,17 +105,21 @@ The last command places the driver beside `target/release/agent-kakao-relay` so 
 
 Read [Risks](#risks) first. Use a new account or a Mac without an existing relay profile. Stop any older relay and its login job first. Never run two relays against one outbox. The installer preserves existing profiles and does no migration.
 
-1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Install Rust and the Xcode command line tools, then clone the repository as shown above. From its root, run the following commands.
+1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Choose the installer for your copy.
+
+   - **Source checkout.** Install Rust and the Xcode command line tools. Clone the repository as shown above and run `./deploy/setup.sh` from its root. Source builds use a reusable signing identity in your login keychain.
+   - **Reviewed Apple silicon candidate.** Compare the archive SHA-256 with the reviewed [candidate record](REVIEW.md#release-candidates) before extracting it. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
+
+   Type `yes` to install the programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. Declining leaves the installation unchanged. Neither installer starts a service or installs KakaoTalk. For an existing installation, follow the upgrade steps below. After installation, run these commands.
 
    ```sh
-   ./deploy/setup.sh
    export PATH="$HOME/.local/bin:$PATH"
    akakao permissions
    ```
 
-   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. For an existing installation, follow the upgrade steps below. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
+   Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
 
-2. Check both grants in the JSON below. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
+2. Check both grants in the JSON output. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
 
    ```sh
    osascript -e 'tell application "System Events" to count processes'
@@ -157,7 +161,7 @@ Stop foreground runs. Review any pending send or rename before proceeding. Run `
 
 ## Configuration
 
-The file is `~/.agent-kakao-relay/config.yaml`. [config.example.yaml](config.example.yaml) explains every key.
+The file is `~/.agent-kakao-relay/config.yaml`. [config.example.yaml](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/config.example.yaml) explains every key.
 If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` to keep the UI token private. Reading a file leaves its permissions unchanged.
 
 | Key | Default | Meaning |
@@ -180,7 +184,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
 | `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
 
-These [defaults](src/config.rs) apply to omitted keys. When the daemon starts without guided setup and the file is missing, `Config::load_or_create` writes a daily schedule at 03:00 with no rooms, no media cache directories, file downloads off and sending off. Source and bundled installs use the same starter.
+These [defaults](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/src/config.rs) apply to omitted keys. When the daemon starts without guided setup and the file is missing, `Config::load_or_create` writes a daily schedule at 03:00 with no rooms, no media cache directories, file downloads off and sending off. Source and bundled installs use the same starter.
 
 ## Local access
 
@@ -201,7 +205,7 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
   curl -q --noproxy '*' -fsS -H @- http://127.0.0.1:8787/api/status
 ```
 
-For writes, add `-H 'Origin: http://127.0.0.1:8787'`. If you changed the address or port, update both the URL and the Origin.
+For writes, add `-H 'Origin: http://127.0.0.1:8787'`. If you changed the address or port, update both the URL and the Origin. For `ui.bind` on port 80, omit the port in the Origin header, as in `-H 'Origin: http://127.0.0.1'`.
 
 The relay creates private directories (0700) and files (0600). It restricts the profile directory when generating or reading the token file. Check older files and synced copies separately. KakaoTalk writes attachments itself, so use a private download folder. The relay restricts new downloads once they arrive and leaves the permissions of pre-existing files it adopts unchanged.
 
