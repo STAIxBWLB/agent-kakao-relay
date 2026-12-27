@@ -118,6 +118,7 @@ files:
   # system-events disables file UI collection: it cannot detect Save dialogs.
   helper: auto
   # Wall-clock budget for one room's file pass, in seconds (0 disables it).
+  # A photo already requested gets its full verification time after the reply.
   room_time_budget_secs: 120
   # Answer KakaoTalk's non-friend download warning after a Save: the driver
   # presses OK once, only on this exact sheet ("This user is not on your

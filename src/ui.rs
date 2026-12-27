@@ -3722,7 +3722,7 @@ chats:
         let photo_journal = state.state_dir.join("photo-pending.json");
         std::fs::write(&photo_journal, b"{ malformed synthetic photo journal").unwrap();
         let mut permissions = std::fs::metadata(&photo_journal).unwrap().permissions();
-        permissions.set_mode(0);
+        permissions.set_mode(0o0);
         std::fs::set_permissions(&photo_journal, permissions).unwrap();
         assert!(crate::files::photos::pending(&state.state_dir));
 

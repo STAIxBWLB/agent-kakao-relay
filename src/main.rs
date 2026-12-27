@@ -902,8 +902,12 @@ fn parse_repair_args(command: &str, args: &[String]) -> Result<RepairArgs, ExitC
 /// that instead of a silently blocked cycle or a SIGKILLed osascript prompt.
 fn doctor() -> ExitCode {
     // Recovery precedes every native operation. Do not launch KakaoTalk
-    // or probe its permissions while a rename blocks the relay.
+    // or probe its permissions during a photo review or a pending rename.
     let state_dir = state::default_state_dir();
+    if let Some(review) = files::photo_review(&state_dir) {
+        output::diagnostic("run doctor", review, Some(files::PHOTO_REVIEW_STEP));
+        return ExitCode::FAILURE;
+    }
     let config_path = config_path();
     if room_rename::pending(&state_dir) {
         let (cause, next) = if room_rename::pending_config_edited(&state_dir, &config_path) {

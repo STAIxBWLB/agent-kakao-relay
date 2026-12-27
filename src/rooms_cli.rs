@@ -30,7 +30,11 @@ fn refused(value: &Value) -> Problem {
     if let Some(detail) = value["detail"].as_str().filter(|s| !s.is_empty()) {
         message.push_str(&format!(" ({detail})"));
     }
-    let next = if value["code"] == "registry_unavailable" {
+    let next = if value["code"] == "photo_review_required"
+        || value["action"] == "review_photo_pending"
+    {
+        crate::files::PHOTO_REVIEW_STEP
+    } else if value["code"] == "registry_unavailable" {
         "Check read access to rooms/rooms.json and restore the existing registry before retrying"
     } else if value["code"] == "kind_conflict" {
         "Check the registered kind in the web UI. Existing room settings are unchanged"
@@ -313,6 +317,22 @@ mod tests {
         let problem =
             refused(&json!({"action":"finish_file_confirmation_then_retry","message":"Refused"}));
         assert!(problem.next.contains("file save dialog"));
+    }
+
+    #[test]
+    fn photo_review_next_step() {
+        for mut body in [
+            json!({"code":"photo_review_required"}),
+            json!({"action":"review_photo_pending"}),
+            json!({"code":"photo_review_required","action":"review_photo_pending"}),
+        ] {
+            body["message"] = json!("Input held");
+            let problem = refused(&body);
+            assert_eq!(problem.message, "Input held");
+            for required in ["menu", "download folder", "state/photo-pending.json"] {
+                assert!(problem.next.contains(required), "{}", problem.next);
+            }
+        }
     }
 
     #[test]

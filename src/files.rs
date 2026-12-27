@@ -52,6 +52,8 @@ use crate::state;
 
 pub(crate) mod photos;
 
+pub const PHOTO_REVIEW_STEP: &str = "Inspect the menu, download folder and state/photo-pending.json. Move the journal aside only after review. Do not repeat the press.";
+
 /// Local status can precede the next heartbeat. Never read journal contents.
 pub fn photo_review(state_dir: &Path) -> Option<&'static str> {
     photos::pending(state_dir).then_some(photos::REVIEW)

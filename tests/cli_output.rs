@@ -227,6 +227,30 @@ fn trap_desktop_probes(home: &Path) {
 }
 
 #[test]
+fn doctor_stops_before_desktop_probes_during_photo_review() {
+    let home = setup();
+    let root = home.path();
+    trap_desktop_probes(root);
+    let dir = root.join(".agent-kakao-relay/state");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("photo-pending.json"), "fixture-private").unwrap();
+    let before = contents(root);
+    let output = cli(root, &["doctor"])
+        .env("PATH", root)
+        .env("COLUMNS", "200")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!root.join("probe-called").exists());
+    assert_eq!(contents(root), before);
+    let diagnostic = String::from_utf8(output.stderr).unwrap();
+    for hint in ["menu", "download folder", "state/photo-pending.json"] {
+        assert!(diagnostic.contains(hint), "{diagnostic}");
+    }
+    assert!(!diagnostic.contains("fixture-private"));
+}
+
+#[test]
 fn health_is_offline_read_only_and_private_even_on_operational_errors() {
     use serde_json::{json, Value};
     let home = tempfile::tempdir().unwrap();

@@ -585,7 +585,7 @@ fn poll_once_with_guard(
     // A previous photo press can own the screen even if downloads
     // have since been switched off. Check before any driver input.
     if let Err(error) = files::photos::recover(config, state_dir, &mut file_ring) {
-        registry_blocked(&mut report, runtime, state_dir, error);
+        photo_blocked(&mut report, runtime, state_dir, error);
         return report;
     }
 
@@ -1449,17 +1449,21 @@ fn poll_once_with_guard(
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
-            let operation = if reason.starts_with("photo download:") {
-                "photo"
+            if reason.starts_with("photo download:") {
+                photo_blocked(
+                    &mut report,
+                    runtime,
+                    state_dir,
+                    format!("photo {}: {reason}", chat.name),
+                );
             } else {
-                "expand"
-            };
-            driver_blocked(
-                &mut report,
-                runtime,
-                state_dir,
-                format!("{operation} {}: {reason}", chat.name),
-            );
+                driver_blocked(
+                    &mut report,
+                    runtime,
+                    state_dir,
+                    format!("expand {}: {reason}", chat.name),
+                );
+            }
             break;
         }
     }
@@ -1837,6 +1841,28 @@ fn registry_blocked(
     note_block(state_dir, runtime, &error);
 }
 
+// A photo journal blocks input independently of driver readiness. Remember
+// exactly which block it caused so review cannot release a later, different one.
+fn photo_blocked(
+    report: &mut CycleReport,
+    runtime: &mut RuntimeInfo,
+    state_dir: &Path,
+    error: String,
+) {
+    runtime.photo_block = Some(error.clone());
+    registry_blocked(report, runtime, state_dir, error);
+}
+
+fn refresh_photo_review(state_dir: &Path, runtime: &mut RuntimeInfo) {
+    if runtime.photo_block.is_none() || files::photos::pending(state_dir) {
+        return;
+    }
+    let reviewed = runtime.photo_block.take();
+    if runtime.driver_block.is_none() && runtime.block_logged == reviewed {
+        note_unblocked(state_dir, runtime);
+    }
+}
+
 fn driver_blocked(
     report: &mut CycleReport,
     runtime: &mut RuntimeInfo,
@@ -1955,6 +1981,7 @@ impl IdleRecovery {
 /// Any cycle that ends unblocked, scheduled or manual, ends the logged block
 /// state, so the next block is logged again.
 fn note_unblocked(state_dir: &Path, runtime: &mut RuntimeInfo) {
+    runtime.photo_block = None;
     runtime.driver_block = None;
     if runtime.block_logged.take().is_some() {
         state::log_line(state_dir, "collection unblocked");
@@ -2038,6 +2065,9 @@ fn load_config(
                     None => note_unblocked(state_dir, runtime),
                 }
             }
+            // This runs on every scheduler tick, including days with no
+            // collection due. Check after restoring a block hidden by config.
+            refresh_photo_review(state_dir, runtime);
             Ok(config)
         }
         Err(err) => {
@@ -2480,7 +2510,7 @@ pub fn run_loop(
             &config,
             &runtime.read().unwrap(),
             ran_cycle,
-            state::is_paused(&state_dir) || crate::room_rename::pending(&state_dir),
+            crate::send_queue::dispatch_held(&state_dir),
             last_send_attempt,
         );
         if send_due {
@@ -2729,6 +2759,7 @@ fn publish_cycle_record(
                 op.error = runtime
                     .collection_error
                     .clone()
+                    .or_else(|| runtime.block_logged.clone())
                     .or_else(|| runtime.kakao_detail.clone());
                 ManualState::Blocked
             } else if op.failed > 0 || op.attempted != op.selected || report.paused {
@@ -5978,6 +6009,48 @@ esac
         );
     }
 
+    #[test]
+    fn scheduler_releases_only_the_reviewed_photo_hold_without_collecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let settings = dir.join("config.yaml");
+        std::fs::write(&settings, "send: {enabled: true}").unwrap();
+        let journal = dir.join("photo-pending.json");
+        std::fs::write(&journal, b"{").unwrap();
+        let mut runtime = RuntimeInfo::default();
+        let mut report = CycleReport::default();
+        photo_blocked(&mut report, &mut runtime, dir, "photo menu unknown".into());
+        assert!(report.collection_blocked);
+        let tick = |rt: &mut RuntimeInfo| {
+            let config = load_config(&settings, &mut BlockBackoff::default(), dir, rt).unwrap();
+            send_queue_due(
+                &config,
+                rt,
+                false,
+                crate::send_queue::dispatch_held(dir),
+                None,
+            )
+        };
+        assert!(!tick(&mut runtime));
+        assert!(runtime.block_logged.is_some());
+        assert!(runtime.driver_block.is_none());
+
+        let mut other = runtime.clone();
+        driver_blocked(&mut report, &mut other, dir, "unrelated block".into());
+        std::fs::rename(&journal, dir.join("reviewed.json")).unwrap();
+        assert!(tick(&mut runtime));
+        assert!(runtime.block_logged.is_none());
+        assert!(!tick(&mut other));
+        assert_eq!(other.block_logged.as_deref(), Some("unrelated block"));
+        assert_eq!(other.driver_block.as_deref(), Some("unrelated block"));
+
+        state::set_paused(dir, true).unwrap();
+        assert!(!tick(&mut runtime));
+        state::set_paused(dir, false).unwrap();
+        std::fs::write(dir.join(crate::room_rename::JOURNAL), b"{}").unwrap();
+        assert!(!tick(&mut runtime));
+    }
+
     /// A driver block keeps requests pending until a cycle ends it.
     #[test]
     fn the_send_queue_waits_while_a_block_is_logged() {
@@ -7178,15 +7251,19 @@ esac
                 // An unresolved menu survives a restart and a change of consent.
                 config.files.photos_enabled = false;
                 let before = driver_args(driver);
-                let retry = guarded_cycle(
-                    dir,
-                    &config,
-                    &client,
-                    &mut RuntimeInfo::default(),
-                    &mut |_| panic!("guard must not touch an unresolved menu"),
-                );
+                let mut restarted = RuntimeInfo::default();
+                let retry = guarded_cycle(dir, &config, &client, &mut restarted, &mut |_| {
+                    panic!("guard must not touch an unresolved menu")
+                });
                 assert!(retry.collection_blocked);
                 assert_eq!(driver_args(driver), before);
+                std::fs::rename(dir.join("photo-pending.json"), dir.join("reviewed.json")).unwrap();
+                for rt in [&mut runtime, &mut restarted] {
+                    assert!(rt.block_logged.is_some());
+                    refresh_photo_review(dir, rt);
+                    assert!(rt.block_logged.is_none());
+                    assert!(rt.driver_block.is_none());
+                }
             } else {
                 assert_eq!(opens_of(driver, PAL), 1);
                 assert!(report.rooms[1].read > 0);

@@ -15,7 +15,7 @@ use crate::kakao::{MessageBody, RawMessage};
 
 const JOURNAL: &str = "photo-pending.json";
 pub(crate) const REVIEW: &str = "Photo review pending. Room input and queued sends are held. Check the menu, the download folder and state/photo-pending.json before continuing.";
-const BUDGET_SPENT: &str = "room time budget too short to verify a download";
+const BUDGET_SPENT: &str = "room time budget too short to start a photo download";
 const UNCERTAIN: &str = "Photo download outcome uncertain. Check the room menu, any warning and the download folder, then move photo-pending.json aside after review. Do not repeat the press.";
 
 #[derive(Deserialize, Serialize)]
@@ -152,8 +152,9 @@ fn check_image(path: &Path, max_mb: u64) -> Result<u64, CaptureError> {
     Ok(meta.len())
 }
 
-/// Single-photo requests cannot be reconciled by filename later. Give the
-/// writer time to finish, but never extend the room's existing deadline.
+/// The room budget gates new presses. Once Download was pressed, give that
+/// one photo the full verification window after the driver reply. Cutting
+/// it short would leave an uncertain journal that blocks all further input.
 #[derive(Clone, Copy)]
 pub(crate) struct PhotoWait {
     room_deadline: Option<Instant>,
@@ -170,11 +171,6 @@ impl PhotoWait {
         }
     }
 
-    fn deadline(&self, now: Instant) -> Instant {
-        let limit = now + self.timeout;
-        self.room_deadline.map_or(limit, |end| end.min(limit))
-    }
-
     fn arrival(
         &self,
         dir: &Path,
@@ -183,7 +179,7 @@ impl PhotoWait {
         mut wait: impl FnMut(Duration) -> Instant,
     ) -> Result<(PathBuf, String), String> {
         let mut now = wait(Duration::ZERO);
-        let deadline = self.deadline(now);
+        let deadline = now + self.timeout;
         let mut last = None;
         let mut unchanged_since = now;
         while now < deadline {
@@ -390,6 +386,7 @@ if test -e unknown; then
   exit 0
 fi
 cat sample.png > "downloads/photo-$3.png"
+if test -e slow-reply; then sleep 1; fi
 if test -e ambiguous; then cat sample.png > "downloads/second.png"; fi
 if test -e refuse-manifest; then mkdir media && mkdir media/captured.jsonl; fi
 echo '{"ok":true,"menu_closed":true}'
@@ -646,7 +643,7 @@ echo '{"ok":true,"menu_closed":true}'
     }
 
     #[test]
-    fn photo_wait_ends_at_the_earlier_of_room_budget_and_timeout() {
+    fn photo_wait_uses_the_full_arrival_timeout_after_the_driver_reply() {
         let dir = tempfile::tempdir().unwrap();
         for budget in [None, Some(Duration::from_secs(4))] {
             let start = Instant::now();
@@ -666,8 +663,46 @@ echo '{"ok":true,"menu_closed":true}'
                 },
             );
             assert!(result.is_err());
-            assert_eq!(elapsed, budget.unwrap_or(wait.timeout));
+            assert_eq!(elapsed, wait.timeout);
         }
+    }
+
+    #[test]
+    fn photo_pressed_before_the_room_deadline_is_linked_even_if_the_reply_is_late() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (config, driver) = setup(root);
+        let state = root.join("state");
+        let mut ring = FileRing::load(&state);
+        fs::write(root.join("slow-reply"), "").unwrap();
+        let (raw, message) = photo(7, 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let wait = PhotoWait {
+            quiet: Duration::from_millis(5),
+            ..PhotoWait::new(Some(deadline))
+        };
+        let pin = "a".repeat(64);
+        assert!(capture(
+            &config,
+            &state,
+            &driver,
+            &mut ring,
+            &raw,
+            &message,
+            Some(&pin),
+            wait
+        )
+        .unwrap());
+        assert!(Instant::now() >= deadline);
+        assert!(has_link(root, &message.id).unwrap());
+        assert!(!pending(&state));
+        let (next, other) = photo(8, 2);
+        assert!(matches!(
+            capture(&config, &state, &driver, &mut ring, &next, &other, Some(&pin), wait),
+            Err(CaptureError::Skipped(reason)) if reason == BUDGET_SPENT
+        ));
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
+        assert!(!pending(&state));
     }
 
     #[test]
