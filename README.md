@@ -113,7 +113,7 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
    akakao permissions
    ```
 
-   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. Repeating this step checks the existing files. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
+   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. For an existing installation, follow the upgrade steps below. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
 
 2. Check both grants in the JSON below. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
 
@@ -141,6 +141,13 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
 
 **Verified support matrix.** No OS, CPU and KakaoTalk language combination has yet been verified end to end for this setup. Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
+
+### Upgrading an existing installation
+
+Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately. Run the new `setup.sh` and confirm with `yes`. The installer checks the two installed programs against `bin/installed.sha256`, then prepares the new pair separately. Identical programs stay in place. Only the programs and receipt change. The installer preserves `config.yaml`, `state/` and `ui.token` and never starts or restarts the service. Check permissions before starting it yourself.
+
+- **No receipt on an older installation.** Keep the stopped profile as a private backup outside the install path. Install into the empty location. Before starting, restore only your trusted configuration, state and UI token. Keep the new `bin` intact. Leave modified programs or unexpected links untouched until you can verify their origin.
+- **Interrupted upgrade.** Stop the relay. If `bin` is missing, verify the files in `bin.previous` against its receipt and rename that folder back to `bin`. If both folders exist, verify the new pair and move the backup out of the profile before retrying. Never combine files from the two folders.
 
 ### Removal
 

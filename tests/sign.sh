@@ -65,9 +65,16 @@ mkdir -p "$mock" "$driver" "$root/target/release"
 cp deploy/setup.sh "$test_deploy/"
 cp helpers/agent-kakao-driver/build.sh "$driver/"
 touch "$driver/Package.swift" "$root/Cargo.toml"
-for cmd in bash cat chmod cmp cp dirname head id ln mkdir mktemp mv readlink rm sed shasum; do
+for cmd in bash cat chmod cmp cp dirname head id ln mkdir mktemp perl readlink rm rmdir sed shasum; do
   ln -s "$(command -v "$cmd")" "$mock/$cmd"
 done
+ln -s "$(command -v mv)" "$mock/real-mv"
+cat > "$mock/mv" <<'MOVE'
+#!/bin/bash
+if [[ "$1" == "$HOME"/.agent-kakao-relay/.akakao-install.*/bin && -f "$HOME/fail-publish" ]]; then exit 1; fi
+exec real-mv "$@"
+MOVE
+chmod +x "$mock/mv"
 cat > "$mock/stub" <<'STUB'
 #!/bin/bash
 set -eu
@@ -118,6 +125,7 @@ cp "$driver/target/agent-kakao-driver" "$root/target/release/"
 cat > "$test_deploy/sign.sh" <<'SIGN'
 #!/bin/bash
 echo "sign ${1##*/} ${2:-$(cat "$(dirname "$0")/service-id")}" >> "$HOME/calls"
+if [[ -f "$HOME/fail-sign" && "${1##*/}" == agent-kakao-driver ]]; then exit 1; fi
 SIGN
 chmod +x "$test_deploy/sign.sh"
 label="$test_identity"
@@ -144,8 +152,9 @@ for kind in file symlink dangling; do
   rm "$link"
 done
 [[ "$(cat deploy/service-id)" == "$label" ]] || exit 1
-# An existing account is left in place, even on explicit install consent.
+# A legacy profile without a receipt is never silently adopted.
 expect_exit 1 "$test_deploy/setup.sh" <<< yes
+grep -q 'installed.sha256' "$root/output"
 [[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
 [[ ! -d "$HOME/test-bus" ]] || exit 1
 mv "$HOME/.agent-kakao-relay" "$root/previous"
@@ -160,7 +169,87 @@ grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
 if grep -Eq '^(brew|open|launchctl|xattr) |^agent-kakao-relay (install|doctor|setup)?$' "$HOME/calls"; then exit 1; fi
 [[ -f "$bin/installed.sha256" && ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
 [[ ! -e "$HOME/.agent-kakao-relay/state" && ! -e "$HOME/Documents" ]] || exit 1
-: > "$HOME/calls"
+profile="$HOME/.agent-kakao-relay"
+relay=agent-kakao-relay
+helper=agent-kakao-driver
+receipt="$bin/installed.sha256"
+mkdir "$profile/state" "$root/old"
+echo 'sync_root: ~/example' > "$profile/config.yaml"
+printf 'sample' > "$profile/ui.token"
+printf '{"sample":true}' > "$profile/state/dedupe.json"
+for file in config.yaml ui.token state/dedupe.json; do
+  cp "$profile/$file" "$root/old/${file##*/}"
+done
+# Keep hard links outside the profile to detect even a byte-identical replacement.
+for file in "$relay" "$helper" installed.sha256; do ln "$bin/$file" "$root/old/$file"; done
+unchanged() {
+  for file in "$relay" "$helper" installed.sha256; do
+    [[ "$bin/$file" -ef "$root/old/$file" ]] || exit 1
+  done
+  (cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - installed.sha256)
+}
 expect_exit 0 "$test_deploy/setup.sh" <<< 예
-[[ ! -s "$HOME/calls" ]] || exit 1
-echo "sign.sh: synthetic signing, setup and driver checks passed"
+grep -q 'Already installed' "$root/output"
+unchanged
+
+# Change both staged programs. Cancellation must precede any build or signing.
+echo '# new build' >> "$root/target/release/$relay"
+echo 'new driver' > "$HOME/swift-bin/$helper"
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+unchanged
+[[ ! -s "$HOME/calls" ]]
+
+# Do not replace a busy installation, other files, links or a modified binary.
+(
+  exec 8< "$receipt"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die' <&8
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  grep -q 'busy' "$root/output"
+)
+touch "$bin/.other"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$bin/.other"
+for file in "$relay" "$helper" installed.sha256; do
+  mv "$bin/$file" "$root/actual"
+  ln -s "$root/actual" "$bin/$file"
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  [[ -L "$bin/$file" ]]
+  rm "$bin/$file"
+  mv "$root/actual" "$bin/$file"
+done
+mv "$bin/$helper" "$root/actual"
+cp "$HOME/swift-bin/$helper" "$bin/$helper"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+cmp "$HOME/swift-bin/$helper" "$bin/$helper"
+mv "$root/actual" "$bin/$helper"
+unchanged
+
+touch "$HOME/fail-sign"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$HOME/fail-sign"
+unchanged
+
+# A prior interruption leaves an explicit recovery point, even with no bin.
+mv "$bin" "$profile/bin.previous"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+grep -q 'bin.previous' "$root/output"
+mv "$profile/bin.previous" "$bin"
+unchanged
+# A failed second rename restores the complete old directory.
+touch "$HOME/fail-publish"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$HOME/fail-publish"
+unchanged
+[[ ! -e "$profile/bin.previous" ]]
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+grep -q 'Upgraded' "$root/output"
+cmp "$root/target/release/$relay" "$bin/$relay"
+cmp "$HOME/swift-bin/$helper" "$bin/$helper"
+(cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - installed.sha256)
+for file in config.yaml ui.token state/dedupe.json; do
+  cmp "$profile/$file" "$root/old/${file##*/}"
+done
+[[ "$(readlink "$link")" == "$bin/$relay" && ! -e "$profile/bin.previous" ]]
+if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
+echo "sign.sh: synthetic signing, setup, upgrade and driver checks passed"
