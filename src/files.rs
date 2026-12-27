@@ -870,10 +870,11 @@ impl FileRing {
             .collect();
         // An exact legacy match can reserve only its own stable occurrence.
         // In particular an earlier press without an expiry has no alias.
-        let mut exact: HashSet<_> = rows
+        let mut exact: HashMap<_, _> = rows
             .iter()
-            .filter(|row| row.3)
-            .map(|row| row.1.as_str())
+            .enumerate()
+            .filter(|(_, row)| row.3)
+            .map(|(index, row)| (row.1.clone(), index))
             .collect();
         let owners = self.stable_owners.get(room);
         let settled = self
@@ -890,17 +891,27 @@ impl FileRing {
         let mut available: HashMap<&str, usize> = HashMap::new();
         let mut unlinked: HashMap<&str, usize> = HashMap::new();
         for (alias, owner) in settled.chain(pending) {
-            if owner.is_some_and(|key| exact.remove(key.as_str())) {
-                continue;
-            }
             let base = alias
                 .split_once('#')
                 .map_or(alias.as_str(), |(base, _)| base);
-            if owner.is_none() {
+            let Some(key) = owner else {
                 *unlinked.entry(base).or_default() += 1;
-            } else {
-                *available.entry(base).or_default() += 1;
+                continue;
+            };
+            if let Some(&index) = exact.get(key) {
+                // The date-free key already fixes the name and size. A different
+                // stable base proves a different expiry. Leave that occurrence
+                // available in case its sender or displayed time has changed.
+                let (_, _, wanted, matched) = &mut rows[index];
+                *matched = wanted
+                    .as_deref()
+                    .is_none_or(|expiry_key| expiry_key == base);
+                if *matched {
+                    exact.remove(key);
+                    continue;
+                }
             }
+            *available.entry(base).or_default() += 1;
         }
         // A pending press without an alias cannot own a settled entry.
         for press in self.pending_for(room) {
@@ -909,8 +920,8 @@ impl FileRing {
         // Older files.json snapshots stored the two rings without links.
         // Preserve their conservative reservation only for those entries,
         // so a single old capture cannot hide a genuinely new second file.
-        for (_, key, base, _) in &rows {
-            if exact.contains(key.as_str()) {
+        for (_, key, base, matched) in &rows {
+            if *matched && exact.contains_key(key) {
                 if let Some(count) = base.as_ref().and_then(|b| unlinked.get_mut(b.as_str())) {
                     *count = count.saturating_sub(1);
                 }
@@ -920,7 +931,7 @@ impl FileRing {
             *available.entry(base).or_default() += count;
         }
         let mut next = HashMap::new();
-        for (_, _, stable, matched) in &mut rows {
+        for (_, key, stable, matched) in &mut rows {
             if *matched {
                 continue;
             }
@@ -929,6 +940,17 @@ impl FileRing {
                 *count -= 1;
                 *matched = true;
                 continue;
+            }
+            // A new press must not overwrite a pending press's key or alias.
+            // Start beyond all occurrences in this listing and keep stored keys.
+            if self.contains(room, key) {
+                let legacy = key
+                    .split_once('#')
+                    .map_or(key.as_str(), |(base, _)| base)
+                    .to_owned();
+                while self.contains(room, key) {
+                    *key = occurrence(&mut occurrences, legacy.clone());
+                }
             }
             let mut alias = occurrence(&mut next, base.clone());
             while self.contains(room, &alias) {
@@ -4337,7 +4359,10 @@ pub(crate) mod tests {
                 return Err(err.clone());
             }
             if let Some((name, len)) = self.saves.get(&row_index) {
-                fs::write(self.download_dir.join(name), vec![b'x'; *len]).unwrap();
+                let mut saved = fs::File::create(self.download_dir.join(name)).unwrap();
+                saved.write_all(&vec![b'x'; *len]).unwrap();
+                // A coarse filesystem clock can otherwise predate this press.
+                saved.set_modified(SystemTime::now()).unwrap();
             }
             Ok(self.replies.get(&row_index).cloned().unwrap_or_default())
         }
@@ -4683,6 +4708,178 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read(&source).unwrap(), b"saved");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    // A fresh load on every pass exercises both pending and settled records.
+    fn expiry_pass(
+        downloads: &Path,
+        sync: &Path,
+        state: &Path,
+        expiry: &str,
+        saved: &str,
+    ) -> (CaptureReport, Vec<String>) {
+        let rows = vec![row(
+            0,
+            true,
+            &["orchard.pdf", expiry, "Size: 1.0KB", "1:00 PM"],
+        )];
+        let ui = FakeUi::new(downloads, rows).with_save(0, saved, 1024);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(state),
+            &files_config(downloads),
+            "Orchard",
+            "orchard",
+            sync,
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        (report, ui.calls())
+    }
+
+    #[test]
+    fn different_expiry_saves_once_per_date_across_restarts() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass = |expiry, saved| {
+            let (report, calls) =
+                expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            (report.captured, calls)
+        };
+        for (expiry, saved) in [
+            ("Expiry : ~6/3/2027", name),
+            ("Expiry : ~6/4/2027", "orchard (1).pdf"),
+        ] {
+            let (captured, calls) = pass(expiry, saved);
+            assert_eq!(calls, ["scroll", "list", "save:0"]);
+            assert_eq!(captured, 1);
+            assert_eq!(pass(expiry, saved).1, ["scroll", "list"]);
+        }
+        assert_eq!(pass("Expiry : ~6/3/2027", name).1, ["scroll", "list"]);
+        let dates: Vec<_> = manifest_lines(sync.path())
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Captured>(line)
+                    .unwrap()
+                    .expiry
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(dates, ["2027-06-03", "2027-06-04"]);
+
+        // An upgrade with only the date-free key cannot prove a different expiry.
+        let mut legacy = FileRing {
+            seeded: true,
+            ..FileRing::default()
+        };
+        legacy.record(
+            "Orchard",
+            &file_key("Orchard", None, Some("1:00 PM"), name, "1.0KB"),
+        );
+        legacy.save(state.path()).unwrap();
+        let before = fs::read(state.path().join("files.json")).unwrap();
+        assert_eq!(
+            pass("Expiry : ~6/4/2027", "orchard (2).pdf").1,
+            ["scroll", "list"]
+        );
+        assert_eq!(fs::read(state.path().join("files.json")).unwrap(), before);
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn different_expiry_retry_keeps_both_dates_without_another_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass =
+            |expiry, saved| expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
+        let first = "Expiry : ~6/3/2027";
+        let second = "Expiry : ~6/4/2027";
+        let copy = "orchard (1).pdf";
+        let (saved, calls) = pass(first, name);
+        assert_eq!(saved.captured, 1);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+
+        // The second download lands but the manifest cannot be appended.
+        let manifest = sync.path().join("media/captured.jsonl");
+        let backup = sync.path().join("first.jsonl");
+        fs::rename(&manifest, &backup).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let (failed, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+        assert_eq!((failed.captured, failed.failed), (0, 1));
+        assert!(
+            failed
+                .errors
+                .iter()
+                .any(|error| error.contains("manifest line for")),
+            "{:?}",
+            failed.errors
+        );
+        let ring = FileRing::load(state.path());
+        let pending = ring.pending_for("Orchard");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].expiry.as_deref(), Some("2027-06-04"));
+        assert!(ring.path_claimed(&downloads.path().join(name)));
+
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&backup, &manifest).unwrap();
+        let (retried, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list"]);
+        assert_eq!(retried.captured, 1, "{:?}", retried.errors);
+        assert!(FileRing::load(state.path())
+            .pending_for("Orchard")
+            .is_empty());
+        assert_eq!(pass(first, name).1, ["scroll", "list"]);
+        assert_eq!(pass(second, copy).1, ["scroll", "list"]);
+        let entries = manifest_values(sync.path());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["expiry"], "2027-06-03");
+        assert_eq!(entries[1]["expiry"], "2027-06-04");
+        for (entry, file) in entries.iter().zip([name, copy]) {
+            assert_eq!(
+                entry["saved_path"],
+                downloads.path().join(file).display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn different_expiry_preserves_an_earlier_pending_press_and_its_alias() {
+        let name = "orchard.pdf";
+        let key = file_key("", None, Some("1:00 PM"), name, "1.0KB");
+        let mut ring = FileRing::default();
+        ring.add_pending("", pending_entry(&key, name, 1024, &now_local_string()));
+        let first_alias = ring.pending_aliases[&key].clone();
+        let rows = parse_rows(&[
+            row(
+                0,
+                true,
+                &[name, "Expiry : ~6/4/2027", "Size: 1.0KB", "1:00 PM"],
+            ),
+            row(
+                1,
+                true,
+                &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", "1:01 PM"],
+            ),
+        ]);
+        let pass = ring.match_pass("", rows.clone());
+        assert!(!pass[0].3 && pass[1].3);
+        assert_ne!(pass[0].1, key);
+        let mut added = pending_entry(&pass[0].1, name, 1024, &now_local_string());
+        added.expiry = Some("2027-06-04".into());
+        ring.pending_aliases
+            .insert(added.key.clone(), pass[0].2.clone().unwrap());
+        ring.add_pending("", added);
+        assert_eq!(ring.pending_for("").len(), 2);
+        assert_eq!(ring.pending_aliases[&key], first_alias);
+        assert!(ring.match_pass("", rows).iter().all(|row| row.3));
     }
 
     #[test]
