@@ -97,8 +97,13 @@ The title of the profile button is known only for the English interface. In the 
 - KakaoTalk can join the unread count and the time in one label: a count, a line break, then the time. The count is removed only when a valid time remains.
 - Several messages in one minute share one label, on the last bubble of the run. A bubble without a label takes the next label below it on the same side in its run. If there is none, it takes the last label above.
 - The date comes from the tooltip of a label (`2026. 3. 2.` or `3/2/26`) or from a separator row (`2026-3-2`, `2026.3.2`, `2026/3/2`, `3월 2일`). A separator without a year means this year, or last year if the date would lie in the future.
-- Newer versions of KakaoTalk show the separator as an empty button in the middle. It ends the run, but gives no date.
 - A message without a readable date gets one from the time of the read, and `sent_at_estimated` is `true`.
+
+Some rows contain only a centred button. If its value, title and help are blank, the reader checks its accessibility description.
+
+- A complete date such as `Wednesday, September 9, 2026` or `2026년 9월 9일 수요일` starts a new day. The date must exist and the weekday must match. The Korean form has only been tested with synthetic data. These long dates in ordinary text bubbles remain messages.
+- An empty button, or a button narrower than its row with an unrecognised description, ends the run without supplying a date. Both kinds of separator clear the previous sender and clock labels.
+- A button at least as wide as its row with a nonempty, unrecognised description is a marker. The reader skips it without changing the date, sender, clock labels or pending day boundary.
 
 The relay interprets dates and clock labels in the Mac time zone unless the top-level `timezone` setting names an IANA zone. Set `timezone: Asia/Seoul` to keep the previous calendar. At a daylight saving transition, a missing time moves forward by the size of the gap. A repeated time uses the first occurrence unless transcript order shows that the clock went back.
 
