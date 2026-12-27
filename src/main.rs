@@ -69,9 +69,9 @@ fn main() -> ExitCode {
         "status" => match rest {
             [] => print_status(false),
             [flag] if flag == "--json" => print_status(true),
-            [flag] if flag == "--health" => print_health(),
+            [flag] if flag == "--health" => print_health(None),
             [flag, lang] if flag == "--lang" && matches!(lang.as_str(), "en" | "ko") => {
-                onboarding::status(&health_report(), lang)
+                print_health(Some(lang))
             }
             _ if rest.iter().any(|arg| arg.starts_with("--health")) => output::usage(
                 Some(command),
@@ -497,7 +497,7 @@ fn health_heartbeat() -> Result<serde_json::Value, views::HealthReason> {
 
 /// No service or desktop probes, recovery, or write test. A flag that cannot
 /// be checked must not be mistaken for an absent flag.
-fn health_report() -> serde_json::Value {
+fn print_health(lang: Option<&str>) -> ExitCode {
     let state_dir = state::default_state_dir();
     let flag = |path: PathBuf| match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(true),
@@ -505,16 +505,17 @@ fn health_report() -> serde_json::Value {
         _ => None,
     };
     let heartbeat = health_heartbeat();
-    views::health(
+    let report = views::health(
         heartbeat.as_ref().map_err(|reason| *reason),
         flag(state::paused_flag_path(&state_dir)),
         flag(state_dir.join(room_rename::JOURNAL)),
         jiff::Timestamp::now(),
-    )
-}
-
-fn print_health() -> ExitCode {
-    let report = health_report();
+    );
+    // Only the localized summary reads collection details. Keep --health
+    // restricted to the fixed vocabulary in views::health.
+    if let Some(lang) = lang {
+        return onboarding::status(&report, &heartbeat.unwrap_or_default(), lang);
+    }
     output::json(&report.to_string());
     if report["state"] == "running" {
         ExitCode::SUCCESS

@@ -177,7 +177,8 @@ mkdir "$profile/state" "$root/old"
 echo 'sync_root: ~/example' > "$profile/config.yaml"
 printf 'sample' > "$profile/ui.token"
 printf '{"sample":true}' > "$profile/state/dedupe.json"
-for file in config.yaml ui.token state/dedupe.json; do
+printf 'keep unrelated profile file\n' > "$profile/keep.dat"
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
   cp "$profile/$file" "$root/old/${file##*/}"
 done
 # Keep hard links outside the profile to detect even a byte-identical replacement.
@@ -247,9 +248,64 @@ grep -q 'Upgraded' "$root/output"
 cmp "$root/target/release/$relay" "$bin/$relay"
 cmp "$HOME/swift-bin/$helper" "$bin/$helper"
 (cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - installed.sha256)
-for file in config.yaml ui.token state/dedupe.json; do
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
   cmp "$profile/$file" "$root/old/${file##*/}"
 done
 [[ "$(readlink "$link")" == "$bin/$relay" && ! -e "$profile/bin.previous" ]]
 if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
-echo "sign.sh: synthetic signing, setup, upgrade and driver checks passed"
+
+# A missing command link is repairable only for a verified installed pair,
+# and repair requires explicit consent without rebuilding or signing.
+cp "$bin/$relay" "$root/verified-relay"
+cp "$bin/$helper" "$root/verified-driver"
+cp "$receipt" "$root/verified-receipt"
+rm "$link"
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+[[ ! -e "$link" && ! -L "$link" && ! -s "$HOME/calls" ]] || exit 1
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" && ! -s "$HOME/calls" ]] || exit 1
+cmp "$root/verified-relay" "$bin/$relay"
+cmp "$root/verified-driver" "$bin/$helper"
+cmp "$root/verified-receipt" "$receipt"
+
+# A missing link does not authorize adoption of a program that fails receipt verification.
+rm "$link"
+(
+  exec 8< "$receipt"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die' <&8
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  grep -q 'busy' "$root/output"
+  [[ ! -e "$link" && ! -L "$link" ]]
+)
+echo tampered > "$bin/$helper"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ ! -e "$link" && ! -L "$link" ]] || exit 1
+cp "$root/verified-driver" "$bin/$helper"
+cmp "$root/verified-receipt" "$receipt"
+
+# Never overwrite a different command, including a dangling symlink.
+echo keep-this-file > "$link"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ "$(cat "$link")" == keep-this-file ]] || exit 1
+rm "$link"
+ln -s "$root/not-installed" "$link"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ -L "$link" && "$(readlink "$link")" == "$root/not-installed" ]] || exit 1
+rm "$link"
+
+# A kept profile with neither bin nor bin.previous gets a fresh pair in bin;
+# existing config, UI token and local state remain byte-for-byte intact.
+mv "$bin" "$root/missing-bin"
+[[ ! -e "$bin" && ! -L "$bin" && ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]] || exit 1
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ -x "$bin/$relay" && -x "$bin/$helper" && -f "$receipt" ]] || exit 1
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
+  cmp "$profile/$file" "$root/old/${file##*/}"
+done
+[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" ]]
+(cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - "$receipt")
+[[ ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]]
+if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
+echo "sign.sh: synthetic signing, setup, upgrade and recovery checks passed"

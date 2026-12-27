@@ -280,7 +280,9 @@ pub fn setup_sample(
     slug: &str,
     limit: u32,
 ) -> Option<kakao::Envelope> {
-    let mut sample = filing::filing_plan(
+    // Publishing a preview would make the first cycle skip its expansion.
+    // Number the entire read before selecting the newest complete message.
+    filing::filing_plan(
         &output.messages,
         limit as usize,
         title,
@@ -289,10 +291,10 @@ pub fn setup_sample(
         &output.engine,
         &mut DedupeStore::default(),
     )
-    .pop()?
-    .envelope;
-    sample.message.text_truncated = output.messages.last()?.long_preview_row.is_some();
-    Some(sample)
+    .into_iter()
+    .zip(&output.messages)
+    .rfind(|(_, raw)| raw.long_preview_row.is_none())
+    .map(|(row, _)| row.envelope)
 }
 
 pub fn write_envelope(
@@ -9493,6 +9495,76 @@ esac
         );
         let closed = closed.take();
         (report, closed)
+    }
+
+    #[test]
+    fn setup_sample_leaves_the_latest_preview_for_the_first_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = long_rig(dir, &[LONG_ROOM]);
+        let mut dump: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/long-message.json")).unwrap();
+        let rows = dump["rows"].as_array_mut().unwrap();
+        rows.truncate(2);
+        // Two identical complete messages precede the preview. Setup must
+        // choose the second occurrence with its normal cycle ID.
+        let body = rows[0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["role"] == "AXTextArea")
+            .unwrap();
+        body["value"] = serde_json::json!("Complete reply");
+        rows.insert(1, rows[0].clone());
+        rows[1]["index"] = 1.into();
+        rows[2]["index"] = 2.into();
+        std::fs::write(
+            format!("{}.read.{LONG_ROOM}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        let read = client
+            .read_native(LONG_ROOM, config.read_limit, false, None)
+            .unwrap();
+        assert_eq!(read.messages.len(), 3);
+        assert_eq!(read.messages[2].long_preview_row, Some(2));
+        let root = config.sync_root();
+        let slug = &build_slug_map(&config, &root).unwrap()[LONG_ROOM];
+        let sample = setup_sample(&read, LONG_ROOM, slug, config.read_limit).unwrap();
+        let saved = write_envelope(&root, &sample).unwrap();
+        let original = std::fs::read(&saved).unwrap();
+        assert_eq!(expand_calls(&driver), 0);
+
+        let preview = long_envelope(&config, 1);
+        let full = format!(
+            "{} and the final paragraph.",
+            preview.message.text.trim_end_matches('…')
+        );
+        set_expand_seq(&driver, &[expanded(&full)]);
+        let mut runtime = RuntimeInfo::default();
+        let (first, _) = long_cycle(dir, &config, &client, &mut runtime);
+        assert_eq!(expand_calls(&driver), 1);
+        assert_eq!(first.new_messages, 2);
+        let whole = filed_at(&preview, &config).unwrap();
+        assert_eq!(whole["message"]["text"], full);
+        assert!(whole["message"].get("text_truncated").is_none());
+        let second = kakao::build_envelope(
+            LONG_ROOM,
+            slug,
+            &read.messages[1],
+            &state::now_kst(),
+            2,
+            kakao::ENGINE_NATIVE,
+        );
+        assert_eq!(sample.message.id, second.message.id);
+        assert_eq!(std::fs::read(saved).unwrap(), original);
+        assert_eq!(
+            long_cycle(dir, &config, &client, &mut runtime)
+                .0
+                .new_messages,
+            0
+        );
+        assert_eq!(expand_calls(&driver), 1);
     }
 
     /// Files off: the first long message

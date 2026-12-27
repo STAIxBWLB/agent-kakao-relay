@@ -226,6 +226,99 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
 }
 
 #[test]
+fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
+    let tmp = rig();
+    let home = tmp.path();
+    let mut dump: Value =
+        serde_json::from_str(include_str!("../fixtures/native/long-message.json")).unwrap();
+    dump["chat"] = json!("Sample Buddy");
+    dump["rows"].as_array_mut().unwrap().truncate(2);
+    fs::write(home.join("dump"), dump.to_string()).unwrap();
+    for (lang, hint) in [("en", "shorter message"), ("ko", "짧은 메시지")] {
+        let out = run(
+            home,
+            &["setup", "--lang", lang],
+            GRANTED,
+            "\nSample Buddy\nyes\n",
+            1,
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(hint));
+        assert!(!home.join("Documents/agent-kakao-relay").exists());
+        assert!(!home.join(".agent-kakao-relay/config.yaml").exists());
+        assert!(!home.join(".agent-kakao-relay/state").exists());
+        assert!(!home.join("Library").exists());
+    }
+
+    // Retrying is safe as soon as one complete message is available,
+    // even when the last row is still a preview.
+    let first = dump["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["role"] == "AXTextArea")
+        .unwrap();
+    first["value"] = json!("Complete reply");
+    fs::write(home.join("dump"), dump.to_string()).unwrap();
+    let out = run(home, &["setup"], GRANTED, "\nSample Buddy\nyes\nno\n", 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("latest message shown in full"));
+    let folder = home.join("Documents/agent-kakao-relay/messages/sample-buddy/2026-11-22");
+    let files = fs::read_dir(folder)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let sample: Value = serde_json::from_slice(&fs::read(files[0].path()).unwrap()).unwrap();
+    assert_eq!(sample["message"]["text"], "Complete reply");
+    assert!(sample["message"].get("text_truncated").is_none());
+}
+
+#[test]
+fn localized_status_reports_collection_problems_without_changing_health() {
+    let tmp = rig();
+    let home = tmp.path();
+    fs::write(
+        home.join(".agent-kakao-relay/config.yaml"),
+        "sync_root: ~/bus\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("bus/status")).unwrap();
+    for (ready, failing) in [(false, false), (true, true), (false, true), (true, false)] {
+        let rooms = if failing {
+            json!([{"slug":"fixture-room","count":2}])
+        } else {
+            json!([])
+        };
+        let heartbeat = json!({
+            "state":"running", "heartbeat_at": jiff::Timestamp::now().to_string(),
+            "kakao":{"ready":ready,"detail":"fixture-detail"}, "rooms_failing":rooms
+        });
+        fs::write(home.join("bus/status/relay.json"), heartbeat.to_string()).unwrap();
+        let code = i32::from(!ready || failing);
+        for (lang, kakao, room, ok) in [
+            (
+                "en",
+                "Check your login",
+                "Collection failed in some rooms",
+                "Running",
+            ),
+            ("ko", "로그인 상태", "일부 방의 수집에 실패", "실행 중"),
+        ] {
+            let out = run(home, &["status", "--lang", lang], GRANTED, "", code);
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(text.contains(kakao), !ready);
+            assert_eq!(text.contains(room), failing);
+            assert_eq!(text.contains("akakao status"), failing);
+            assert_eq!(text.contains(ok), code == 0);
+            assert!(!text.contains("fixture-"));
+        }
+        let out = run(home, &["status", "--health"], GRANTED, "", 0);
+        let health: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(health["state"], "running");
+        assert_eq!(health["reasons"], json!([]));
+    }
+}
+
+#[test]
 fn install_through_akakao_writes_the_program_uninstall_recognizes() {
     let temp = rig();
     // Even on systems where current_exe resolves the link, HOME can contain
