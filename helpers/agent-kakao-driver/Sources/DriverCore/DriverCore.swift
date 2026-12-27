@@ -18,6 +18,7 @@ public func leadingRoomTitle(command: String, arguments: [String]) -> (
 ) {
     let titleCommands: Set<String> = [
         "rows", "press-save", "scroll-bottom", "close", "tab", "press-chats", "open", "read", "send",
+        "download-photo",
     ]
     guard titleCommands.contains(command), let title = arguments.first else {
         return (nil, arguments)
@@ -1076,6 +1077,47 @@ public enum ExpandTarget: Equatable {
 /// which preview to look for without the text in its arguments.
 public func sha256Hex(_ text: String) -> String {
     SHA256.hash(data: Data(nfc(text).utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+/// Text-only fingerprints cannot distinguish adjacent photo-only bubbles.
+/// Include the exact rendered labels, roles, order and geometry of every row.
+public func photoFingerprint(_ rows: [[String: Any]]) -> String? {
+    guard JSONSerialization.isValidJSONObject(rows),
+        let data = try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+    else { return nil }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+public func singlePhotoIndex(_ items: [RowItem]) -> Int? {
+    guard items.allSatisfy({ item in
+        !item.role.isEmpty && !["AXTextArea", "AXLink"].contains(item.role)
+            && ![item.title, item.description].compactMap({ $0 }).contains(where: saveTitles.contains)
+    }) else { return nil }
+    let indices = items.indices.filter { index in
+        guard items[index].role == "AXImage", let box = items[index].frame else { return false }
+        return box.w >= 48 && box.h >= 48 && (box.w > 72 || box.h > 72)
+    }
+    return indices.count == 1 ? indices.first : nil
+}
+
+public enum PhotoMenuResult: Equatable {
+    case downloaded, refused, uncertain, stuck
+}
+
+/// All paths after ShowMenu run cleanup, including a failed show or press.
+/// Destructive siblings are never selected by position or partial title.
+public func usePhotoMenu(
+    show: () -> Bool, items: () -> [(title: String, enabled: Bool)]?,
+    press: (Int) -> Bool, closeAndVerify: () -> Bool
+) -> PhotoMenuResult {
+    var result = PhotoMenuResult.refused
+    if show(), let entries = items() {
+        let matches = entries.indices.filter { entries[$0].title == "Download" }
+        if matches.count == 1, let index = matches.first, entries[index].enabled {
+            result = press(index) ? .downloaded : .uncertain
+        }
+    }
+    return closeAndVerify() ? result : .stuck
 }
 
 /// The fingerprint of a transcript's dumped rows: `read` prints it as

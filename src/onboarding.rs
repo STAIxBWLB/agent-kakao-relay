@@ -540,6 +540,7 @@ fn uninstall(l: Language) -> Result<(), &'static str> {
         let inflight = state.join("send-inflight");
         state.is_symlink()
             || !absent(&state.join(room_rename::JOURNAL))
+            || !absent(&state.join("photo-pending.json"))
             || (!absent(&inflight)
                 && (inflight.is_symlink()
                     || fs::read_dir(inflight).map_or(true, |mut files| files.next().is_some())))

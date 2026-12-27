@@ -556,6 +556,13 @@ fn poll_once_with_guard(
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
 
+    if files_on && config.files.photos_enabled {
+        if let Err(error) = files::photos::recover(config, state_dir) {
+            registry_blocked(&mut report, runtime, state_dir, error);
+            return report;
+        }
+    }
+
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
     // also blocks on a missing or ungranted driver.
@@ -827,6 +834,7 @@ fn poll_once_with_guard(
         // leaves one behind on success, on a room-title mismatch and on a
         // read error alike, and an open window is what corrupts later scans.
         let room_files = chat.enabled && chat.files_allowed;
+        let photos_on = files_on && config.files.allows_photos(chat);
         let windows_kept = (files_on && room_files) || expand_on;
         let mut open_windows = windows_to_close(windows_kept, &chat.name, None);
         // Recheck between rooms: a previous read or a user action may have
@@ -856,6 +864,7 @@ fn poll_once_with_guard(
                 chat.kind,
                 would_skip.then_some(&mut structure),
                 day,
+                photos_on,
             )
         };
         // The day the transcript is read, taken before the read so it
@@ -1069,6 +1078,7 @@ fn poll_once_with_guard(
                 }
                 let mut files_collected: Option<bool> = None;
                 let mut files_news = 0;
+                let mut photo_started = None;
                 let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
                     // Stop new writes after a failure, but keep checking earlier
@@ -1153,6 +1163,51 @@ fn poll_once_with_guard(
                                         });
                                     count.new += 1;
                                     report.new_messages += 1;
+                                    // A new envelope supplies the actual occurrence ID.
+                                    // Never reconstruct a photo link from time or filename.
+                                    if photos_on
+                                        && transcript_read
+                                        && raw.is_photo_only()
+                                        && raw.image_count == 1
+                                        && i >= count
+                                            .read
+                                            .saturating_sub(config.read_limit as usize)
+                                        && raw
+                                            .date
+                                            .as_deref()
+                                            .is_none_or(|date| date == read_day.to_string())
+                                        && dialog_left_open.is_none()
+                                        && count.files < config.files.per_cycle_limit
+                                        && !(honor_pause && state::is_paused(state_dir))
+                                    {
+                                        let started = *photo_started
+                                            .get_or_insert_with(std::time::Instant::now);
+                                        if room_budget
+                                            .is_none_or(|budget| started.elapsed() < budget)
+                                        {
+                                            match files::photos::capture(
+                                                config,
+                                                state_dir,
+                                                client.driver(),
+                                                &mut file_ring,
+                                                raw,
+                                                &envelope.message,
+                                                output.photo_sha256.as_deref(),
+                                            ) {
+                                                Ok(true) => {
+                                                    count.files += 1;
+                                                    report.files_captured += 1;
+                                                }
+                                                Ok(false) => {}
+                                                Err(error) => {
+                                                    count.files_failed += 1;
+                                                    report.files_failed += 1;
+                                                    dialog_left_open =
+                                                        Some(format!("photo download: {error}"));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 row.record(&mut dedupe, &chat.name);
                                 if newest_sent_at
@@ -1200,11 +1255,14 @@ fn poll_once_with_guard(
                     );
                     open_windows.clear();
                 } else if files_on && room_files {
-                    let pass_started = std::time::Instant::now();
+                    let pass_started = photo_started.unwrap_or_else(std::time::Instant::now);
+                    let mut remaining = config.files.clone();
+                    remaining.per_cycle_limit =
+                        remaining.per_cycle_limit.saturating_sub(count.files);
                     let mut file_report = files::capture_room(
                         file_ui.as_ref(),
                         &mut file_ring,
-                        &config.files,
+                        &remaining,
                         &chat.name,
                         &slug,
                         &sync_root,
@@ -1214,8 +1272,8 @@ fn poll_once_with_guard(
                         room_budget.map(|budget| pass_started + budget),
                     );
                     count.files_pass_ms = pass_started.elapsed().as_millis() as u64;
-                    count.files = file_report.captured;
-                    count.files_failed = file_report.failed;
+                    count.files += file_report.captured;
+                    count.files_failed += file_report.failed;
                     count.files_scroll_failed = u32::from(file_report.scroll_failed);
                     count.files_awaiting = file_report.awaiting;
                     count.files_confirmed = file_report.confirmed;
@@ -1237,7 +1295,7 @@ fn poll_once_with_guard(
                     report.files_captured += file_report.captured;
                     report.files_failed += file_report.failed;
                     report.files_dialog_refusals += file_report.dialog_refusals;
-                    files_news = file_report.captured + file_report.pending + file_report.awaiting;
+                    files_news = count.files + file_report.pending + file_report.awaiting;
                     // Notes go to the same log lines as errors; only errors
                     // keep the room from its last-read date.
                     for line in file_report.errors.iter().chain(&file_report.notes) {
@@ -1357,11 +1415,16 @@ fn poll_once_with_guard(
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
+            let operation = if reason.starts_with("photo download:") {
+                "photo"
+            } else {
+                "expand"
+            };
             driver_blocked(
                 &mut report,
                 runtime,
                 state_dir,
-                format!("expand {}: {reason}", chat.name),
+                format!("{operation} {}: {reason}", chat.name),
             );
             break;
         }

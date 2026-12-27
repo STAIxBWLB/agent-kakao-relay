@@ -1597,6 +1597,7 @@ fn set_room_config(
             priority,
             send_allowed,
             files_allowed: false,
+            photos_allowed: false,
             kind: None,
         }),
     }
@@ -2132,6 +2133,7 @@ chats:
             open_list_rows: 0,
             open_activation_ms: None,
             rows_sha256: None,
+            photo_sha256: None,
         };
         assert!(validate_exact_room("Partial", &output).is_err());
         validate_exact_room("Exact Room", &output).unwrap();

@@ -22,7 +22,7 @@ It does not:
 
 - use a Kakao API, the network protocol or KakaoTalk's own database. It sees only what the app shows on screen.
 - fetch the full history. A cycle reads at most 100 recent messages per room (30 by default), and KakaoTalk itself loads about 60 rows when a room opens.
-- download photos that are shown in the chat. It records that a photo was there.
+- download photos by default. Experimental, explicitly authorized single-photo capture is described under Files.
 - send images or files.
 - work without disturbing you. Reading opens the room window and brings KakaoTalk to the front, and **it can mark the chat as read**.
 
@@ -278,7 +278,9 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 ## Files
 
-Reading an enabled room records photo placeholders. The relay does not download the photos or scan `media.cache_dirs`, even if an older config lists directories. There is no separate photo download permission.
+Reading an enabled room records photo placeholders. The relay ignores `media.cache_dirs`. Experimental single-photo downloads require both `files.photos_enabled: true` and `photos_allowed: true` on the room in addition to the ordinary file settings below. Both photo settings default to false. Restart after editing the configuration. Use a private download folder with no competing writers. A single unrelated arrival can look like the requested download.
+
+Only new photo-only messages are eligible. The relay links the saved image to its exact message ID in the file manifest. Videos, oversized items and ambiguous downloads stay in the folder for review. An uncertain result stops collection. Check the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for the limits. The native menu and warning behavior have only synthetic coverage.
 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 

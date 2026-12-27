@@ -50,6 +50,8 @@ use crate::command_output::{self, OutputLimits};
 use crate::config::FilesConfig;
 use crate::state;
 
+pub(crate) mod photos;
+
 /// Schema tag of every line in `media/captured.jsonl`.
 pub const MANIFEST_SCHEMA: &str = "kakao-file/v1";
 /// Captured keys kept per room in `state/files.json`.

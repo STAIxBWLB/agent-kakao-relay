@@ -141,6 +141,8 @@ pub struct ChatConfig {
     /// Neither permission is implied by enabling reads.
     pub send_allowed: bool,
     pub files_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub photos_allowed: bool,
     /// `direct` (1:1) or `group`: tells this room apart from another room
     /// with the same title in KakaoTalk's chat list. Unset, the title
     /// alone must be unique. Any other value fails the config load.
@@ -213,6 +215,9 @@ pub struct MediaConfig {
 pub struct FilesConfig {
     /// Master switch: no file bubble is ever pressed while this is false.
     pub enabled: bool,
+    /// Experimental photo-only bubble downloads also require room consent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub photos_enabled: bool,
     /// Must equal KakaoTalk's Settings > Chats > `Download to:` folder —
     /// pressing Save drops the file there and nowhere else.
     pub download_dir: Option<String>,
@@ -311,6 +316,7 @@ impl Default for ChatConfig {
             priority: Priority::Medium,
             send_allowed: false,
             files_allowed: false,
+            photos_allowed: false,
             kind: None,
         }
     }
@@ -320,6 +326,7 @@ impl Default for FilesConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            photos_enabled: false,
             download_dir: None,
             room_folders: false,
             max_mb: DEFAULT_FILES_MAX_MB,
@@ -333,6 +340,14 @@ impl Default for FilesConfig {
 }
 
 impl FilesConfig {
+    pub(crate) fn allows_photos(&self, chat: &ChatConfig) -> bool {
+        self.enabled
+            && self.photos_enabled
+            && chat.enabled
+            && chat.files_allowed
+            && chat.photos_allowed
+    }
+
     /// The configured download folder with `~` expanded, or `None` when it
     /// is unset or blank. Capture cannot run without it: the saved file is
     /// verified there and nowhere else.

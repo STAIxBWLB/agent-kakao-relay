@@ -1,0 +1,445 @@
+//! Single-photo downloads. Only newly published messages enter this path.
+//! A private intent precedes UI input. An interrupted press is never repeated.
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use super::{append_capture, protect_download, run_driver, Captured, FileRing, MANIFEST_SCHEMA};
+use crate::atomic_file::{open_regular, write_atomic_private};
+use crate::config::Config;
+use crate::kakao::{MessageBody, RawMessage};
+
+const JOURNAL: &str = "photo-pending.json";
+const UNCERTAIN: &str = "Photo download outcome uncertain. Check the room menu, any warning and the download folder, then move photo-pending.json aside after review. Do not repeat the press.";
+
+#[derive(Deserialize, Serialize)]
+struct Attempt {
+    root: PathBuf,
+    id: String,
+    verified: Option<Captured>,
+}
+
+fn save(state: &Path, attempt: &Attempt) -> Result<(), String> {
+    let bytes = serde_json::to_vec(attempt).map_err(|err| err.to_string())?;
+    write_atomic_private(&state.join(JOURNAL), &bytes)
+}
+
+fn has_link(root: &Path, id: &str) -> Result<bool, String> {
+    let file = match open_regular(&root.join("media/captured.jsonl")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(super::manifest_error("read", &err)),
+    };
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let bytes = line.map_err(|err| super::manifest_error("read", &err))?;
+        if serde_json::from_slice::<Captured>(&bytes).is_ok_and(|record| {
+            record.schema == MANIFEST_SCHEMA && record.message_id.as_deref() == Some(id)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clear(state: &Path) -> Result<(), String> {
+    fs::remove_file(state.join(JOURNAL))
+        .map_err(|err| format!("Cannot clear {JOURNAL}: {err}. Check state folder permissions."))
+}
+
+/// Only retry the manifest write, never the menu action. Never guess which
+/// later file might belong to an interrupted press.
+pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
+    let file = match open_regular(&state.join(JOURNAL)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("Cannot read {JOURNAL}: {err}. {UNCERTAIN}")),
+    };
+    let attempt: Attempt = serde_json::from_reader(file.take(65536))
+        .map_err(|err| format!("Invalid {JOURNAL}: {err}. {UNCERTAIN}"))?;
+    let entry = attempt.verified.ok_or(UNCERTAIN)?;
+    let saved = Path::new(&entry.saved_path);
+    if config.sync_root() != attempt.root
+        || !config
+            .chat(&entry.chat)
+            .is_some_and(|chat| config.files.allows_photos(chat))
+        || entry.schema != MANIFEST_SCHEMA
+        || entry.message_id.as_ref() != Some(&attempt.id)
+        || !config
+            .files_download_dir()
+            .is_some_and(|dir| saved.parent() == Some(dir.as_path()))
+        || saved.file_name().and_then(|name| name.to_str()) != Some(entry.name.as_str())
+        || Some(check_image(saved, config.files.max_mb)?) != entry.size_bytes
+    {
+        return Err(UNCERTAIN.into());
+    }
+    if !has_link(&attempt.root, &attempt.id)? {
+        append_capture(&attempt.root, &entry, true)?;
+        if !has_link(&attempt.root, &attempt.id)? {
+            return Err(format!(
+                "Cannot verify the photo manifest link. {UNCERTAIN}"
+            ));
+        }
+    }
+    clear(state)
+}
+
+fn snapshot(dir: &Path) -> Result<HashSet<PathBuf>, String> {
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect())
+        .map_err(|err| {
+            format!("Cannot read photo download folder: {err}. Check files.download_dir.")
+        })
+}
+
+/// A video can look exactly like an image before the press. Do not trust
+/// the extension alone, and never unlink rejected or ambiguous arrivals.
+fn check_image(path: &Path, max_mb: u64) -> Result<u64, String> {
+    use std::os::unix::fs::MetadataExt;
+    let file = open_regular(path).map_err(|err| format!("Cannot open downloaded photo: {err}"))?;
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if meta.nlink() != 1 || meta.len() == 0 || meta.len() > max_mb.saturating_mul(1024 * 1024) {
+        return Err("Photo is empty, shared or over files.max_mb. Inspect the download.".into());
+    }
+    let mut header = Vec::new();
+    file.take(32)
+        .read_to_end(&mut header)
+        .map_err(|err| err.to_string())?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let image = match extension.as_str() {
+        "jpg" | "jpeg" => header.starts_with(&[255, 216, 255]),
+        "png" => header.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
+        "gif" => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
+        "webp" => header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP"),
+        "heic" => header.get(4..12) == Some(b"ftypheic"),
+        _ => false,
+    };
+    if !image {
+        return Err(
+            "Unexpected photo type. Inspect the download for video or an unsupported image.".into(),
+        );
+    }
+    Ok(meta.len())
+}
+
+fn arrival(dir: &Path, before: &HashSet<PathBuf>, start: SystemTime) -> Result<PathBuf, String> {
+    let deadline = Instant::now() + super::QUICK_ARRIVAL;
+    let mut last = None;
+    loop {
+        let current = snapshot(dir)?;
+        let mut new = current.difference(before);
+        if let Some(path) = new.next() {
+            if new.next().is_some() {
+                return Err("Multiple new downloads. Cannot identify the photo.".into());
+            }
+            let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
+            if !meta.is_file() || meta.modified().map_err(|err| err.to_string())? < start {
+                return Err("Unexpected or stale download. Check the photo folder.".into());
+            }
+            let sample = (
+                path.clone(),
+                meta.len(),
+                meta.modified().map_err(|err| err.to_string())?,
+            );
+            if last.as_ref() == Some(&sample) && meta.len() != 0 {
+                return Ok(path.clone());
+            }
+            last = Some(sample);
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            return Err("No stable photo appeared. Check the download folder.".into());
+        }
+        std::thread::sleep(super::DOWNLOAD_POLL);
+    }
+}
+
+pub(crate) fn capture(
+    config: &Config,
+    state: &Path,
+    driver: &Path,
+    ring: &mut FileRing,
+    raw: &RawMessage,
+    message: &MessageBody,
+    fingerprint: Option<&str>,
+) -> Result<bool, String> {
+    if !config
+        .chat(&message.chat)
+        .is_some_and(|chat| config.files.allows_photos(chat))
+        || !raw.is_photo_only()
+        || raw.image_count != 1
+    {
+        return Ok(false);
+    }
+    let root = config.sync_root();
+    recover(config, state)?;
+    if has_link(&root, &message.id)? {
+        return Ok(false);
+    }
+    if ring.pending.values().any(|entries| !entries.is_empty()) {
+        return Err("A file is still downloading. Inspect it before saving photos.".into());
+    }
+    let pin = fingerprint
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Missing photo fingerprint. Update the driver and check the transcript.")?;
+    let index = raw
+        .photo_row
+        .ok_or("Photo row missing. Check the transcript.")?
+        .to_string();
+    let limit = config.read_limit.to_string();
+    let dir = config
+        .files_download_dir()
+        .ok_or("Set files.download_dir before saving photos.")?;
+    let before = snapshot(&dir)?;
+    let mut attempt = Attempt {
+        root,
+        id: message.id.clone(),
+        verified: None,
+    };
+    save(state, &attempt)?;
+    let start = SystemTime::now();
+    let reply = run_driver(
+        driver,
+        &[
+            "download-photo",
+            &message.chat,
+            &index,
+            pin,
+            "--limit",
+            &limit,
+        ],
+        Duration::from_secs(30),
+    );
+    let raw_reply = match reply {
+        Ok(data) => data,
+        Err(error) if error.starts_with("agent-kakao-driver download-photo: [REFUSED]") => {
+            clear(state)?;
+            return Err(error);
+        }
+        Err(error) => return Err(format!("{error}. {UNCERTAIN}")),
+    };
+    let reply: serde_json::Value = serde_json::from_str(&raw_reply).map_err(|_| UNCERTAIN)?;
+    if reply["ok"] != true || reply["menu_closed"] != true {
+        return Err(UNCERTAIN.into());
+    }
+    let photo = arrival(&dir, &before, start).map_err(|err| format!("{err} {UNCERTAIN}"))?;
+    let bytes =
+        check_image(&photo, config.files.max_mb).map_err(|err| format!("{err} {UNCERTAIN}"))?;
+    protect_download(&photo)?;
+    let name = photo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(UNCERTAIN)?;
+    attempt.verified = Some(Captured {
+        schema: MANIFEST_SCHEMA.into(),
+        chat: message.chat.clone(),
+        room_slug: message.room_slug.clone(),
+        sender: Some(message.sender.clone()),
+        name: name.into(),
+        size_label: format!("{bytes} B"),
+        size_bytes: Some(bytes),
+        expiry: None,
+        time_raw: Some(raw.time_raw.clone()),
+        saved_path: photo.to_str().ok_or(UNCERTAIN)?.to_owned(),
+        captured_at: config.now_string(),
+        adopted: false,
+        message_id: Some(message.id.clone()),
+    });
+    save(state, &attempt)?;
+    recover(config, state)?;
+    ring.claim_path(&photo);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ChatConfig, FilesConfig};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup(dir: &Path) -> (Config, PathBuf) {
+        let downloads = dir.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        fs::write(dir.join("sample.png"), [137, 80, 78, 71, 13, 10, 26, 10, 1]).unwrap();
+        let driver = dir.join("fake-driver");
+        fs::write(
+            &driver,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+test "$1" = download-photo || exit 1
+echo "$3" >> calls
+if test -e unknown; then
+  echo '{"ok":true,"menu_closed":false}'
+  exit 0
+fi
+cat sample.png > "downloads/photo-$3.png"
+if test -e ambiguous; then cat sample.png > "downloads/second.png"; fi
+if test -e refuse-manifest; then mkdir media && mkdir media/captured.jsonl; fi
+echo '{"ok":true,"menu_closed":true}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Config {
+            sync_root: dir.display().to_string(),
+            files: FilesConfig {
+                enabled: true,
+                photos_enabled: true,
+                download_dir: Some(downloads.display().to_string()),
+                ..Default::default()
+            },
+            chats: vec![ChatConfig {
+                name: "Garden".into(),
+                enabled: true,
+                files_allowed: true,
+                photos_allowed: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        (config, driver)
+    }
+
+    fn photo(row: usize, occurrence: u32) -> (RawMessage, MessageBody) {
+        let raw = RawMessage {
+            author: "Sender".into(),
+            time_raw: "14:12".into(),
+            date: Some("2026-10-09".into()),
+            has_image: true,
+            image_count: 1,
+            photo_row: Some(row),
+            ..Default::default()
+        };
+        let at = jiff::civil::date(2026, 10, 9)
+            .at(14, 12, 1, 0)
+            .to_zoned_datetime(crate::state::kst())
+            .unwrap();
+        let envelope = crate::kakao::build_envelope(
+            "Garden",
+            "garden",
+            &raw,
+            &at,
+            occurrence,
+            crate::kakao::ENGINE_NATIVE,
+        );
+        (raw, envelope.message)
+    }
+
+    fn attempt(
+        config: &Config,
+        driver: &Path,
+        row: usize,
+        occurrence: u32,
+    ) -> Result<bool, String> {
+        let state = config.sync_root().join("state");
+        let (raw, message) = photo(row, occurrence);
+        capture(
+            config,
+            &state,
+            driver,
+            &mut FileRing::load(&state),
+            &raw,
+            &message,
+            Some(&"a".repeat(64)),
+        )
+    }
+
+    #[test]
+    fn no_photo_command_without_every_grant_and_a_read_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, driver) = setup(tmp.path());
+        assert!(!FilesConfig::default().photos_enabled);
+        assert!(!ChatConfig::default().photos_allowed);
+        for i in 0..5 {
+            let mut denied = config.clone();
+            match i {
+                0 => denied.files.enabled = false,
+                1 => denied.files.photos_enabled = false,
+                2 => denied.chats[0].enabled = false,
+                3 => denied.chats[0].files_allowed = false,
+                _ => denied.chats[0].photos_allowed = false,
+            }
+            assert!(!attempt(&denied, &driver, 7, 1).unwrap());
+        }
+        let (raw, message) = photo(7, 1);
+        assert!(capture(
+            &config,
+            tmp.path(),
+            &driver,
+            &mut FileRing::default(),
+            &raw,
+            &message,
+            None
+        )
+        .is_err());
+        assert!(!tmp.path().join("calls").exists());
+    }
+
+    #[test]
+    fn sparse_same_minute_rows_link_to_their_own_occurrence_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, driver) = setup(tmp.path());
+        for (row, occurrence) in [(7, 1), (28, 2)] {
+            assert!(attempt(&config, &driver, row, occurrence).unwrap());
+            assert!(!attempt(&config, &driver, row, occurrence).unwrap());
+        }
+        let manifest = fs::read_to_string(tmp.path().join("media/captured.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 2);
+        for (line, (row, occurrence)) in manifest.lines().zip([(7, 1), (28, 2)]) {
+            let entry: Captured = serde_json::from_str(line).unwrap();
+            assert_eq!(entry.message_id, Some(photo(row, occurrence).1.id));
+            assert_eq!(entry.name, format!("photo-{row}.png"));
+        }
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("calls")).unwrap(),
+            "7\n28\n"
+        );
+    }
+
+    #[test]
+    fn verified_arrival_can_retry_the_manifest_without_another_press() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (config, driver) = setup(root);
+        fs::write(root.join("refuse-manifest"), "").unwrap();
+        assert!(attempt(&config, &driver, 7, 1).is_err());
+        fs::remove_dir(root.join("media/captured.jsonl")).unwrap();
+        let state = root.join("state");
+        recover(&config, &state).unwrap();
+        assert!(!attempt(&config, &driver, 7, 1).unwrap());
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
+        assert!(has_link(root, &photo(7, 1).1.id).unwrap());
+    }
+
+    #[test]
+    fn ambiguous_arrivals_and_unconfirmed_menus_stop_input_across_restarts() {
+        for mode in ["ambiguous", "unknown"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (config, driver) = setup(tmp.path());
+            fs::write(tmp.path().join(mode), "").unwrap();
+            for _ in 0..2 {
+                assert!(attempt(&config, &driver, 7, 1).is_err());
+            }
+            assert_eq!(fs::read_to_string(tmp.path().join("calls")).unwrap(), "7\n");
+            assert!(!tmp.path().join("media/captured.jsonl").exists());
+        }
+    }
+
+    #[test]
+    fn video_named_as_an_image_and_oversized_images_are_not_linked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("photo.jpg");
+        fs::write(&image, b"0000ftypisom").unwrap();
+        assert!(check_image(&image, 50).is_err());
+        fs::write(&image, [255, 216, 255, 224]).unwrap();
+        assert!(check_image(&image, 0).is_err());
+    }
+}

@@ -41,6 +41,7 @@ chats:
     priority: medium
     send_allowed: false
     files_allowed: false
+    photos_allowed: false
   - name: "Garden Club"
     enabled: true
     priority: medium
@@ -95,6 +96,8 @@ media:
 files:
   # Master switch: no file bubble is ever pressed while this is false.
   enabled: false
+  # Experimental. Also requires files_allowed and photos_allowed in each selected room.
+  photos_enabled: false
   # REQUIRED when enabled, and it must be the exact folder KakaoTalk uses in
   # Settings > Chats > "Download to:". Save drops the file there with no
   # dialog, and the relay verifies the arrival in this folder only.

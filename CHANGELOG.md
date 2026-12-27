@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Prepare an Apple silicon release candidate with a prebuilt relay and driver. Source installs keep their local signing identity. Candidate setup verifies both Developer ID signatures and notarization before installation. A release still requires private review, testing on another Mac and a separate publication decision.
+- Add experimental single-photo downloads with separate global and room permissions, both off by default. Downloads are linked to the newly filed message. An uncertain action stops collection for review and is never repeated automatically.
 
 - File saves now check the filename and size at the selected row. The relay refreshes shifted rows at most twice per room. Update both the driver and relay before collecting files.
 - Collection and offline recovery now distinguish messages whose sender or text contains `|` even when the old IDs were identical. Existing files keep their IDs. Messages without a pipe in either field keep the same ID rule.
