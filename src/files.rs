@@ -577,6 +577,17 @@ struct FileReceipt {
 
 type Receipts = HashMap<String, Vec<FileReceipt>>;
 
+fn receipt_hash(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn save_receipts(dir: &Path, receipts: &Receipts) -> Result<(), String> {
+    let bytes = serde_json::to_vec(receipts).map_err(|err| err.to_string())?;
+    crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(|err| {
+        format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
+    })
+}
+
 fn load_receipts(dir: &Path) -> Result<Receipts, String> {
     match crate::atomic_file::open_regular(&dir.join(RECEIPTS)) {
         Ok(file) => serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| {
@@ -756,6 +767,14 @@ impl FileRing {
             dropped: file.dropped,
             state_dir: Some(state_dir.to_path_buf()),
         };
+        let open_requests: HashSet<_> = file
+            .pending
+            .values()
+            .flatten()
+            .map(|entry| receipt_hash(&entry.key))
+            .collect();
+        let photo_pending = photos::pending(state_dir);
+        let before = ring.receipts.len();
         // Retain the previous identity as evidence for an older-mtime
         // replacement. path_claimed excludes only the same occupant.
         ring.claimed_paths
@@ -764,8 +783,29 @@ impl FileRing {
                     ring.claimed_files.entry(path.clone()).or_insert(identity);
                     true
                 }
-                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Only a durable claim for the latest receipt proves that
+                    // the append finished. A lost ring update may leave just
+                    // an older claim, or no claim at all, even for adoption.
+                    let slot = receipt_hash(path);
+                    if !photo_pending
+                        && ring.receipts.get(&slot).is_some_and(|history| {
+                            history.last().is_some_and(|last| {
+                                ring.claimed_files.get(path) == Some(&last.identity)
+                            }) && !history.iter().any(|r| open_requests.contains(&r.request))
+                        })
+                    {
+                        ring.receipts.remove(&slot);
+                    }
+                    false
+                }
+                Err(_) => true,
             });
+        if ring.receipts.len() != before {
+            if let Err(error) = save_receipts(state_dir, &ring.receipts) {
+                state::log_line(state_dir, &error);
+            }
+        }
         ring.claimed_files
             .retain(|path, _| ring.claimed_paths.contains(path));
         for (room, entries) in file.pending {
@@ -1529,8 +1569,8 @@ fn append_capture(
     let identity = file_identity(saved).map_err(|err| {
         format!("cannot identify downloaded file: {err}. Check the download and retry.")
     })?;
-    let slot = format!("{:x}", Sha256::digest(entry.saved_path.as_bytes()));
-    let request = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let slot = receipt_hash(&entry.saved_path);
+    let request = receipt_hash(key);
     let (last, reused) = latest_capture(&path, &entry.saved_path)?;
     let receipts = ring.receipts.entry(slot).or_default();
     // Keep the last committed receipt until its successor actually appears
@@ -1589,12 +1629,7 @@ fn append_capture(
             request,
         });
         if let Some(dir) = &ring.state_dir {
-            let bytes = serde_json::to_vec(&ring.receipts).map_err(|err| err.to_string())?;
-            crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(
-                |err| {
-                    format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
-                },
-            )?;
+            save_receipts(dir, &ring.receipts)?;
         }
         write()?;
     }
@@ -2615,8 +2650,8 @@ pub struct CaptureReport {
     /// Rows left for a later cycle by `per_cycle_limit`, also counted
     /// in `skipped`.
     pub capped: u32,
-    /// Why this pass could save nothing: the ring still has to be
-    /// seeded from the capture manifest and that failed. Also in
+    /// Why capture stopped, for example an unreadable download folder,
+    /// file state, receipt file or capture manifest. Also in
     /// `errors`.
     pub deferred: Option<String>,
     /// Why this room saved no file when the ring seeded from the manifest
@@ -7252,6 +7287,52 @@ pub(crate) mod tests {
         assert_eq!((uncertain.promoted, uncertain.still_pending), (0, 1));
         assert!(!uncertain.errors.is_empty());
         assert_eq!(manifest_lines(sync.path()), lines);
+    }
+
+    #[test]
+    fn receipt_retirement_requires_a_missing_settled_claim_and_no_open_request() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let pressed = state::fmt_time(&(state::now_local() - jiff::Span::new().minutes(2)));
+        let names = ["gone.pdf", "here.pdf", "pending.pdf", "retry.pdf"];
+        for name in names {
+            fs::write(downloads.path().join(name), [0; 1024]).unwrap();
+            ring.add_pending("Garden", pending_entry(name, name, 1024, &pressed));
+        }
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!(report.promoted, 4, "{:?}", report.errors);
+
+        // A pending press or a replacement whose append outlived the ring
+        // update must still be identifiable if the download returns.
+        let saved = |name: &str| downloads.path().join(name).display().to_string();
+        ring.add_pending(
+            "Garden",
+            pending_entry("pending.pdf", "pending.pdf", 1024, &pressed),
+        );
+        ring.claimed_files
+            .insert(saved("retry.pdf"), "previous".into());
+        ring.persist().unwrap();
+        for name in ["gone.pdf", "pending.pdf", "retry.pdf"] {
+            fs::remove_file(saved(name)).unwrap();
+        }
+        let journal = state.path().join("photo-pending.json");
+        fs::write(&journal, "unreadable journal").unwrap();
+        assert_eq!(FileRing::load(state.path()).receipts.len(), 4);
+        fs::remove_file(journal).unwrap();
+
+        let restarted = FileRing::load(state.path());
+        assert_eq!(restarted.receipts.len(), 3);
+        let disk = load_receipts(state.path()).unwrap();
+        assert_eq!(disk.len(), 3);
+        for name in names {
+            assert_eq!(
+                disk.contains_key(&receipt_hash(&saved(name))),
+                name != "gone.pdf"
+            );
+        }
+        assert_eq!(manifest_lines(sync.path()).len(), 4);
     }
 
     #[test]

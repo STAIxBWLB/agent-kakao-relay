@@ -92,8 +92,8 @@ pub struct CycleSummary {
     pub files_captured: u32,
     /// Failed rooms per cause; the counts add up to `rooms_failed`.
     pub causes: BTreeMap<BlockerCause, u32>,
-    /// Why the files passes saved nothing, when the capture manifest could
-    /// not be read.
+    /// Why capture was deferred, for example an unreadable download
+    /// folder, file state, receipt file or capture manifest.
     pub files_deferred: Option<String>,
 }
 
