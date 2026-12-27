@@ -157,7 +157,7 @@ Stop the relay and its login job first. Back up `~/.agent-kakao-relay` privately
 
 ### Removal
 
-Stop foreground runs. Review any pending send or rename before proceeding. Run `akakao uninstall --lang en`, read the confirmation and type `yes` only to proceed. Removal checks the installation receipt and login definition, unloads an owned service, then removes the installed programs, matching link, configuration, UI token and known local state. An ownership conflict or an uncertain send stops removal. Unrelated files, collected data, downloads, keychain identities and macOS grant settings are retained. For deliberate deletion follow [Removing records](#removing-records).
+Stop foreground runs. Review any pending send or rename before proceeding. Run `akakao uninstall --lang en`, read the confirmation and type `yes` only to proceed. Removal checks the installation receipt and login definition, unloads an owned service, then removes the installed programs, matching link, configuration, UI token and known local state. This includes the relay's own `dedupe.json.corrupt-*` and `files.json.corrupt-*` backups, which can contain room titles and pending filenames. An ownership conflict or an uncertain send stops removal. Unrelated files, collected data, downloads, keychain identities and macOS grant settings are retained. For deliberate deletion follow [Removing records](#removing-records).
 
 ## Configuration
 

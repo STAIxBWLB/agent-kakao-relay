@@ -492,9 +492,10 @@ fn remove_empty(path: &Path) -> io::Result<()> {
 
 // Match only the local timestamp and collision counter written by
 // atomic_file::load_snapshot. The prefix alone could name a user's file.
-fn dedupe_backup(name: &str) -> bool {
+fn snapshot_backup(name: &str) -> bool {
     let Some((stamp, counter)) = name
         .strip_prefix("dedupe.json.corrupt-")
+        .or_else(|| name.strip_prefix("files.json.corrupt-"))
         .and_then(|suffix| suffix.rsplit_once('-'))
     else {
         return false;
@@ -554,7 +555,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
             });
         if kind.is_file()
             && (daily
-                || dedupe_backup(&name)
+                || snapshot_backup(&name)
                 || matches!(
                     name.as_str(),
                     "collection.lock"

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Confirmed uninstall removes the relay's damaged dedupe backups, which can contain room titles. Declining guided setup exits successfully. Localized status reports collection blocks.
+- Confirmed uninstall removes the relay's backups of damaged `dedupe.json` and `files.json` snapshots, which can contain room titles and pending filenames. Declining guided setup exits successfully.
+- The saved heartbeat includes `kakao.block` so localized status reports collection blocks. The version 1 health report is unchanged.
 - Save otherwise identical files separately when their known expiry dates differ. Existing date-free records still prevent repeat saves.
 - Retire receipts for missing downloads with confirmed file claims and no open request. An outdated driver that rejects Save before input no longer prevents room cleanup.
 - Keep the first collection's photo cutoff when retrying a failed message write.

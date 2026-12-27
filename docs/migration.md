@@ -36,6 +36,8 @@ Rehearse with synthetic data first. Keep any later private inventory, backups an
 | `rooms-failing.json` | Failure streaks and escalation history. |
 | `daily-claimed-kst-date` and retained `daily-claimed-YYYY-MM-DD` markers | A claimed day can run again if its only claim is lost. Preserve the markers present in the source, including older formats. |
 
+Treat `dedupe.json.corrupt-*` and `files.json.corrupt-*` as private recovery copies. They can contain room titles and pending filenames. Confirmed uninstall removes backups with the relay's generated names. Keep any copies needed for investigation in the private snapshot and restore active state only from verified files.
+
 ## Compare two clean nightly cycles
 
 Renew Accessibility permissions for the new identities before enabling the candidate. Grants depend on the signing identity and identifier. Do not assume the old grants transfer. Verify candidate and driver access separately. Recheck exclusive ownership, then start only the candidate. Keep the previous service and its helpers disabled, and retain the backup and old binaries through at least two clean nightly cycles.
