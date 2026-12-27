@@ -290,6 +290,18 @@ The relay presses `Save` only when `files.enabled: true` and the room has both `
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
+File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
+
+For same-name pending downloads within the 5% size tolerance, the closest size wins. Ties use the earliest Save request, then its key. A replacement at the same path can have an earlier modification time than the previously recorded file. The local `files.json` tracks each file by inode, size and modification time. Existing path-only claims cover the files in place at upgrade.
+
+A pending `Save` request accepts only a file modified at or after the start of that request. Older versions recorded when the driver returned. For those entries only, if no file qualifies, the relay also checks the preceding 60 seconds.
+
+After three days or past the file's expiry date, the relay logs any request that still has no match. It drops an ordinary request and can reconsider the row if it is still eligible. If a confirmation dialog was declined, closed or left unanswered, save the file manually. The relay will not press `Save` again for that request. If the result of the press is unknown, the request stays pending and protected against another press until a matching file arrives.
+
+Before appending a manifest line, the relay saves its fractional-second `captured_at` and hashes of the path, file identity and request in `state/file-receipts.json`. In either folder layout, a retry checks this record against the manifest. If the relay cannot tell a replacement from a retry, it reports the problem and leaves the request open. Check the file and manifest before retrying.
+
+If the download folder, `state/files.json` or `state/file-receipts.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore access or recover a damaged receipt file from backup before retrying. Malformed `files.json` is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
+
 - Files above `files.max_mb` (50) are skipped. At most `files.per_cycle_limit` (30) are saved per room and cycle.
 - KakaoTalk warns before it saves a file from someone who is not on your friends list. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself.
 - Every other dialog is left open for you.

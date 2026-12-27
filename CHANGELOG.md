@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Match same-name downloads by size, then request time and key. A file stays claimed across remounts, and a replacement at the same path can be saved. File rows use the conversation sender and recognize expiry dates only in complete labels.
+- When the download folder or file state is unreadable, the relay reports the problem and continues collecting messages without pressing Save. Retrying a capture checks the existing manifest in both folder layouts.
+
 - Prepare an Apple silicon release candidate with a prebuilt relay and driver. Source installs keep their local signing identity. Candidate setup verifies both Developer ID signatures and notarization before installation. A release still requires private review, testing on another Mac and a separate publication decision.
 - Use `akakao permissions` for a passive report of the current invocation's grants, `akakao setup` to confirm one room and its destination, `akakao status --lang en|ko` for a localized status summary and `akakao uninstall` to remove an owned installation while keeping collected files.
 - `setup.sh` installs the programs and command link only. It no longer installs KakaoTalk, registers a LaunchAgent, runs `doctor` or accepts `--with-pmset`. Guided setup asks separately about login startup.

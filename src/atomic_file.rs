@@ -30,6 +30,59 @@ pub fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+/// Read state completely before diagnosing corruption. Missing snapshots
+/// start empty. Broken content must first be preserved without overwriting
+/// another backup, and a failed read or backup must block the writer.
+pub(crate) fn load_snapshot<T: serde::de::DeserializeOwned>(
+    state_dir: &Path,
+    name: &str,
+    recovery: &str,
+) -> Result<Option<T>, String> {
+    use crate::state;
+    use std::io::Read;
+
+    let path = state_dir.join(name);
+    let read_error = |action: &str, err: std::io::Error| {
+        format!("cannot {action} {name}: {err}. Check that it is a regular file and restore read access, then retry collection from the saved marks.")
+    };
+    let mut input = match crate::atomic_file::open_regular(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(read_error("open", err)),
+    };
+    let mut raw = Vec::new();
+    input
+        .read_to_end(&mut raw)
+        .map_err(|err| read_error("read", err))?;
+    let Ok(file) = serde_json::from_slice::<T>(&raw) else {
+        // Only a complete read can diagnose corruption. Preserve the
+        // original without replacing an earlier backup, even on retry.
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        let stamp = state::now_kst_string().replace(':', "");
+        let mut n = 0;
+        let backup = loop {
+            let backup_name = format!("{name}.corrupt-{stamp}-{n}");
+            match renameat_with(
+                    CWD,
+                    &path,
+                    CWD,
+                    state_dir.join(&backup_name),
+                    RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => break backup_name,
+                    Err(rustix::io::Errno::EXIST) => n += 1,
+                    Err(err) => return Err(format!("cannot preserve corrupt {name}: {err}. Check write access and free space in the state folder, then retry collection.")),
+                }
+        };
+        state::log_line(
+            state_dir,
+            &format!("{name} is corrupt, kept as {backup}. {recovery}"),
+        );
+        return Ok(None);
+    };
+    Ok(Some(file))
+}
+
 /// Apply the private mode as each missing component is created.
 pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;

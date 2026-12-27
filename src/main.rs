@@ -550,7 +550,10 @@ fn print_status(json: bool) -> ExitCode {
     }
     let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
     let show = |data: Option<&serde_json::Value>| {
-        let pending = files::FileRing::load(&state_dir).awaiting_confirmation();
+        let pending = files::pending_confirmations(&state_dir).unwrap_or_else(|error| {
+            output::warning(&error);
+            Vec::new()
+        });
         let unknown = |file: &&state::AwaitingFile| file.awaiting == files::AWAITING_PRESS_UNKNOWN;
         let unknown_presses = pending.iter().filter(unknown).count();
         let view = views::StatusView {

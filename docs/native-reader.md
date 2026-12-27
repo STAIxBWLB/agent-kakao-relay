@@ -81,9 +81,13 @@ The sender is then:
 - otherwise `(me)`, **only** for a row on the own side
 - otherwise `(unknown)`
 
+File capture follows the same sender chain across text and date rows. It excludes the filename even when it has no extension and uses its position to determine the side. The manifest stores an unknown author as `null`. Older drivers without row geometry can carry a name across consecutive files, but an intervening conversation row breaks the chain.
+
+Message extraction keeps the historical interpretation of extensionless names to preserve published IDs. The file parser accepts only a complete expiry label, so a filename can contain an expiry word or a date range.
+
 A wrong `(me)` is worse than `(unknown)`. Never guess the user.
 
-These labels are never a sender: times, dates, unread counts, `Edited` and `수정됨`, and the size and expiry labels of a file. On a file row, the file name is not one either.
+The reader excludes times, dates, unread counts, `Edited`, `수정됨`, file sizes and expiry labels when looking for a sender.
 
 The title of the profile button is known only for the English interface. In the Korean interface such rows are decided by the later signals.
 
