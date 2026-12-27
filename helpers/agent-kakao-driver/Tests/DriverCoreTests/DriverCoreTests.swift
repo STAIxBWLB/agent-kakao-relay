@@ -148,6 +148,113 @@ func refused(_ decision: InputDecision) -> Bool {
     }
 }
 
+@Test func setupInfoOnlyAcceptsExactChatsLabels() {
+    for (running, labels, code, language) in [
+        (false, nil, "not_running", "unknown"),
+        (true, nil, "no_main_window", "unknown"),
+        (true, [], "chats_label_not_found", "unknown"),
+        (true, ["Friends", "Garden Club", "Chats (1)", "chats", "채팅방"], "chats_label_not_found", "unknown"),
+        (true, ["Garden Club", "Chats"], "ready", "en"),
+        (true, ["채팅"], "ready", "ko"),
+    ] as [(Bool, [String]?, String, String)] {
+        let info = setupInfo(running: running, mainLabels: labels)
+        #expect(info.reason.rawValue == code)
+        #expect(info.language == language)
+    }
+}
+
+@Test func setupWindowInspectionPreservesReadFailures() {
+    // Exercise the same window and direct-child reads as setup-info. A
+    // successful read may omit an optional value. A failed read returns nil.
+    func inspect(
+        windows: [String] = ["window"], children: [String] = ["label"],
+        value: String = "Chats", title: String? = nil, failure: String? = nil, absent: String? = nil,
+        override: (key: String, value: AnyObject)? = nil
+    ) -> SetupInfoReason {
+        let nodes: [String: [String: AnyObject]] = [
+            "app": ["AXWindows": windows as NSArray],
+            "window": [
+                "AXTitle": "KakaoTalk" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+                "AXChildren": children as NSArray,
+            ],
+            "other": ["AXTitle": "Garden Club" as NSString, "AXSubrole": "AXStandardWindow" as NSString],
+            "label": ["AXRole": "AXStaticText" as NSString, "AXValue": value as NSString],
+            "button": ["AXRole": "AXButton" as NSString, "AXTitle": "Chats" as NSString],
+        ]
+        return setupWindowInfo(app: "app") { node, keys in
+            if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
+            var attrs = nodes[node] ?? [:]
+            if node == "label" { attrs["AXTitle"] = title as NSString? }
+            if let override, let key = keys.first(where: { "\(node).\($0)" == override.key }) {
+                attrs[key] = override.value
+            }
+            return attrs.filter { keys.contains($0.key) && "\(node).\($0.key)" != absent }
+        }.reason
+    }
+
+    for failure in [
+        "app.AXWindows", "window.AXTitle", "window.AXSubrole", "window.AXChildren",
+        "label.AXRole", "label.AXValue", "label.AXTitle",
+    ] {
+        #expect(inspect(value: "", title: "Chats", failure: failure) == .inspectionFailed)
+    }
+    #expect(inspect(children: ["button", "label"], value: "Friends", failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(children: ["button", "label"], failure: "button.AXRole") == .ready)
+    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .ready)
+    #expect(inspect(windows: ["other", "window"], failure: "other.AXTitle") == .ready)
+    #expect(inspect(windows: ["other", "window"], children: [], failure: "other.AXTitle") == .inspectionFailed)
+
+    // Strict reads omit unsupported attributes and attributes with no value.
+    for key in ["app.AXWindows", "window.AXTitle", "window.AXSubrole"] {
+        #expect(inspect(absent: key) == .noMainWindow)
+    }
+    for key in ["window.AXChildren", "label.AXRole", "label.AXValue"] {
+        #expect(inspect(absent: key) == .chatsLabelNotFound)
+    }
+    #expect(inspect(title: "채팅", absent: "label.AXValue") == .ready)
+
+    // AX multi-attribute replies can contain CFNull in place of an omitted key.
+    #expect(inspect(title: "Chats", override: ("label.AXValue", kCFNull!)) == .ready)
+    #expect(inspect(value: "채팅", override: ("label.AXTitle", NSNull())) == .ready)
+    #expect(inspect(override: ("label.AXValue", NSNull())) == .chatsLabelNotFound)
+    #expect(inspect(override: ("window.AXTitle", NSNull())) == .noMainWindow)
+    #expect(inspect(override: ("window.AXChildren", NSNull())) == .chatsLabelNotFound)
+    #expect(inspect(title: "Chats", override: ("label.AXValue", NSNumber(value: 1))) == .inspectionFailed)
+    #expect(inspect(override: ("window.AXChildren", "wrong" as NSString)) == .inspectionFailed)
+    #expect(validatedProbeAttributes(["AXTitle": NSNull()]) == nil)
+
+    #expect(inspect(windows: []) == .noMainWindow)
+    #expect(inspect(windows: ["other"]) == .noMainWindow)
+    #expect(inspect(children: []) == .chatsLabelNotFound)
+    #expect(inspect(children: ["button"]) == .chatsLabelNotFound)
+    #expect(inspect(value: "Friends", title: "Chats") == .chatsLabelNotFound)
+    #expect(inspect(value: "", title: "채팅") == .ready)
+    #expect(inspect() == .ready)
+}
+
+@Test func setupRetriesUntilReadyOrReportsTheLastObservation() {
+    for (attempts, expected) in [
+        ([.inspectionFailed, .noMainWindow, .chatsLabelNotFound, .ready, .inspectionFailed], .ready),
+        ([.inspectionFailed, .chatsLabelNotFound], .chatsLabelNotFound),
+        ([.chatsLabelNotFound, .noMainWindow], .noMainWindow),
+        ([.noMainWindow, .inspectionFailed], .inspectionFailed),
+    ] as [([SetupInfoReason], SetupInfoReason)] {
+        var current = SetupInfoReason.inspectionFailed
+        let info = waitForSetupInfo(
+            waitFor: { seconds, done in
+                #expect(seconds == 3)
+                for attempt in attempts {
+                    current = attempt
+                    if done() { return true }
+                }
+                return false
+            },
+            inspect: { (current, current == .ready ? "en" : "unknown") })
+        #expect(info.reason == expected)
+        #expect(info.language == (expected == .ready ? "en" : "unknown"))
+    }
+}
+
 /// On the Friends tab a 1:1 title can match a friend row.
 @Test func refusesOffTheChatsTab() {
     for input in [ChatListInput.select, .returnKey] {

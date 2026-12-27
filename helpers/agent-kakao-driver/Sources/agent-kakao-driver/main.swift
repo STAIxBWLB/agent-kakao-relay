@@ -2204,32 +2204,36 @@ func commandPermissions() {
 // Only after confirmation. Inspect the installed version of the running
 // app and the actual Chats label, not the user's system language.
 func commandSetupInfo() {
-    guard AXIsProcessTrusted(), let running = runningKakao(),
-        let url = running.bundleURL, let bundle = Bundle(url: url),
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-    else { fail("Open KakaoTalk and check Accessibility") }
-    activate(running)
-    let app = appElement(running, timeout: nativeMessagingTimeout)
-    var language = "unknown"
-    _ = waitFor(3) {
-        guard let main = mainWindow(in: app) else { return false }
-        let labels = mainLabels(main)
-        if labels.contains("Chats") { language = "en" }
-        if labels.contains("채팅") { language = "ko" }
-        return language != "unknown"
+    let running = runningKakao()
+    var info = setupInfo(running: running != nil, mainLabels: nil)
+    var reply: [String: Any] = ["os_major": ProcessInfo.processInfo.operatingSystemVersion.majorVersion]
+    if let running {
+        let bundle = running.bundleURL.flatMap { Bundle(url: $0) }
+        let version = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        reply["app_version"] = version
+        if AXIsProcessTrusted(), version != nil {
+            activate(running)
+            let app = appElement(running, timeout: nativeMessagingTimeout)
+            info = waitForSetupInfo(waitFor: waitFor) {
+                setupWindowInfo(app: app, read: strictAttrs)
+            }
+        } else {
+            info.reason = .inspectionFailed
+        }
     }
-    let os = ProcessInfo.processInfo.operatingSystemVersion
-    emit(["os_major": os.majorVersion, "app_version": version, "ui_language": language])
+    reply["reason"] = info.reason.rawValue
+    reply["ui_language"] = info.language
+    emit(reply)
+}
+
+func strictAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
+    try? readAttrs(element, names, strict: true).get()
 }
 
 // MARK: - status
 
 func probeAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
-    guard let attrs = try? readAttrs(element, names, strict: true).get() else { return nil }
-    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
-        guard value is String else { return nil }
-    }
-    return attrs
+    strictAttrs(element, names).flatMap(validatedProbeAttributes)
 }
 
 /// Unlike the diagnostic snapshot, the probe must preserve read failures.

@@ -137,6 +137,96 @@ public func onChatsTab(_ mainLabels: [String]) -> Bool {
     mainLabels.contains { $0 == "Chats" || $0 == "채팅" }
 }
 
+public enum SetupInfoReason: String {
+    case notRunning = "not_running"
+    case noMainWindow = "no_main_window"
+    case chatsLabelNotFound = "chats_label_not_found"
+    case inspectionFailed = "inspection_failed"
+    case ready
+}
+
+/// A missing window and a window without the exact label require different
+/// next steps. Never pass the observed labels to the caller.
+public func setupInfo(running: Bool, mainLabels: [String]?) -> (reason: SetupInfoReason, language: String) {
+    guard running else { return (.notRunning, "unknown") }
+    guard let labels = mainLabels else { return (.noMainWindow, "unknown") }
+    guard onChatsTab(labels) else { return (.chatsLabelNotFound, "unknown") }
+    return (.ready, labels.contains("채팅") ? "ko" : "en")
+}
+
+/// The app may still be rendering after activation. Only a positive match
+/// ends the wait early. Otherwise report the last observation.
+public func waitForSetupInfo(
+    waitFor: (Double, () -> Bool) -> Bool,
+    inspect: @escaping () -> (reason: SetupInfoReason, language: String)
+) -> (reason: SetupInfoReason, language: String) {
+    var info = (reason: SetupInfoReason.inspectionFailed, language: "unknown")
+    _ = waitFor(3) {
+        info = inspect()
+        return info.reason == .ready
+    }
+    return info
+}
+
+/// The caller checks the element lists. Every other requested attribute
+/// must be a string when present.
+public func validatedProbeAttributes(_ attrs: [String: AnyObject]) -> [String: AnyObject]? {
+    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
+        guard value is String else { return nil }
+    }
+    return attrs
+}
+
+/// A failed read leaves the answer open unless another readable element
+/// establishes an exact match. Never combine observations across retries.
+public func setupWindowInfo<Element>(
+    app: Element, read strictRead: (Element, [String]) -> [String: AnyObject]?
+) -> (reason: SetupInfoReason, language: String) {
+    func read(_ element: Element, _ keys: [String]) -> [String: AnyObject]? {
+        guard let attrs = strictRead(element, keys) else { return nil }
+        // AX multi-attribute reads can represent unsupported attributes as
+        // CFNull. Omit those slots before validating the remaining labels
+        // so a missing AXValue still allows the AXTitle fallback.
+        return validatedProbeAttributes(attrs.filter { !($0.value is NSNull) })
+    }
+
+    let failed = (SetupInfoReason.inspectionFailed, "unknown")
+    guard let windows: [Element] = elementList(read(app, ["AXWindows"]), key: "AXWindows") else { return failed }
+    var incomplete = false
+    for window in windows {
+        guard let attrs = read(window, ["AXTitle", "AXSubrole"]) else {
+            incomplete = true
+            continue
+        }
+        // Match mainWindow(in:) exactly. The broader status probe can also
+        // use an identifier, which is not sufficient for guided setup.
+        guard attrs["AXTitle"] as? String == "KakaoTalk", attrs["AXSubrole"] as? String == "AXStandardWindow"
+        else { continue }
+        guard let children: [Element] = elementList(read(window, ["AXChildren"]), key: "AXChildren")
+        else { return failed }
+        var labels: [String] = []
+        for child in children {
+            guard let attrs = read(child, ["AXRole"]) else {
+                incomplete = true
+                continue
+            }
+            guard attrs["AXRole"] as? String == "AXStaticText" else { continue }
+            guard let text = read(child, ["AXValue", "AXTitle"]) else {
+                incomplete = true
+                continue
+            }
+            if let value = text["AXValue"] as? String, !value.isEmpty {
+                labels.append(value)
+            } else if let title = text["AXTitle"] as? String, !title.isEmpty {
+                labels.append(title)
+            }
+        }
+        let info = setupInfo(running: true, mainLabels: labels)
+        return incomplete && info.reason != .ready ? failed : info
+    }
+    return incomplete ? failed : setupInfo(running: true, mainLabels: nil)
+}
+
 /// What `open` does once the chat list is scanned.
 public enum OpenPlan: Equatable {
     /// Not exactly one row to act on (several rows, a row whose kind cannot
@@ -330,9 +420,14 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
 public func rowChildren<Element>(
     _ attributes: [String: AnyObject]?, as _: Element.Type
 ) -> [Element]? {
+    elementList(attributes, key: "AXChildren")
+}
+
+/// Strict reads omit unsupported attributes and those with no value.
+private func elementList<Element>(_ attributes: [String: AnyObject]?, key: String) -> [Element]? {
     guard let attributes else { return nil }
-    guard let children = attributes["AXChildren"] else { return [] }
-    return children as? [Element]
+    guard let items = attributes[key] else { return [] }
+    return items as? [Element]
 }
 
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).

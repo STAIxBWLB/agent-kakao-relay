@@ -2,6 +2,7 @@
 
 ## 0.3.0 (unreleased)
 
+- Guided setup now distinguishes a stopped app, missing main window, missing Chats label, unsupported macOS, driver failure and timeout. It suggests a next step in English or Korean without repeating room titles or driver output.
 - Confirmed uninstall removes the relay's backups of damaged `dedupe.json` and `files.json` snapshots, which can contain room titles and pending filenames. Declining guided setup exits successfully.
 - The saved heartbeat includes `kakao.block` so localized status reports collection blocks. The version 1 health report is unchanged.
 - Save otherwise identical files separately when their known expiry dates differ. Existing date-free records still prevent repeat saves.

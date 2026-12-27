@@ -48,22 +48,26 @@ fn driver() -> Option<PathBuf> {
     fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
-// Use only a sibling of the invoked executable. A missing, old, timed out
-// or noisy helper must leave the states unknown, with no raw diagnostics.
-fn inspect(action: &str) -> Option<Value> {
+enum InspectError {
+    Failed,
+    TimedOut,
+}
+
+// Only inspect the installed sibling. Never forward its diagnostic streams.
+fn inspect(action: &str) -> Result<Value, InspectError> {
     let reply = command_output::run_bounded(
-        Command::new(driver()?).arg(action),
+        Command::new(driver().ok_or(InspectError::Failed)?).arg(action),
         Duration::from_secs(10),
         OutputLimits::new(4096, 4096),
     )
-    .ok()?;
-    if !reply.status.success()
-        || reply.stdout_truncated
-        || reply.termination != command_output::CommandTermination::Exited
-    {
-        return None;
+    .map_err(|_| InspectError::Failed)?;
+    if reply.termination == command_output::CommandTermination::TimedOut {
+        return Err(InspectError::TimedOut);
     }
-    serde_json::from_slice(&reply.stdout).ok()
+    if !reply.status.success() || reply.stdout_truncated {
+        return Err(InspectError::Failed);
+    }
+    serde_json::from_slice(&reply.stdout).map_err(|_| InspectError::Failed)
 }
 
 fn permissions() -> Value {
@@ -288,6 +292,66 @@ fn grants(l: Language) -> Result<(), &'static str> {
     }
 }
 
+fn setup_environment(l: Language) -> Result<(), &'static str> {
+    let failed = l.t(
+        "Driver check failed. Run akakao permissions and verify the installed driver.",
+        "드라이버 확인에 실패했습니다. akakao permissions로 권한을 확인하고 설치된 드라이버를 점검하세요.",
+    );
+    let unknown = l.t(
+        "Cannot verify setup. Check the relay and driver versions and retry.",
+        "설정 환경을 확인할 수 없습니다. 릴레이와 드라이버 버전을 확인한 뒤 다시 시도하세요.",
+    );
+    let info = inspect("setup-info").map_err(|err| match err {
+        InspectError::Failed => failed,
+        InspectError::TimedOut => l.t(
+            "Driver check timed out. Wait for KakaoTalk to respond and retry.",
+            "드라이버 응답 시간이 초과됐습니다. 카카오톡이 응답할 때 다시 시도하세요.",
+        ),
+    })?;
+    let os = info["os_major"].as_u64();
+    if os.is_some_and(|major| major < 13) {
+        return Err(l.t(
+            "Unsupported macOS version. Use macOS 13 or later.",
+            "지원하지 않는 macOS 버전입니다. macOS 13 이상에서 실행하세요.",
+        ));
+    }
+    match info["reason"].as_str() {
+        Some("not_running") => {
+            return Err(l.t(
+                "KakaoTalk is not running. Start KakaoTalk and sign in.",
+                "카카오톡이 실행 중이 아닙니다. 카카오톡을 실행하고 로그인하세요.",
+            ))
+        }
+        Some("no_main_window") => {
+            return Err(l.t(
+                "Cannot find the KakaoTalk main window. Show the main window and retry.",
+                "카카오톡 기본 창을 찾지 못했습니다. 기본 창을 여세요.",
+            ))
+        }
+        Some("chats_label_not_found") => {
+            return Err(l.t(
+                "Chats label not found. Open the Chats tab. If it is already open, this KakaoTalk version may not be supported yet.",
+                "채팅 표시를 찾지 못했습니다. 채팅 탭을 여세요. 이미 열려 있다면 이 카카오톡 버전은 아직 지원되지 않을 수 있습니다.",
+            ))
+        }
+        Some("inspection_failed") => return Err(failed),
+        Some("ready") => {}
+        _ => return Err(unknown),
+    }
+    let (Some(major), Some(version), Some(language @ ("ko" | "en"))) = (
+        os,
+        info["app_version"].as_str(),
+        info["ui_language"].as_str(),
+    ) else {
+        return Err(unknown);
+    };
+    if version.split('.').any(|part| part.parse::<u32>().is_err()) {
+        return Err(unknown);
+    }
+    output::line(&format!("macOS {major} · KakaoTalk {version} · {language}"));
+    Ok(())
+}
+
 fn setup(l: Language) -> Result<(), &'static str> {
     let profile = config::config_dir();
     let config_file = config::config_path();
@@ -370,27 +434,12 @@ fn setup(l: Language) -> Result<(), &'static str> {
             "제어 문자를 제외하고 방 이름을 200자 이내로 입력하세요.",
         ));
     }
-    output::line(&format!("{title} → {}", root.display()));
+    output::line(&root.display().to_string());
     if !l.confirm("Open this room and save the latest message shown in full as plain text? It may mark the room as read. Type yes to confirm.",
         "이 방을 열고 전문이 보이는 가장 최근 메시지 한 건을 평문으로 저장할까요? 읽음으로 표시될 수 있습니다. 동의하면 예를 입력하세요.") {
         return cancel();
     }
-    let info = inspect("setup-info").unwrap_or_default();
-    let version = info["app_version"].as_str().unwrap_or_default();
-    if info["os_major"].as_u64().is_none_or(|v| v < 13)
-        || version.split('.').any(|part| part.parse::<u32>().is_err())
-        || !matches!(info["ui_language"].as_str(), Some("ko" | "en"))
-    {
-        return Err(l.t(
-            "Check macOS 13+, the KakaoTalk version, login and the English or Korean Chats tab.",
-            "macOS 13 이상, 카카오톡 버전과 로그인 상태, 한국어 또는 영어 채팅 탭을 확인하세요.",
-        ));
-    }
-    output::line(&format!(
-        "macOS {} · KakaoTalk {version} · {}",
-        info["os_major"],
-        info["ui_language"].as_str().unwrap()
-    ));
+    setup_environment(l)?;
     let config = Config {
         sync_root: root.display().to_string(),
         chats: vec![ChatConfig {
