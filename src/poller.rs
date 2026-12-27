@@ -1202,8 +1202,25 @@ fn poll_once_with_guard(
                                                 Err(error) => {
                                                     count.files_failed += 1;
                                                     report.files_failed += 1;
-                                                    dialog_left_open =
-                                                        Some(format!("photo download: {error}"));
+                                                    match error {
+                                                        files::photos::CaptureError::Skipped(
+                                                            reason,
+                                                        ) => {
+                                                            let note = format!(
+                                                                "photo skipped in {}: {reason}",
+                                                                chat.name
+                                                            );
+                                                            state::log_line(state_dir, &note);
+                                                            runtime.push_error(note);
+                                                        }
+                                                        files::photos::CaptureError::Uncertain(
+                                                            reason,
+                                                        ) => {
+                                                            dialog_left_open = Some(format!(
+                                                                "photo download: {reason}"
+                                                            ));
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1329,8 +1346,10 @@ fn poll_once_with_guard(
                             .errors
                             .push(format!("cannot persist file ring: {err}"));
                     }
-                    files_collected =
-                        Some(files::room_collected(&file_report, &file_ring, &chat.name));
+                    files_collected = Some(
+                        count.files_failed == 0
+                            && files::room_collected(&file_report, &file_ring, &chat.name),
+                    );
                 }
                 if read_complete(
                     transcript_read,
@@ -3355,6 +3374,7 @@ case "$1" in
     n=$(( $(cat "$0.chats.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.chats.n"
     reply="$0.chats.$n"; [ -f "$reply" ] || reply="$0.chats"
     cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0 ;;
+  download-photo) cat "$0.photo"; exit 1 ;;
   expand)
     line=$(head -n 1 "$0.expand.seq" 2>/dev/null); tail -n +2 "$0.expand.seq" > "$0.expand.seq.t" 2>/dev/null; mv "$0.expand.seq.t" "$0.expand.seq" 2>/dev/null
     [ -n "$line" ] || line='{{"error":"no expand reply set"}}'
@@ -6755,6 +6775,78 @@ esac
             }
         }
         dump.to_string()
+    }
+
+    #[test]
+    fn a_photo_refusal_preserves_the_files_pass_and_the_next_room_but_uncertainty_stops() {
+        for uncertain in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, _) = dialog_rig(dir, &[BUDDY, PAL]);
+            config.files.photos_enabled = true;
+            config.chats[0].photos_allowed = true;
+            let driver = client.driver();
+            let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+                BUDDY,
+                &[("Ari", "photo", "09:00", Some("2026-10-09"))],
+            )))
+            .unwrap();
+            dump["photo_sha256"] = "a".repeat(64).into();
+            std::fs::write(
+                format!("{}.read.{BUDDY}", driver.display()),
+                dump.to_string(),
+            )
+            .unwrap();
+            let error = if uncertain {
+                "[PHOTO_UNKNOWN] menu still open"
+            } else {
+                "[REFUSED] photo row disappeared"
+            };
+            std::fs::write(
+                driver.with_extension("photo"),
+                serde_json::json!({"error": error}).to_string(),
+            )
+            .unwrap();
+            let closed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = RuntimeInfo::default();
+            let prior = TEST_TODAY.with(|day| day.replace(Some(jiff::civil::date(2026, 10, 9))));
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut runtime,
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                |_| Ok(false),
+                false,
+                &mut |_| {},
+                Some(Box::new(ClosingUi {
+                    closed: closed.clone(),
+                })),
+            );
+            TEST_TODAY.with(|day| day.set(prior));
+            assert_eq!(
+                driver_args(driver)
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                1
+            );
+            assert_eq!(report.files_failed, 1);
+            assert_eq!(report.rooms[0].files_failed, 1);
+            assert_eq!(report.collection_blocked, uncertain);
+            assert_eq!(dir.join("photo-pending.json").exists(), uncertain);
+            if uncertain {
+                assert_eq!(opens_of(driver, PAL), 0);
+                assert!(closed.borrow().is_empty());
+            } else {
+                assert_eq!(opens_of(driver, PAL), 1);
+                assert!(report.rooms[1].read > 0);
+                assert!(closed.borrow().iter().any(|name| name == BUDDY));
+                assert!(runtime.errors.iter().any(|line| line.contains(error)));
+            }
+        }
     }
 
     #[test]

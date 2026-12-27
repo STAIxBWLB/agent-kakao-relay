@@ -162,6 +162,14 @@ fn arrival(dir: &Path, before: &HashSet<PathBuf>, start: SystemTime) -> Result<P
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum CaptureError {
+    /// No download was pressed. The normal file pass can still run.
+    Skipped(String),
+    /// A menu, press or saved file still needs verification before more input.
+    Uncertain(String),
+}
+
 pub(crate) fn capture(
     config: &Config,
     state: &Path,
@@ -170,7 +178,8 @@ pub(crate) fn capture(
     raw: &RawMessage,
     message: &MessageBody,
     fingerprint: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, CaptureError> {
+    use CaptureError::{Skipped, Uncertain};
     if !config
         .chat(&message.chat)
         .is_some_and(|chat| config.files.allows_photos(chat))
@@ -180,31 +189,36 @@ pub(crate) fn capture(
         return Ok(false);
     }
     let root = config.sync_root();
-    recover(config, state)?;
-    if has_link(&root, &message.id)? {
+    // An earlier unresolved press still owns the screen or download folder.
+    recover(config, state).map_err(Uncertain)?;
+    if has_link(&root, &message.id).map_err(Skipped)? {
         return Ok(false);
     }
     if ring.pending.values().any(|entries| !entries.is_empty()) {
-        return Err("A file is still downloading. Inspect it before saving photos.".into());
+        return Err(Skipped(
+            "A file is still downloading. Inspect it before saving photos.".into(),
+        ));
     }
     let pin = fingerprint
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("Missing photo fingerprint. Update the driver and check the transcript.")?;
+        .ok_or_else(|| {
+            Skipped("Missing photo fingerprint. Update the driver and check the transcript.".into())
+        })?;
     let index = raw
         .photo_row
-        .ok_or("Photo row missing. Check the transcript.")?
+        .ok_or_else(|| Skipped("Photo row missing. Check the transcript.".into()))?
         .to_string();
     let limit = config.read_limit.to_string();
     let dir = config
         .files_download_dir()
-        .ok_or("Set files.download_dir before saving photos.")?;
-    let before = snapshot(&dir)?;
+        .ok_or_else(|| Skipped("Set files.download_dir before saving photos.".into()))?;
+    let before = snapshot(&dir).map_err(Skipped)?;
     let mut attempt = Attempt {
         root,
         id: message.id.clone(),
         verified: None,
     };
-    save(state, &attempt)?;
+    save(state, &attempt).map_err(Skipped)?;
     let start = SystemTime::now();
     let reply = run_driver(
         driver,
@@ -221,23 +235,26 @@ pub(crate) fn capture(
     let raw_reply = match reply {
         Ok(data) => data,
         Err(error) if error.starts_with("agent-kakao-driver download-photo: [REFUSED]") => {
-            clear(state)?;
-            return Err(error);
+            // The driver guarantees no press and no unclosed menu of its own.
+            clear(state).map_err(Uncertain)?;
+            return Err(Skipped(error));
         }
-        Err(error) => return Err(format!("{error}. {UNCERTAIN}")),
+        Err(error) => return Err(Uncertain(format!("{error}. {UNCERTAIN}"))),
     };
-    let reply: serde_json::Value = serde_json::from_str(&raw_reply).map_err(|_| UNCERTAIN)?;
+    let reply: serde_json::Value =
+        serde_json::from_str(&raw_reply).map_err(|_| Uncertain(UNCERTAIN.into()))?;
     if reply["ok"] != true || reply["menu_closed"] != true {
-        return Err(UNCERTAIN.into());
+        return Err(Uncertain(UNCERTAIN.into()));
     }
-    let photo = arrival(&dir, &before, start).map_err(|err| format!("{err} {UNCERTAIN}"))?;
-    let bytes =
-        check_image(&photo, config.files.max_mb).map_err(|err| format!("{err} {UNCERTAIN}"))?;
-    protect_download(&photo)?;
+    let photo =
+        arrival(&dir, &before, start).map_err(|err| Uncertain(format!("{err} {UNCERTAIN}")))?;
+    let bytes = check_image(&photo, config.files.max_mb)
+        .map_err(|err| Uncertain(format!("{err} {UNCERTAIN}")))?;
+    protect_download(&photo).map_err(Uncertain)?;
     let name = photo
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or(UNCERTAIN)?;
+        .ok_or_else(|| Uncertain(UNCERTAIN.into()))?;
     attempt.verified = Some(Captured {
         schema: MANIFEST_SCHEMA.into(),
         chat: message.chat.clone(),
@@ -248,13 +265,16 @@ pub(crate) fn capture(
         size_bytes: Some(bytes),
         expiry: None,
         time_raw: Some(raw.time_raw.clone()),
-        saved_path: photo.to_str().ok_or(UNCERTAIN)?.to_owned(),
+        saved_path: photo
+            .to_str()
+            .ok_or_else(|| Uncertain(UNCERTAIN.into()))?
+            .to_owned(),
         captured_at: config.now_string(),
         adopted: false,
         message_id: Some(message.id.clone()),
     });
-    save(state, &attempt)?;
-    recover(config, state)?;
+    save(state, &attempt).map_err(Uncertain)?;
+    recover(config, state).map_err(Uncertain)?;
     ring.claim_path(&photo);
     Ok(true)
 }
@@ -338,7 +358,7 @@ echo '{"ok":true,"menu_closed":true}'
         driver: &Path,
         row: usize,
         occurrence: u32,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CaptureError> {
         let state = config.sync_root().join("state");
         let (raw, message) = photo(row, occurrence);
         capture(
@@ -370,17 +390,46 @@ echo '{"ok":true,"menu_closed":true}'
             assert!(!attempt(&denied, &driver, 7, 1).unwrap());
         }
         let (raw, message) = photo(7, 1);
-        assert!(capture(
+        let result = capture(
             &config,
             tmp.path(),
             &driver,
             &mut FileRing::default(),
             &raw,
             &message,
-            None
-        )
-        .is_err());
+            None,
+        );
+        assert!(matches!(result, Err(CaptureError::Skipped(_))));
         assert!(!tmp.path().join("calls").exists());
+    }
+
+    #[test]
+    fn a_pending_file_in_another_room_skips_only_the_photo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, driver) = setup(tmp.path());
+        let mut ring = FileRing::default();
+        ring.add_pending(
+            "Orchard",
+            serde_json::from_value(serde_json::json!({
+                "key": "example", "slug": "orchard", "name": "example.pdf",
+                "size_label": "1 KB", "pressed_at": "2026-10-09T14:12:00+09:00"
+            }))
+            .unwrap(),
+        );
+        let (raw, message) = photo(7, 1);
+        let result = capture(
+            &config,
+            tmp.path(),
+            &driver,
+            &mut ring,
+            &raw,
+            &message,
+            Some(&"a".repeat(64)),
+        );
+        assert!(matches!(result, Err(CaptureError::Skipped(_))));
+        assert_eq!(ring.pending_for("Orchard").len(), 1);
+        assert!(!tmp.path().join("calls").exists());
+        assert!(!tmp.path().join(JOURNAL).exists());
     }
 
     #[test]
@@ -426,7 +475,10 @@ echo '{"ok":true,"menu_closed":true}'
             let (config, driver) = setup(tmp.path());
             fs::write(tmp.path().join(mode), "").unwrap();
             for _ in 0..2 {
-                assert!(attempt(&config, &driver, 7, 1).is_err());
+                assert!(matches!(
+                    attempt(&config, &driver, 7, 1),
+                    Err(CaptureError::Uncertain(_))
+                ));
             }
             assert_eq!(fs::read_to_string(tmp.path().join("calls")).unwrap(), "7\n");
             assert!(!tmp.path().join("media/captured.jsonl").exists());
