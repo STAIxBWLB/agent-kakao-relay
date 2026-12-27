@@ -389,6 +389,7 @@ pub enum HealthReason {
     HeartbeatStale,
     RenamePending,
     StorageUnwritable,
+    MessageStorageFailed,
     PauseMismatch,
     Paused,
 }
@@ -417,11 +418,13 @@ pub fn health(
         _ => None,
     };
     let writable = &data["sync_root_writable"];
+    let storage_failures = &data["last_cycle_summary"]["causes"]["message_storage_failed"];
     if let Err(reason) = heartbeat {
         record("indeterminate", reason);
     } else if age.is_none()
         || reported_pause.is_none()
         || !(writable.is_null() || writable.is_boolean())
+        || !(storage_failures.is_null() || storage_failures.is_u64())
     {
         record("indeterminate", HeartbeatInvalid);
     }
@@ -439,6 +442,9 @@ pub fn health(
     }
     if writable.as_bool() == Some(false) {
         record("blocked", StorageUnwritable);
+    }
+    if storage_failures.as_u64().is_some_and(|count| count > 0) {
+        record("blocked", MessageStorageFailed);
     }
     if let (Some(local), Some(reported)) = (paused, reported_pause) {
         if local != reported {

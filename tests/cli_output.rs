@@ -267,6 +267,13 @@ fn health_is_offline_read_only_and_private_even_on_operational_errors() {
     });
     fs::write(&file, beat.to_string()).unwrap();
     check("running", &[], true);
+    beat["last_cycle_summary"] =
+        json!({"causes":{"message_storage_failed": 1, "fixture-secret": 2}});
+    fs::write(&file, beat.to_string()).unwrap();
+    check("blocked", &["message_storage_failed"], true);
+    beat["last_cycle_summary"] = json!({"causes":{}});
+    fs::write(&file, beat.to_string()).unwrap();
+    check("running", &[], true);
     fs::create_dir(&state).unwrap();
     fs::create_dir(state.join("paused")).unwrap();
     check("indeterminate", &["flags_unreadable"], true);

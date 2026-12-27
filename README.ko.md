@@ -182,7 +182,7 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
 
 `rooms add "Room A" --kind group --priority high`에서 유형은 `direct` 또는 `group`, 우선순위는 `high`, `medium`, `low` 중에서 고릅니다. 두 옵션은 생략할 수 있습니다. 제목이 옵션과 같으면 `rooms add -- --help`처럼 입력하세요. 제목과 유형으로도 방을 하나로 좁힐 수 없으면 등록하지 않습니다. 등록 확인 중 방이 열려 읽음 처리될 수 있습니다. 이미 등록한 방의 우선순위와 권한은 유지되며 유형이 다르면 거절됩니다. 응답을 받지 못했다면 재요청 전에 방 목록을 확인하세요.
 
-`status --health`는 `--json`과 함께 쓸 수 없습니다. 출력에는 `version`(1), `state`, `heartbeat_age_seconds`(미래 시각이면 음수, 알 수 없으면 null), `reasons`(고정 사유 코드 배열)만 담깁니다. 시각 차이는 양방향 180초까지 허용합니다. 상태 우선순위는 근거 누락·손상 또는 과도한 미래 시각(`indeterminate`), 오래된 기록(`stale`), 이름 변경 보류나 저장 실패 보고(`blocked`), 일시 정지 상태 불일치(`transitioning`), 일시 정지(`paused`), 실행 중(`running`) 순입니다. 실행 중이면 0, 점검이 필요하면 1, 인자 오류면 2로 종료합니다. 앱을 실행하거나 실제 수집 범위와 화면 조작 가능 여부를 검사하지 않습니다.
+`status --health`는 `--json`과 함께 쓸 수 없습니다. 출력에는 `version`(1), `state`, `heartbeat_age_seconds`(미래 시각이면 음수, 알 수 없으면 null), `reasons`(고정 사유 코드 배열)만 담깁니다. 시각 차이는 양방향 180초까지 허용합니다. 상태 우선순위는 근거 누락·손상 또는 과도한 미래 시각(`indeterminate`), 오래된 기록(`stale`), 이름 변경 보류, 동기화 폴더 쓰기 불가 또는 마지막 수집 요약에서 `message_storage_failed` 1건 이상(`blocked`), 일시 정지 상태 불일치(`transitioning`), 일시 정지(`paused`), 실행 중(`running`) 순입니다. 실행 중이면 0, 점검이 필요하면 1, 인자 오류면 2로 종료합니다. 앱을 실행하거나 실제 수집 범위와 화면 조작 가능 여부를 검사하지 않습니다.
 
 `config.yaml`을 편집한 뒤 `agent-kakao-relay doctor --config-only`를 실행하면 수집 대상 방 수, 수집 주기 방식, 실제 적용할 읽기 한도를 확인할 수 있습니다. 설정이 유효하면 종료 코드 0, 파일이 없거나 읽을 수 없거나 설정이 잘못됐으면 1, 명령 인자가 잘못됐으면 2를 반환합니다. 권한 요청 창을 띄우거나 방과 포트를 확인하지 않으며, 보류 중인 방 이름 변경도 처리하지 않습니다.
 

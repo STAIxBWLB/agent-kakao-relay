@@ -83,6 +83,35 @@ fn health_freezes_the_wire_shape_clock_boundaries_and_state_precedence() {
     );
     check(&beat, 181, false, false, "stale", &["heartbeat_stale"]);
     check(&beat, 0, false, true, "blocked", &["rename_pending"]);
+    let mut storage = beat.clone();
+    storage["last_cycle_summary"] = json!({"causes":{"message_storage_failed": 1}});
+    check(
+        &storage,
+        0,
+        false,
+        false,
+        "blocked",
+        &["message_storage_failed"],
+    );
+    check(
+        &storage,
+        181,
+        false,
+        false,
+        "stale",
+        &["heartbeat_stale", "message_storage_failed"],
+    );
+    storage["last_cycle_summary"]["causes"]["message_storage_failed"] = json!(0);
+    check(&storage, 0, false, false, "running", &[]);
+    storage["last_cycle_summary"]["causes"]["message_storage_failed"] = json!("fixture-invalid");
+    check(
+        &storage,
+        0,
+        false,
+        false,
+        "indeterminate",
+        &["heartbeat_invalid"],
+    );
     check(&beat, 0, true, false, "transitioning", &["pause_mismatch"]);
     let mut data = beat.clone();
     data["state"] = json!("paused");
