@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Confirmed uninstall removes the relay's damaged dedupe backups, which can contain room titles. Declining guided setup exits successfully. Localized status reports collection blocks.
+- Save otherwise identical files separately when their known expiry dates differ. Existing date-free records still prevent repeat saves.
+- Retire receipts for missing downloads with confirmed file claims and no open request. An outdated driver that rejects Save before input no longer prevents room cleanup.
+- Keep the first collection's photo cutoff when retrying a failed message write.
+
 - Add experimental `collect.skip_unchanged`, off by default. After seven qualifying scheduled observations, the relay can skip quiet rooms. Manual runs, Sunday sweeps and rooms with file or photo access still get a read.
 - Daily collection and message dates now follow the Mac time zone by default. Set `timezone: Asia/Seoul` to keep the previous calendar, or choose another IANA zone. A skipped run time moves forward by the clock change. A repeated time runs once, at its first occurrence. Existing messages and IDs stay in place.
 - Match same-name downloads by size, then request time and key. A file stays claimed across remounts, and a replacement at the same path can be saved. File rows use the conversation sender and recognize expiry dates only in complete labels.
