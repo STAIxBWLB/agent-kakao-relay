@@ -1390,6 +1390,26 @@ let longHash = sha256Hex(longPreview)
     }
 }
 
+@Test func onlyUnsupportedShowWithAVerifiedEmptyMenuCanSkip() {
+    for unsupported in [false, true] {
+        for count in [nil, 0, 1] as [Int?] {
+            var presses = 0
+            let result = usePhotoMenu(
+                show: { false }, items: { [("Download", true)] },
+                press: { _ in presses += 1; return .succeeded },
+                closeAndVerify: {
+                    photoMenuDefinitelyAbsent(actionUnsupported: unsupported, menuCount: count)
+                })
+            #expect(presses == 0)
+            if unsupported && count == 0 {
+                #expect(result == .refused)
+            } else {
+                #expect(result == .stuck)
+            }
+        }
+    }
+}
+
 @Test func photoMenuPressAndClosureFailuresNeverTriggerAnotherPress() {
     for showOK in [true, false] {
         for action in [PhotoPress.notPressed, .failed, .succeeded] {

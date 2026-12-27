@@ -1976,27 +1976,47 @@ func commandDownloadPhoto(_ args: Args) {
     }
     // Limit menu discovery to this bubble and the app's focused menu.
     func menus() -> [AXUIElement]? {
-        guard let roots = checkedAttrs(rows[index], ["AXChildren"])?["AXChildren"] as? [AXUIElement],
-            let focus = checkedAttrs(app, ["AXFocusedUIElement"])
+        // A failed lookup must never masquerade as a verified empty menu list.
+        guard let row = try? readAttrs(rows[index], ["AXChildren"], strict: true).get(),
+            let roots = row["AXChildren"] as? [AXUIElement],
+            let imageAttrs = try? readAttrs(image, ["AXChildren"], strict: true).get(),
+            let imageChildren = rowChildren(imageAttrs, as: AXUIElement.self),
+            let focus = try? readAttrs(app, ["AXFocusedUIElement"], strict: true).get()
         else { return nil }
-        var found = (roots + children(image)).filter { role($0) == "AXMenu" }
-        if let focused = axElement(focus["AXFocusedUIElement"]) {
-            let menu = role(focused) == "AXMenuItem" ? axElement(attribute(focused, "AXParent")) : focused
-            if let menu, role(menu) == "AXMenu", !found.contains(where: { CFEqual($0, menu) }) {
-                found.append(menu)
+        var found: [AXUIElement] = []
+        for element in roots + imageChildren {
+            guard let kind = text(element, "AXRole"), !kind.isEmpty else { return nil }
+            if kind == "AXMenu" { found.append(element) }
+        }
+        if let value = focus["AXFocusedUIElement"] {
+            guard let focused = axElement(value), let kind = text(focused, "AXRole"), !kind.isEmpty
+            else { return nil }
+            let menu: AXUIElement
+            switch kind {
+            case "AXMenu": menu = focused
+            case "AXMenuItem":
+                guard let parent = axElement(attribute(focused, "AXParent")), role(parent) == "AXMenu"
+                else { return nil }
+                menu = parent
+            default: return found
             }
+            if !found.contains(where: { CFEqual($0, menu) }) { found.append(menu) }
         }
         return found
     }
     guard safe(), menus()?.isEmpty == true else { fail("[REFUSED] a menu or dialog may be open") }
     var shown: [AXUIElement] = []
+    var verifiedAbsent = false
     var buttons: [AXUIElement] = []
     let result = usePhotoMenu(
         show: {
             let status = AXUIElementPerformAction(image, "AXShowMenu" as CFString)
             _ = waitFor(1) {
-                shown = menus() ?? []
-                return !shown.isEmpty
+                let visible = menus()
+                verifiedAbsent = photoMenuDefinitelyAbsent(
+                    actionUnsupported: status == .actionUnsupported, menuCount: visible?.count)
+                shown = visible ?? []
+                return status == .actionUnsupported || !shown.isEmpty
             }
             return status == .success && shown.count == 1
         },
@@ -2027,7 +2047,7 @@ func commandDownloadPhoto(_ args: Args) {
         },
         closeAndVerify: {
             // AXCancel only the menu opened by this action, never its window.
-            guard !shown.isEmpty else { return false }
+            guard !shown.isEmpty else { return verifiedAbsent }
             func gone() -> Bool {
                 guard menus()?.isEmpty == true else { return false }
                 return shown.allSatisfy { menu in

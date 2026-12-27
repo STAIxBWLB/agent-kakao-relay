@@ -1162,6 +1162,12 @@ public enum PhotoPress: Equatable {
     case notPressed, failed, succeeded
 }
 
+/// An empty snapshot alone cannot rule out a late menu after a timeout.
+/// A nil count means discovery failed, so closure is still unverified.
+public func photoMenuDefinitelyAbsent(actionUnsupported: Bool, menuCount: Int?) -> Bool {
+    actionUnsupported && menuCount == 0
+}
+
 public enum PhotoMenuResult: Equatable {
     case downloaded, refused, uncertain, stuck
 }

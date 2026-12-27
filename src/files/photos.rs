@@ -2,7 +2,7 @@
 //! A private intent precedes UI input. An interrupted press is never repeated.
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, Read};
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,6 +14,8 @@ use crate::config::Config;
 use crate::kakao::{MessageBody, RawMessage};
 
 const JOURNAL: &str = "photo-pending.json";
+// Bound experimental downloads to one minute until live observations in #15 can guide the timeout.
+const PHOTO_ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const REVIEW: &str = "Photo review pending. Room input and queued sends are held. Check the menu, the download folder and state/photo-pending.json before continuing.";
 const BUDGET_SPENT: &str = "room time budget too short to start a photo download";
 const UNCERTAIN: &str = "Photo download outcome uncertain. Check the room menu, any warning and the download folder, then move photo-pending.json aside after review. Do not repeat the press.";
@@ -29,7 +31,11 @@ struct Attempt {
 
 /// A ready driver does not prove an interrupted photo action is safe.
 pub(crate) fn pending(state: &Path) -> bool {
-    !matches!(state.join(JOURNAL).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    journal_may_exist(state.join(JOURNAL).symlink_metadata())
+}
+
+fn journal_may_exist(lookup: io::Result<fs::Metadata>) -> bool {
+    !matches!(lookup, Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
 }
 
 fn save(state: &Path, attempt: &Attempt) -> Result<(), String> {
@@ -40,7 +46,7 @@ fn save(state: &Path, attempt: &Attempt) -> Result<(), String> {
 fn has_link(root: &Path, id: &str) -> Result<bool, String> {
     let file = match open_regular(&root.join("media/captured.jsonl")) {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(super::manifest_error("read", &err)),
     };
     for line in std::io::BufReader::new(file).split(b'\n') {
@@ -64,7 +70,7 @@ fn clear(state: &Path) -> Result<(), String> {
 pub(crate) fn recover(config: &Config, state: &Path, ring: &mut FileRing) -> Result<(), String> {
     let file = match open_regular(&state.join(JOURNAL)) {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(format!("Cannot read {JOURNAL}: {err}. {UNCERTAIN}")),
     };
     let attempt: Attempt = serde_json::from_reader(file.take(65536))
@@ -166,7 +172,7 @@ impl PhotoWait {
     pub(crate) fn new(room_deadline: Option<Instant>) -> Self {
         Self {
             room_deadline,
-            timeout: Duration::from_secs(60),
+            timeout: PHOTO_ARRIVAL_TIMEOUT,
             quiet: Duration::from_secs(3),
         }
     }
@@ -176,6 +182,30 @@ impl PhotoWait {
         dir: &Path,
         before: &HashSet<PathBuf>,
         start: SystemTime,
+        wait: impl FnMut(Duration) -> Instant,
+    ) -> Result<(PathBuf, String), String> {
+        self.poll_file(
+            dir,
+            before,
+            |path| {
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() || meta.modified()? < start {
+                    return Err(io::Error::other(
+                        "Unexpected or stale download. Check the photo folder.",
+                    ));
+                }
+                let identity = super::file_identity(path)?;
+                Ok((meta.len() > 0).then_some(identity))
+            },
+            wait,
+        )
+    }
+
+    fn poll_file(
+        &self,
+        dir: &Path,
+        before: &HashSet<PathBuf>,
+        mut inspect: impl FnMut(&Path) -> io::Result<Option<String>>,
         mut wait: impl FnMut(Duration) -> Instant,
     ) -> Result<(PathBuf, String), String> {
         let mut now = wait(Duration::ZERO);
@@ -184,25 +214,39 @@ impl PhotoWait {
         let mut unchanged_since = now;
         while now < deadline {
             let current = snapshot(dir)?;
-            let mut new = current.difference(before);
-            if let Some(path) = new.next() {
-                if new.next().is_some() {
+            let mut sample = None;
+            let mut vanished = false;
+            let mut seen = false;
+            for path in current.difference(before) {
+                if path.file_name() == Some(std::ffi::OsStr::new(".DS_Store")) {
+                    continue;
+                }
+                let identity = match inspect(path) {
+                    Ok(identity) => identity,
+                    // The writer can rename a temporary file between listing,
+                    // metadata and identity reads. Discard this whole sample.
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        vanished = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err.to_string()),
+                };
+                if seen {
                     return Err("Multiple new downloads. Cannot identify the photo.".into());
                 }
-                let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
-                if !meta.is_file() || meta.modified().map_err(|err| err.to_string())? < start {
-                    return Err("Unexpected or stale download. Check the photo folder.".into());
-                }
-                let identity = super::file_identity(path).map_err(|err| err.to_string())?;
-                let sample = (path.clone(), identity);
-                if last.as_ref() != Some(&sample) {
-                    unchanged_since = now;
-                    last = Some(sample);
-                } else if meta.len() > 0 && now.duration_since(unchanged_since) >= self.quiet {
-                    return Ok(sample);
-                }
-            } else {
-                last = None;
+                seen = true;
+                sample = identity.map(|id| (path.clone(), id));
+            }
+            if vanished {
+                sample = None;
+            }
+            if sample != last {
+                unchanged_since = now;
+                last = sample;
+            } else if let Some(stable) =
+                sample.filter(|_| now.duration_since(unchanged_since) >= self.quiet)
+            {
+                return Ok(stable);
             }
             now = wait(super::DOWNLOAD_POLL.min(self.quiet).min(deadline - now));
         }
@@ -466,6 +510,21 @@ echo '{"ok":true,"menu_closed":true}'
     }
 
     #[test]
+    fn only_missing_or_non_directory_journal_paths_allow_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        assert!(!pending(&state));
+        fs::write(&state, b"profile is a file").unwrap();
+        assert!(!pending(&state));
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join(JOURNAL), b"{").unwrap();
+        assert!(pending(&state));
+        assert!(journal_may_exist(Err(ErrorKind::PermissionDenied.into())));
+        assert!(journal_may_exist(Err(io::Error::other("lookup failed"))));
+    }
+
+    #[test]
     fn no_photo_command_without_every_grant_and_a_read_fingerprint() {
         let tmp = tempfile::tempdir().unwrap();
         let (config, driver) = setup(tmp.path());
@@ -610,6 +669,71 @@ echo '{"ok":true,"menu_closed":true}'
             assert_eq!(fs::read_to_string(tmp.path().join("calls")).unwrap(), "7\n");
             assert!(!tmp.path().join("media/captured.jsonl").exists());
         }
+    }
+
+    #[test]
+    fn finder_metadata_is_ignored_but_another_download_is_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let photo = root.join("fixture.jpg");
+        fs::write(&photo, [255, 216, 255]).unwrap();
+        fs::write(root.join(".DS_Store"), b"finder").unwrap();
+        let wait = PhotoWait::new(None);
+        let mut now = Instant::now();
+        let mut poll = || {
+            wait.arrival(root, &HashSet::new(), SystemTime::UNIX_EPOCH, |step| {
+                now += step;
+                now
+            })
+        };
+        assert_eq!(poll().unwrap().0, photo);
+        fs::write(root.join(".DS_Store.jpg"), b"other").unwrap();
+        assert!(poll().unwrap_err().contains("Multiple new downloads"));
+    }
+
+    #[test]
+    fn a_vanished_sample_restarts_the_quiet_period_but_never_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.jpg");
+        fs::write(&path, [255, 216, 255]).unwrap();
+        let wait = PhotoWait::new(None);
+        for always_missing in [false, true] {
+            let start = Instant::now();
+            let mut elapsed = Duration::ZERO;
+            let mut samples = 0;
+            let result = wait.poll_file(
+                dir.path(),
+                &HashSet::new(),
+                |file| {
+                    samples += 1;
+                    if always_missing || samples == 3 {
+                        return Err(ErrorKind::NotFound.into());
+                    }
+                    super::super::file_identity(file).map(Some)
+                },
+                |step| {
+                    elapsed += step;
+                    start + elapsed
+                },
+            );
+            if always_missing {
+                assert!(result.unwrap_err().contains("No stable photo"));
+                assert_eq!(elapsed, wait.timeout);
+            } else {
+                assert_eq!(result.unwrap().0, path);
+                assert!(elapsed >= wait.quiet + super::super::DOWNLOAD_POLL * 3);
+            }
+        }
+        let denied = wait.poll_file(
+            dir.path(),
+            &HashSet::new(),
+            |_| Err(ErrorKind::PermissionDenied.into()),
+            |step| {
+                assert!(step.is_zero(), "do not retry a permission failure");
+                Instant::now()
+            },
+        );
+        assert!(denied.is_err());
     }
 
     #[test]
