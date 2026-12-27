@@ -469,6 +469,24 @@ fn remove_empty(path: &Path) -> io::Result<()> {
     }
 }
 
+// Match only the local timestamp and collision counter written by
+// atomic_file::load_snapshot. The prefix alone could name a user's file.
+fn dedupe_backup(name: &str) -> bool {
+    let Some((stamp, counter)) = name
+        .strip_prefix("dedupe.json.corrupt-")
+        .and_then(|suffix| suffix.rsplit_once('-'))
+    else {
+        return false;
+    };
+    const FORMAT: &str = "%Y-%m-%dT%H%M%S%z";
+    stamp.len() == 22
+        && counter
+            .parse::<u32>()
+            .is_ok_and(|n| n.to_string() == counter)
+        && jiff::ZonedDateTime::strptime(FORMAT, stamp)
+            .is_ok_and(|time| time.strftime(FORMAT).to_string() == stamp)
+}
+
 fn generated_dump(dir: &str, name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".json") else {
         return false;
@@ -515,6 +533,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
             });
         if kind.is_file()
             && (daily
+                || dedupe_backup(&name)
                 || matches!(
                     name.as_str(),
                     "collection.lock"

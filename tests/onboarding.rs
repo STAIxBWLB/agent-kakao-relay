@@ -228,6 +228,47 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
 }
 
 #[test]
+fn uninstall_removes_generated_dedupe_backups_only() {
+    let tmp = rig();
+    let home = tmp.path();
+    let state = home.join(".agent-kakao-relay/state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("dedupe.json"), r#"{"rings":{"Sample Room":"#).unwrap();
+    agent_kakao_relay::poller::DedupeStore::load(&state).unwrap();
+    let backup = fs::read_dir(&state)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("dedupe.json.corrupt-")
+        })
+        .unwrap()
+        .path();
+    let other = state.join("dedupe.json.corrupt-2003-05-16T081752-0400-12");
+    fs::write(&other, "fixture").unwrap();
+    let keep = [
+        "dedupe.json.corrupt-notes",
+        "dedupe.json.corrupt-2003-04-31T081752+0900-0",
+        "dedupe.json.corrupt-2003-05-16T081752+0900-01",
+        "dedupe.json.corrupt-2003-05-16T081752+0900-0.txt",
+    ];
+    for name in keep {
+        fs::write(state.join(name), "unrelated").unwrap();
+    }
+    let link = state.join("dedupe.json.corrupt-2003-05-16T081752+0900-3");
+    symlink(state.join(keep[0]), &link).unwrap();
+    run(home, &["uninstall"], GRANTED, "no\n", 0);
+    assert!(backup.exists() && other.exists());
+    run(home, &["uninstall"], GRANTED, "yes\n", 0);
+    assert!(!backup.exists() && !other.exists());
+    assert!(link.is_symlink());
+    for name in keep {
+        assert_eq!(fs::read_to_string(state.join(name)).unwrap(), "unrelated");
+    }
+}
+
+#[test]
 fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
     let tmp = rig();
     let home = tmp.path();
