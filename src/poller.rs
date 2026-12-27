@@ -598,7 +598,6 @@ fn poll_once_with_guard(
         }
     }
 
-    let reference = state::now_kst();
     let slug_map = build_slug_map(config, &sync_root);
 
     let mut rooms_failing = RoomsFailing::load(state_dir);
@@ -848,6 +847,9 @@ fn poll_once_with_guard(
             }
             read = read_room();
         }
+        // Messages can arrive during the read or a focus retry. Estimate
+        // their dates from the final read, before any later room work.
+        let reference = message_reference();
         if paused {
             state::log_line(state_dir, "paused mid-cycle; stopping room reads");
             report.paused = true;
@@ -1656,11 +1658,23 @@ fn row_date(
 }
 
 #[cfg(test)]
+type ReadClock = Box<dyn Fn() -> chrono::DateTime<chrono::FixedOffset>>;
+
+#[cfg(test)]
 thread_local! {
+    static TEST_READ_CLOCK: std::cell::RefCell<Option<ReadClock>> = const { std::cell::RefCell::new(None) };
     /// Stands in for today's KST date in the skip decision and read dates
     /// (tests only).
     static TEST_TODAY: std::cell::Cell<Option<chrono::NaiveDate>> =
         const { std::cell::Cell::new(None) };
+}
+
+fn message_reference() -> chrono::DateTime<chrono::FixedOffset> {
+    #[cfg(test)]
+    if let Some(now) = TEST_READ_CLOCK.with_borrow(|clock| clock.as_ref().map(|now| now())) {
+        return now;
+    }
+    state::now_kst()
 }
 
 /// Today's KST date for the skip decision and last-read dates.
@@ -3101,6 +3115,134 @@ esac
                 downloads: dir.to_path_buf(),
             })),
         )
+    }
+
+    // Advance only once the fake driver reads the target room. Sampling at
+    // cycle start, or before the room's final read, still sees the old time.
+    fn timed_cycle(
+        dir: &Path,
+        config: &Config,
+        client: &KakaoClient,
+        driver: &Path,
+        start: &str,
+        end: &str,
+    ) -> CycleReport {
+        // native_rig consumes the one-shot reply during the read.
+        let reply = format!("{}.read.{PAL}", driver.display());
+        let once = format!("{reply}.once");
+        std::fs::copy(reply, &once).unwrap();
+        let before = start.parse().unwrap();
+        let after = end.parse().unwrap();
+        TEST_READ_CLOCK.set(Some(Box::new(move || {
+            if Path::new(&once).exists() {
+                before
+            } else {
+                after
+            }
+        })));
+        let report = native_cycle(dir, config, client, &[]);
+        TEST_READ_CLOCK.set(None);
+        report
+    }
+
+    #[test]
+    fn undated_message_uses_the_room_read_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[BUDDY, PAL]);
+        let dated = read_dump(BUDDY, &[("Ari", "first", "09:50", Some("2026-09-02"))]);
+        let undated = read_dump(PAL, &[("Ari", "between rooms", "10:02", None)]);
+        std::fs::write(format!("{}.read.{BUDDY}", driver.display()), &dated).unwrap();
+        std::fs::write(format!("{}.read.{PAL}", driver.display()), &undated).unwrap();
+        let mut store = DedupeStore::default();
+        store.observe_high_water(PAL, "2026-09-02T09:55:00+09:00");
+        store.save(dir).unwrap();
+
+        let start = "2026-09-02T10:00:00+09:00";
+        let end = "2026-09-02T10:05:00+09:00";
+        let report = timed_cycle(dir, &config, &client, &driver, start, end);
+        assert_eq!(report.rooms[1].new, 1);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-09-02T09:50:00+09:00", "2026-09-02T10:02:00+09:00"]
+        );
+        assert_eq!(
+            DedupeStore::load(dir).unwrap().high_water[PAL],
+            "2026-09-02T10:02:00+09:00"
+        );
+
+        // Compare the dated ID with the old cycle-start calculation and
+        // verify both files at their expected paths before and after replay.
+        let root = config.sync_root();
+        let saved = |room: &RoomCycleCount, dump: &str, reference: &str| {
+            let read = crate::native::extract_messages(
+                &crate::native::parse_dump(dump).unwrap(),
+                config.read_limit,
+            );
+            let expected = kakao::build_envelope(
+                &room.chat,
+                &room.slug,
+                &read.messages[0],
+                &reference.parse().unwrap(),
+                1,
+                kakao::ENGINE_NATIVE,
+            );
+            let path = envelope_path(&root, &expected);
+            let bytes = std::fs::read(&path).unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(stored["message"]["id"], expected.message.id);
+            assert_eq!(stored["message"]["sent_at_estimated"], room.chat == PAL);
+            (path, bytes)
+        };
+        let originals = [
+            saved(&report.rooms[0], &dated, start),
+            saved(&report.rooms[1], &undated, end),
+        ];
+        let replay = timed_cycle(
+            dir,
+            &config,
+            &client,
+            &driver,
+            "2026-09-03T10:00:00+09:00",
+            "2026-09-03T10:05:00+09:00",
+        );
+        assert_eq!(replay.new_messages, 0);
+        for (path, bytes) in originals {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn undated_messages_straddle_midnight_in_one_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = native_rig(dir, &[PAL]);
+        set_open_seq(&driver, PAL, &[NOT_FRONTMOST]);
+        std::fs::write(
+            format!("{}.read.{PAL}", driver.display()),
+            read_dump(
+                PAL,
+                &[
+                    ("Ari", "before midnight", "23:59", None),
+                    ("Ari", "after midnight", "00:02", None),
+                ],
+            ),
+        )
+        .unwrap();
+        let report = timed_cycle(
+            dir,
+            &config,
+            &client,
+            &driver,
+            "2026-09-02T23:58:00+09:00",
+            "2026-09-03T00:03:00+09:00",
+        );
+        assert_eq!(opens_of(&driver, PAL), 2);
+        assert_eq!(report.new_messages, 2);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-09-02T23:59:00+09:00", "2026-09-03T00:02:00+09:00"]
+        );
     }
 
     #[test]
