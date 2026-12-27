@@ -3,6 +3,7 @@
 use crate::{command_output, output, state, views, Config, ExitCode, OutputLimits};
 use agent_kakao_relay::{
     atomic_file::{create_private_dir_all, open_regular, rename_new},
+    cli_path::relay_executable,
     config::{self, ChatConfig, ScheduleConfig, SETUP_SYNC_ROOT},
     files::DRIVER_NAME,
     kakao::KakaoClient,
@@ -43,7 +44,7 @@ fn answer() -> Option<String> {
 }
 
 fn driver() -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?.with_file_name(DRIVER_NAME);
+    let path = relay_executable().ok()?.with_file_name(DRIVER_NAME);
     fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
@@ -111,9 +112,20 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     }
 }
 
-pub fn status(report: &Value, lang: &str) -> ExitCode {
+pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
     let l = Language(lang == "ko");
+    let photo_review = agent_kakao_relay::files::photo_review(&state::default_state_dir());
+    let unready = heartbeat["kakao"]["ready"] == false;
+    let failing = heartbeat["rooms_failing"]
+        .as_array()
+        .is_some_and(|rooms| !rooms.is_empty())
+        || heartbeat["rooms"]
+            .as_array()
+            .is_some_and(|rooms| rooms.iter().any(|room| room["error"].is_string()));
     let label = match report["state"].as_str() {
+        Some("running") if photo_review.is_some() || unready || failing => {
+            l.t("Collection needs attention", "수집 상태 확인 필요")
+        }
         Some("running") => l.t("Running", "실행 중"),
         Some("paused") => l.t("Paused", "일시 정지"),
         Some("transitioning") => l.t("Pause state is changing", "일시 정지 상태 전환 중"),
@@ -163,7 +175,24 @@ pub fn status(report: &Value, lang: &str) -> ExitCode {
             });
         }
     }
-    if report["state"] == "running" {
+    if let Some(review) = photo_review {
+        output::line(l.t(
+            review,
+            "사진 확인이 필요해 방 조작과 전송을 보류합니다. 메뉴와 다운로드 폴더, state/photo-pending.json을 확인하세요.",
+        ));
+    } else if unready {
+        output::line(l.t(
+            "KakaoTalk is not ready. Check your login and open the Chats tab.",
+            "카카오톡이 준비되지 않았습니다. 로그인 상태를 확인하고 채팅 탭을 여세요.",
+        ));
+    }
+    if failing {
+        output::line(l.t(
+            "Collection failed in some rooms. Run akakao status to review the affected rooms.",
+            "일부 방의 수집에 실패했습니다. akakao status로 해당 방을 확인하세요.",
+        ));
+    }
+    if report["state"] == "running" && photo_review.is_none() && !unready && !failing {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -177,11 +206,11 @@ fn receipt() -> PathBuf {
 /// A read-only lock avoids creating a state folder for cancelled setup.
 /// Builds outside the guided installer have no receipt.
 pub fn installation_lock() -> io::Result<Option<fs::File>> {
-    let path = receipt();
-    if !path.exists() {
-        return Ok(None);
-    }
-    let file = open_regular(&path)?;
+    let file = match open_regular(&receipt()) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
     Ok(Some(file))
 }
@@ -189,11 +218,11 @@ pub fn installation_lock() -> io::Result<Option<fs::File>> {
 fn installed() -> io::Result<PathBuf> {
     let profile = config::config_dir();
     let bin = profile.join("bin");
-    let relay = bin.join(views::TOOL);
+    let relay = relay_executable()?;
     if profile.is_symlink()
         || bin.is_symlink()
         || views::service_id().is_empty()
-        || std::env::current_exe()?.canonicalize()? != relay.canonicalize()?
+        || relay != bin.join(views::TOOL).canonicalize()?
     {
         return Err(io::Error::other("unmanaged installation"));
     }
@@ -321,8 +350,8 @@ fn setup(l: Language) -> Result<(), &'static str> {
         return Err(cancelled);
     }
     output::line(&format!("{title} → {}", root.display()));
-    if !l.confirm("Open this room and save the latest visible message in plain text? It may mark the room as read. Type yes to confirm.",
-        "이 방을 열고 화면에 보이는 마지막 메시지를 평문으로 저장할까요? 읽음으로 표시될 수 있습니다. 동의하면 예를 입력하세요.") {
+    if !l.confirm("Open this room and save the latest message shown in full as plain text? It may mark the room as read. Type yes to confirm.",
+        "이 방을 열고 전문이 보이는 가장 최근 메시지 한 건을 평문으로 저장할까요? 읽음으로 표시될 수 있습니다. 동의하면 예를 입력하세요.") {
         return Err(cancelled);
     }
     let info = inspect("setup-info").unwrap_or_default();
@@ -358,6 +387,7 @@ fn setup(l: Language) -> Result<(), &'static str> {
         .read_native(&title, config.read_limit, false, None)
         .map_err(|_| failed)?;
     if rooms::nfc(&read.chat) != title
+        || read.messages.is_empty()
         || client
             .read_waits()
             .last()
@@ -375,7 +405,10 @@ fn setup(l: Language) -> Result<(), &'static str> {
         None,
     );
     let sample =
-        poller::setup_sample(&read, &title, &entries[0].slug, config.read_limit).ok_or(failed)?;
+        poller::setup_sample(&read, &title, &entries[0].slug, config.read_limit).ok_or(l.t(
+            "Only previews are visible. Nothing was saved. Choose another room or wait for a shorter message and retry.",
+            "미리보기만 보여 저장하지 않았습니다. 다른 방을 선택하거나 짧은 메시지가 도착한 뒤 다시 시도하세요.",
+        ))?;
     let storage = l.t(
         "Cannot save the sample. Check the destination and free space.",
         "저장 폴더와 여유 공간을 확인하세요.",
@@ -491,6 +524,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
                         | "last-read.json"
                         | "rooms-failing.json"
                         | "files.json"
+                        | "file-receipts.json"
                         | "skip-unchanged.json"
                         | "paused"
                         | "relay.log"
@@ -583,11 +617,14 @@ fn uninstall(l: Language) -> Result<(), &'static str> {
         remove_known(&profile.join("ui.token"))?;
         remove_known(&config::config_path())?;
         let link = config::home_dir().join(".local/bin/akakao");
-        if fs::read_link(&link).is_ok_and(|target| target == relay) {
+        // The installer writes the literal HOME path, which may itself
+        // include a symlink. Only remove that exact link.
+        let installed_path = bin.join(views::TOOL);
+        if fs::read_link(&link).is_ok_and(|target| target == installed_path) {
             fs::remove_file(link)?;
         }
         remove_known(&bin.join(DRIVER_NAME))?;
-        remove_known(&relay)?;
+        remove_known(&installed_path)?;
         remove_known(&receipt())?;
         remove_empty(&bin)?;
         remove_empty(&profile)

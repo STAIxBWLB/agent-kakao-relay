@@ -65,6 +65,14 @@ pub fn parse_rfc3339(raw: &str) -> Option<Timestamp> {
     raw.parse().ok()
 }
 
+/// Apply the same offset and fractional-second rules to stored JSON times.
+pub(crate) fn deserialize_rfc3339<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Timestamp, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    parse_rfc3339(&raw).ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
+}
+
 /// Compare persisted instants across UTC offsets. Retain lexical order
 /// for the empty resume sentinel and legacy non-timestamp values.
 pub(crate) fn time_order(left: &str, right: &str) -> std::cmp::Ordering {
@@ -773,9 +781,15 @@ pub struct RuntimeInfo {
     /// A driver, rename or configuration block also stops the send queue.
     #[serde(skip)]
     pub block_logged: Option<String>,
+    /// Suppress repeated file storage warnings independently of driver blocks.
+    #[serde(skip)]
+    pub files_preflight_logged: Option<String>,
     /// Only this reason may be cleared by a passive driver probe.
     #[serde(skip)]
     pub driver_block: Option<String>,
+    /// Only this exact block can end when the photo journal is moved aside.
+    #[serde(skip)]
+    pub photo_block: Option<String>,
     /// The block a config that would not load replaced: back in force once
     /// the config loads, since only a cycle that runs unblocked ends it.
     #[serde(skip)]

@@ -352,7 +352,7 @@ async function refreshStatus() {
     statusData = s;
     const guide = document.getElementById("guide-status");
     if (guide) {
-      guide.textContent = s.rename_pending || s.sync_root_writable === false ? "수집 차단 / Blocked"
+      guide.textContent = s.rename_pending || s.sync_root_writable === false || s.kakao?.block ? "수집 차단 / Blocked"
         : s.paused ? "일시 정지 / Paused" : "실행 중 / Running";
     }
     if (collectRequest?.id) collectRequest.message = DashboardView.manualNote(collectRequest.id, s);

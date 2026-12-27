@@ -2,9 +2,9 @@
 //! A private intent precedes UI input. An interrupted press is never repeated.
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, Read};
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,13 +14,28 @@ use crate::config::Config;
 use crate::kakao::{MessageBody, RawMessage};
 
 const JOURNAL: &str = "photo-pending.json";
+// Bound experimental downloads to one minute until live observations in #15 can guide the timeout.
+const PHOTO_ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REVIEW: &str = "Photo review pending. Room input and queued sends are held. Check the menu, the download folder and state/photo-pending.json before continuing.";
+const BUDGET_SPENT: &str = "room time budget too short to start a photo download";
 const UNCERTAIN: &str = "Photo download outcome uncertain. Check the room menu, any warning and the download folder, then move photo-pending.json aside after review. Do not repeat the press.";
 
 #[derive(Deserialize, Serialize)]
 struct Attempt {
     root: PathBuf,
     id: String,
+    pressed_at: String,
+    identity: Option<String>,
     verified: Option<Captured>,
+}
+
+/// A ready driver does not prove an interrupted photo action is safe.
+pub(crate) fn pending(state: &Path) -> bool {
+    journal_may_exist(state.join(JOURNAL).symlink_metadata())
+}
+
+fn journal_may_exist(lookup: io::Result<fs::Metadata>) -> bool {
+    !matches!(lookup, Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
 }
 
 fn save(state: &Path, attempt: &Attempt) -> Result<(), String> {
@@ -31,7 +46,7 @@ fn save(state: &Path, attempt: &Attempt) -> Result<(), String> {
 fn has_link(root: &Path, id: &str) -> Result<bool, String> {
     let file = match open_regular(&root.join("media/captured.jsonl")) {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(super::manifest_error("read", &err)),
     };
     for line in std::io::BufReader::new(file).split(b'\n') {
@@ -52,15 +67,18 @@ fn clear(state: &Path) -> Result<(), String> {
 
 /// Only retry the manifest write, never the menu action. Never guess which
 /// later file might belong to an interrupted press.
-pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
+pub(crate) fn recover(config: &Config, state: &Path, ring: &mut FileRing) -> Result<(), String> {
     let file = match open_regular(&state.join(JOURNAL)) {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(format!("Cannot read {JOURNAL}: {err}. {UNCERTAIN}")),
     };
     let attempt: Attempt = serde_json::from_reader(file.take(65536))
         .map_err(|err| format!("Invalid {JOURNAL}: {err}. {UNCERTAIN}"))?;
     let entry = attempt.verified.ok_or(UNCERTAIN)?;
+    if let Some(error) = &ring.read_error {
+        return Err(format!("{error}. {UNCERTAIN}"));
+    }
     let saved = Path::new(&entry.saved_path);
     if config.sync_root() != attempt.root
         || !config
@@ -72,18 +90,20 @@ pub(crate) fn recover(config: &Config, state: &Path) -> Result<(), String> {
             .files_download_dir()
             .is_some_and(|dir| saved.parent() == Some(dir.as_path()))
         || saved.file_name().and_then(|name| name.to_str()) != Some(entry.name.as_str())
-        || Some(check_image(saved, config.files.max_mb)?) != entry.size_bytes
+        || Some(check_image(saved, config.files.max_mb).map_err(|_| UNCERTAIN)?) != entry.size_bytes
+        || attempt.identity.as_ref() != Some(&super::file_identity(saved).map_err(|_| UNCERTAIN)?)
     {
         return Err(UNCERTAIN.into());
     }
+    // The same receipt identifies a retry if the process stopped after
+    // appending the manifest but before persisting the claim.
+    append_capture(&attempt.root, &entry, Some((ring, &attempt.id)))?;
     if !has_link(&attempt.root, &attempt.id)? {
-        append_capture(&attempt.root, &entry, true)?;
-        if !has_link(&attempt.root, &attempt.id)? {
-            return Err(format!(
-                "Cannot verify the photo manifest link. {UNCERTAIN}"
-            ));
-        }
+        return Err(format!(
+            "Cannot verify the photo manifest link. {UNCERTAIN}"
+        ));
     }
+    ring.persist()?;
     clear(state)
 }
 
@@ -97,17 +117,26 @@ fn snapshot(dir: &Path) -> Result<HashSet<PathBuf>, String> {
 
 /// A video can look exactly like an image before the press. Do not trust
 /// the extension alone, and never unlink rejected or ambiguous arrivals.
-fn check_image(path: &Path, max_mb: u64) -> Result<u64, String> {
+fn check_image(path: &Path, max_mb: u64) -> Result<u64, CaptureError> {
     use std::os::unix::fs::MetadataExt;
-    let file = open_regular(path).map_err(|err| format!("Cannot open downloaded photo: {err}"))?;
-    let meta = file.metadata().map_err(|err| err.to_string())?;
-    if meta.nlink() != 1 || meta.len() == 0 || meta.len() > max_mb.saturating_mul(1024 * 1024) {
-        return Err("Photo is empty, shared or over files.max_mb. Inspect the download.".into());
+    use CaptureError::{Rejected, Uncertain};
+    let failed = |err| {
+        Uncertain(format!(
+            "Cannot inspect downloaded photo: {err}. {UNCERTAIN}"
+        ))
+    };
+    let file = open_regular(path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if meta.nlink() != 1 || meta.len() == 0 {
+        return Err(Uncertain(format!("Empty or shared download. {UNCERTAIN}")));
+    }
+    if meta.len() > max_mb.saturating_mul(1024 * 1024) {
+        return Err(Rejected(
+            "Download exceeds files.max_mb. Inspect the retained file.".into(),
+        ));
     }
     let mut header = Vec::new();
-    file.take(32)
-        .read_to_end(&mut header)
-        .map_err(|err| err.to_string())?;
+    file.take(32).read_to_end(&mut header).map_err(failed)?;
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -122,46 +151,121 @@ fn check_image(path: &Path, max_mb: u64) -> Result<u64, String> {
         _ => false,
     };
     if !image {
-        return Err(
-            "Unexpected photo type. Inspect the download for video or an unsupported image.".into(),
-        );
+        return Err(Rejected(
+            "Unexpected photo type. Inspect the retained video or unsupported image.".into(),
+        ));
     }
     Ok(meta.len())
 }
 
-fn arrival(dir: &Path, before: &HashSet<PathBuf>, start: SystemTime) -> Result<PathBuf, String> {
-    let deadline = Instant::now() + super::QUICK_ARRIVAL;
-    let mut last = None;
-    loop {
-        let current = snapshot(dir)?;
-        let mut new = current.difference(before);
-        if let Some(path) = new.next() {
-            if new.next().is_some() {
-                return Err("Multiple new downloads. Cannot identify the photo.".into());
-            }
-            let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
-            if !meta.is_file() || meta.modified().map_err(|err| err.to_string())? < start {
-                return Err("Unexpected or stale download. Check the photo folder.".into());
-            }
-            let sample = (
-                path.clone(),
-                meta.len(),
-                meta.modified().map_err(|err| err.to_string())?,
-            );
-            if last.as_ref() == Some(&sample) && meta.len() != 0 {
-                return Ok(path.clone());
-            }
-            last = Some(sample);
-        } else {
-            last = None;
+/// The room budget gates new presses. Once Download was pressed, give that
+/// one photo the full verification window after the driver reply. Cutting
+/// it short would leave an uncertain journal that blocks all further input.
+#[derive(Clone, Copy)]
+pub(crate) struct PhotoWait {
+    room_deadline: Option<Instant>,
+    timeout: Duration,
+    quiet: Duration,
+}
+
+impl PhotoWait {
+    pub(crate) fn new(room_deadline: Option<Instant>) -> Self {
+        Self {
+            room_deadline,
+            timeout: PHOTO_ARRIVAL_TIMEOUT,
+            quiet: Duration::from_secs(3),
         }
-        if Instant::now() >= deadline {
-            return Err("No stable photo appeared. Check the download folder.".into());
+    }
+
+    fn arrival(
+        &self,
+        dir: &Path,
+        before: &HashSet<PathBuf>,
+        wait: impl FnMut(Duration) -> Instant,
+    ) -> Result<(PathBuf, String), String> {
+        self.poll_file(
+            dir,
+            before,
+            |path| {
+                let meta = path.symlink_metadata()?;
+                // A new path can retain an old timestamp. Use the snapshot
+                // for arrival and the timestamp only to check stability.
+                if !meta.is_file() {
+                    return Err(io::Error::other(
+                        "Unexpected download. Check the photo folder.",
+                    ));
+                }
+                let identity = super::file_identity(path)?;
+                Ok((meta.len() > 0).then_some(identity))
+            },
+            wait,
+        )
+    }
+
+    fn poll_file(
+        &self,
+        dir: &Path,
+        before: &HashSet<PathBuf>,
+        mut inspect: impl FnMut(&Path) -> io::Result<Option<String>>,
+        mut wait: impl FnMut(Duration) -> Instant,
+    ) -> Result<(PathBuf, String), String> {
+        let mut now = wait(Duration::ZERO);
+        let deadline = now + self.timeout;
+        let mut last = None;
+        let mut unchanged_since = now;
+        while now < deadline {
+            let current = snapshot(dir)?;
+            let mut sample = None;
+            let mut vanished = false;
+            let mut seen = false;
+            for path in current.difference(before) {
+                if path.file_name() == Some(std::ffi::OsStr::new(".DS_Store")) {
+                    continue;
+                }
+                let identity = match inspect(path) {
+                    Ok(identity) => identity,
+                    // The writer can rename a temporary file between listing,
+                    // metadata and identity reads. Discard this whole sample.
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        vanished = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err.to_string()),
+                };
+                if seen {
+                    return Err("Multiple new downloads. Cannot identify the photo.".into());
+                }
+                seen = true;
+                sample = identity.map(|id| (path.clone(), id));
+            }
+            if vanished {
+                sample = None;
+            }
+            if sample != last {
+                unchanged_since = now;
+                last = sample;
+            } else if let Some(stable) =
+                sample.filter(|_| now.duration_since(unchanged_since) >= self.quiet)
+            {
+                return Ok(stable);
+            }
+            now = wait(super::DOWNLOAD_POLL.min(self.quiet).min(deadline - now));
         }
-        std::thread::sleep(super::DOWNLOAD_POLL);
+        Err("No stable photo appeared in time. Check the download folder.".into())
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum CaptureError {
+    /// No Download was pressed.
+    Skipped(String),
+    /// The download is complete but unsupported. Its press still counts.
+    Rejected(String),
+    /// A menu, press or saved file still needs verification before more input.
+    Uncertain(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture(
     config: &Config,
     state: &Path,
@@ -170,7 +274,9 @@ pub(crate) fn capture(
     raw: &RawMessage,
     message: &MessageBody,
     fingerprint: Option<&str>,
-) -> Result<bool, String> {
+    wait: PhotoWait,
+) -> Result<bool, CaptureError> {
+    use CaptureError::{Skipped, Uncertain};
     if !config
         .chat(&message.chat)
         .is_some_and(|chat| config.files.allows_photos(chat))
@@ -180,32 +286,47 @@ pub(crate) fn capture(
         return Ok(false);
     }
     let root = config.sync_root();
-    recover(config, state)?;
-    if has_link(&root, &message.id)? {
+    // An earlier unresolved press still owns the screen or download folder.
+    recover(config, state, ring).map_err(Uncertain)?;
+    if let Some(error) = &ring.read_error {
+        return Err(Skipped(error.clone()));
+    }
+    if has_link(&root, &message.id).map_err(Skipped)? {
         return Ok(false);
     }
     if ring.pending.values().any(|entries| !entries.is_empty()) {
-        return Err("A file is still downloading. Inspect it before saving photos.".into());
+        return Err(Skipped(
+            "A file is still downloading. Inspect it before saving photos.".into(),
+        ));
     }
     let pin = fingerprint
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("Missing photo fingerprint. Update the driver and check the transcript.")?;
+        .ok_or_else(|| {
+            Skipped("Missing photo fingerprint. Update the driver and check the transcript.".into())
+        })?;
     let index = raw
         .photo_row
-        .ok_or("Photo row missing. Check the transcript.")?
+        .ok_or_else(|| Skipped("Photo row missing. Check the transcript.".into()))?
         .to_string();
     let limit = config.read_limit.to_string();
     let dir = config
         .files_download_dir()
-        .ok_or("Set files.download_dir before saving photos.")?;
-    let before = snapshot(&dir)?;
+        .ok_or_else(|| Skipped("Set files.download_dir before saving photos.".into()))?;
+    let before = snapshot(&dir).map_err(Skipped)?;
     let mut attempt = Attempt {
         root,
         id: message.id.clone(),
+        pressed_at: super::capture_time(ring),
+        identity: None,
         verified: None,
     };
-    save(state, &attempt)?;
-    let start = SystemTime::now();
+    if wait
+        .room_deadline
+        .is_some_and(|end| end.saturating_duration_since(Instant::now()) <= wait.quiet)
+    {
+        return Err(Skipped(BUDGET_SPENT.into()));
+    }
+    save(state, &attempt).map_err(Skipped)?;
     let reply = run_driver(
         driver,
         &[
@@ -221,23 +342,37 @@ pub(crate) fn capture(
     let raw_reply = match reply {
         Ok(data) => data,
         Err(error) if error.starts_with("agent-kakao-driver download-photo: [REFUSED]") => {
-            clear(state)?;
-            return Err(error);
+            // The driver guarantees no press and no unclosed menu of its own.
+            clear(state).map_err(Uncertain)?;
+            return Err(Skipped(error));
         }
-        Err(error) => return Err(format!("{error}. {UNCERTAIN}")),
+        Err(error) => return Err(Uncertain(format!("{error}. {UNCERTAIN}"))),
     };
-    let reply: serde_json::Value = serde_json::from_str(&raw_reply).map_err(|_| UNCERTAIN)?;
+    let reply: serde_json::Value =
+        serde_json::from_str(&raw_reply).map_err(|_| Uncertain(UNCERTAIN.into()))?;
     if reply["ok"] != true || reply["menu_closed"] != true {
-        return Err(UNCERTAIN.into());
+        return Err(Uncertain(UNCERTAIN.into()));
     }
-    let photo = arrival(&dir, &before, start).map_err(|err| format!("{err} {UNCERTAIN}"))?;
-    let bytes =
-        check_image(&photo, config.files.max_mb).map_err(|err| format!("{err} {UNCERTAIN}"))?;
-    protect_download(&photo)?;
+    let (photo, identity) = wait
+        .arrival(&dir, &before, |delay| {
+            std::thread::sleep(delay);
+            Instant::now()
+        })
+        .map_err(|err| Uncertain(format!("{err} {UNCERTAIN}")))?;
+    protect_download(&photo).map_err(Uncertain)?;
+    let checked = check_image(&photo, config.files.max_mb);
+    if super::file_identity(&photo).ok().as_ref() != Some(&identity) {
+        return Err(Uncertain(UNCERTAIN.into()));
+    }
+    if matches!(checked, Err(CaptureError::Rejected(_))) {
+        clear(state).map_err(Uncertain)?;
+    }
+    let bytes = checked?;
     let name = photo
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or(UNCERTAIN)?;
+        .ok_or_else(|| Uncertain(UNCERTAIN.into()))?;
+    attempt.identity = Some(identity);
     attempt.verified = Some(Captured {
         schema: MANIFEST_SCHEMA.into(),
         chat: message.chat.clone(),
@@ -248,14 +383,16 @@ pub(crate) fn capture(
         size_bytes: Some(bytes),
         expiry: None,
         time_raw: Some(raw.time_raw.clone()),
-        saved_path: photo.to_str().ok_or(UNCERTAIN)?.to_owned(),
-        captured_at: config.now_string(),
+        saved_path: photo
+            .to_str()
+            .ok_or_else(|| Uncertain(UNCERTAIN.into()))?
+            .to_owned(),
+        captured_at: super::capture_time(ring),
         adopted: false,
         message_id: Some(message.id.clone()),
     });
-    save(state, &attempt)?;
-    recover(config, state)?;
-    ring.claim_path(&photo);
+    save(state, &attempt).map_err(Uncertain)?;
+    recover(config, state, ring).map_err(Uncertain)?;
     Ok(true)
 }
 
@@ -276,11 +413,24 @@ mod tests {
 cd "$(dirname "$0")" || exit 1
 test "$1" = download-photo || exit 1
 echo "$3" >> calls
+if test -e uncertain; then
+  echo '{"error":"[PHOTO_UNKNOWN] verify the download"}'
+  exit 1
+fi
+if test -e warning; then
+  echo '{"error":"[PHOTO_UNKNOWN] check the download warning. No dialog was answered."}'
+  exit 1
+fi
+if test -e missing; then
+  echo '{"ok":true,"menu_closed":true}'
+  exit 0
+fi
 if test -e unknown; then
   echo '{"ok":true,"menu_closed":false}'
   exit 0
 fi
 cat sample.png > "downloads/photo-$3.png"
+if test -e slow-reply; then sleep 1; fi
 if test -e ambiguous; then cat sample.png > "downloads/second.png"; fi
 if test -e refuse-manifest; then mkdir media && mkdir media/captured.jsonl; fi
 echo '{"ok":true,"menu_closed":true}'
@@ -338,18 +488,40 @@ echo '{"ok":true,"menu_closed":true}'
         driver: &Path,
         row: usize,
         occurrence: u32,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CaptureError> {
         let state = config.sync_root().join("state");
         let (raw, message) = photo(row, occurrence);
+        let mut ring = FileRing::load(&state);
+        ring.timezone = Some(jiff::tz::TimeZone::get("Pacific/Kiritimati").unwrap());
         capture(
             config,
             &state,
             driver,
-            &mut FileRing::load(&state),
+            &mut ring,
             &raw,
             &message,
             Some(&"a".repeat(64)),
+            PhotoWait {
+                quiet: Duration::from_millis(5),
+                timeout: Duration::from_secs(1),
+                ..PhotoWait::new(None)
+            },
         )
+    }
+
+    #[test]
+    fn only_missing_or_non_directory_journal_paths_allow_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        assert!(!pending(&state));
+        fs::write(&state, b"profile is a file").unwrap();
+        assert!(!pending(&state));
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join(JOURNAL), b"{").unwrap();
+        assert!(pending(&state));
+        assert!(journal_may_exist(Err(ErrorKind::PermissionDenied.into())));
+        assert!(journal_may_exist(Err(io::Error::other("lookup failed"))));
     }
 
     #[test]
@@ -370,17 +542,48 @@ echo '{"ok":true,"menu_closed":true}'
             assert!(!attempt(&denied, &driver, 7, 1).unwrap());
         }
         let (raw, message) = photo(7, 1);
-        assert!(capture(
+        let result = capture(
             &config,
             tmp.path(),
             &driver,
             &mut FileRing::default(),
             &raw,
             &message,
-            None
-        )
-        .is_err());
+            None,
+            PhotoWait::new(None),
+        );
+        assert!(matches!(result, Err(CaptureError::Skipped(_))));
         assert!(!tmp.path().join("calls").exists());
+    }
+
+    #[test]
+    fn a_pending_file_in_another_room_skips_only_the_photo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, driver) = setup(tmp.path());
+        let mut ring = FileRing::default();
+        ring.add_pending(
+            "Orchard",
+            serde_json::from_value(serde_json::json!({
+                "key": "example", "slug": "orchard", "name": "example.pdf",
+                "size_label": "1 KB", "pressed_at": "2026-10-09T14:12:00+09:00"
+            }))
+            .unwrap(),
+        );
+        let (raw, message) = photo(7, 1);
+        let result = capture(
+            &config,
+            tmp.path(),
+            &driver,
+            &mut ring,
+            &raw,
+            &message,
+            Some(&"a".repeat(64)),
+            PhotoWait::new(None),
+        );
+        assert!(matches!(result, Err(CaptureError::Skipped(_))));
+        assert_eq!(ring.pending_for("Orchard").len(), 1);
+        assert!(!tmp.path().join("calls").exists());
+        assert!(!tmp.path().join(JOURNAL).exists());
     }
 
     #[test]
@@ -413,23 +616,264 @@ echo '{"ok":true,"menu_closed":true}'
         assert!(attempt(&config, &driver, 7, 1).is_err());
         fs::remove_dir(root.join("media/captured.jsonl")).unwrap();
         let state = root.join("state");
-        recover(&config, &state).unwrap();
+        let journal = fs::read(state.join(JOURNAL)).unwrap();
+        let intent: Attempt = serde_json::from_slice(&journal).unwrap();
+        assert!(intent.pressed_at.ends_with("+14:00"));
+        let entry = intent.verified.unwrap();
+        assert!(entry.captured_at.ends_with("+14:00"));
+        recover(&config, &state, &mut FileRing::load(&state)).unwrap();
+        assert!(FileRing::load(&state).path_claimed(Path::new(&entry.saved_path)));
+        // Simulate losing the final claim update just after a successful append.
+        fs::remove_file(state.join("files.json")).unwrap();
+        fs::write(state.join(JOURNAL), journal).unwrap();
         assert!(!attempt(&config, &driver, 7, 1).unwrap());
+        assert!(FileRing::load(&state).path_claimed(Path::new(&entry.saved_path)));
+        let manifest = fs::read_to_string(root.join("media/captured.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 1);
+        assert!(!pending(&state));
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
         assert!(has_link(root, &photo(7, 1).1.id).unwrap());
     }
 
     #[test]
+    fn recovery_refuses_a_same_size_replacement_without_another_press() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (config, driver) = setup(root);
+        fs::write(root.join("refuse-manifest"), "").unwrap();
+        assert!(attempt(&config, &driver, 7, 1).is_err());
+        fs::remove_dir(root.join("media/captured.jsonl")).unwrap();
+        fs::rename(root.join("sample.png"), root.join("downloads/photo-7.png")).unwrap();
+        assert!(matches!(
+            attempt(&config, &driver, 7, 1),
+            Err(CaptureError::Uncertain(_))
+        ));
+        assert!(pending(&root.join("state")));
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
+        assert!(!root.join("media/captured.jsonl").exists());
+    }
+
+    #[test]
     fn ambiguous_arrivals_and_unconfirmed_menus_stop_input_across_restarts() {
-        for mode in ["ambiguous", "unknown"] {
+        for mode in ["ambiguous", "unknown", "uncertain", "warning", "missing"] {
             let tmp = tempfile::tempdir().unwrap();
             let (config, driver) = setup(tmp.path());
             fs::write(tmp.path().join(mode), "").unwrap();
             for _ in 0..2 {
-                assert!(attempt(&config, &driver, 7, 1).is_err());
+                assert!(matches!(
+                    attempt(&config, &driver, 7, 1),
+                    Err(CaptureError::Uncertain(_))
+                ));
             }
+            assert!(pending(&tmp.path().join("state")));
             assert_eq!(fs::read_to_string(tmp.path().join("calls")).unwrap(), "7\n");
             assert!(!tmp.path().join("media/captured.jsonl").exists());
+        }
+    }
+
+    #[test]
+    fn a_new_photo_with_a_preserved_modification_time_still_has_to_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = snapshot(dir.path()).unwrap();
+        let path = dir.path().join("fixture.jpg");
+        fs::write(&path, [255, 216, 255]).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+
+        let wait = PhotoWait::new(None);
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let (saved, _) = wait
+            .arrival(dir.path(), &before, |step| {
+                elapsed += step;
+                start + elapsed
+            })
+            .unwrap();
+        assert_eq!(saved, path);
+        assert!(elapsed >= wait.quiet);
+    }
+
+    #[test]
+    fn finder_metadata_is_ignored_but_another_download_is_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let photo = root.join("fixture.jpg");
+        fs::write(&photo, [255, 216, 255]).unwrap();
+        fs::write(root.join(".DS_Store"), b"finder").unwrap();
+        let wait = PhotoWait::new(None);
+        let mut now = Instant::now();
+        let mut poll = || {
+            wait.arrival(root, &HashSet::new(), |step| {
+                now += step;
+                now
+            })
+        };
+        assert_eq!(poll().unwrap().0, photo);
+        fs::write(root.join(".DS_Store.jpg"), b"other").unwrap();
+        assert!(poll().unwrap_err().contains("Multiple new downloads"));
+    }
+
+    #[test]
+    fn a_vanished_sample_restarts_the_quiet_period_but_never_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.jpg");
+        fs::write(&path, [255, 216, 255]).unwrap();
+        let wait = PhotoWait::new(None);
+        for always_missing in [false, true] {
+            let start = Instant::now();
+            let mut elapsed = Duration::ZERO;
+            let mut samples = 0;
+            let result = wait.poll_file(
+                dir.path(),
+                &HashSet::new(),
+                |file| {
+                    samples += 1;
+                    if always_missing || samples == 3 {
+                        return Err(ErrorKind::NotFound.into());
+                    }
+                    super::super::file_identity(file).map(Some)
+                },
+                |step| {
+                    elapsed += step;
+                    start + elapsed
+                },
+            );
+            if always_missing {
+                assert!(result.unwrap_err().contains("No stable photo"));
+                assert_eq!(elapsed, wait.timeout);
+            } else {
+                assert_eq!(result.unwrap().0, path);
+                assert!(elapsed >= wait.quiet + super::super::DOWNLOAD_POLL * 3);
+            }
+        }
+        let denied = wait.poll_file(
+            dir.path(),
+            &HashSet::new(),
+            |_| Err(ErrorKind::PermissionDenied.into()),
+            |step| {
+                assert!(step.is_zero(), "do not retry a permission failure");
+                Instant::now()
+            },
+        );
+        assert!(denied.is_err());
+    }
+
+    #[test]
+    fn a_late_photo_must_settle_again_after_a_stall_and_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.jpg");
+        let wait = PhotoWait::new(None);
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let (saved, _) = wait
+            .arrival(dir.path(), &HashSet::new(), |step| {
+                elapsed += step;
+                if elapsed >= Duration::from_secs(4) && !path.exists() {
+                    fs::write(&path, [255, 216, 255]).unwrap();
+                }
+                if elapsed >= Duration::from_secs(6) && fs::metadata(&path).unwrap().len() == 3 {
+                    fs::write(&path, [255, 216, 255, 224]).unwrap();
+                }
+                start + elapsed
+            })
+            .unwrap();
+        assert_eq!(saved, path);
+        assert_eq!(fs::metadata(saved).unwrap().len(), 4);
+        assert!(elapsed >= Duration::from_secs(6) + wait.quiet);
+    }
+
+    #[test]
+    fn photo_wait_uses_the_full_arrival_timeout_after_the_driver_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        for budget in [None, Some(Duration::from_secs(4))] {
+            let start = Instant::now();
+            let wait = PhotoWait {
+                timeout: Duration::from_secs(8),
+                room_deadline: budget.map(|d| start + d),
+                ..PhotoWait::new(None)
+            };
+            let mut elapsed = Duration::ZERO;
+            let result = wait.arrival(dir.path(), &HashSet::new(), |step| {
+                elapsed += step;
+                start + elapsed
+            });
+            assert!(result.is_err());
+            assert_eq!(elapsed, wait.timeout);
+        }
+    }
+
+    #[test]
+    fn photo_pressed_before_the_room_deadline_is_linked_even_if_the_reply_is_late() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (config, driver) = setup(root);
+        let state = root.join("state");
+        let mut ring = FileRing::load(&state);
+        fs::write(root.join("slow-reply"), "").unwrap();
+        let (raw, message) = photo(7, 1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let wait = PhotoWait {
+            quiet: Duration::from_millis(5),
+            ..PhotoWait::new(Some(deadline))
+        };
+        let pin = "a".repeat(64);
+        assert!(capture(
+            &config,
+            &state,
+            &driver,
+            &mut ring,
+            &raw,
+            &message,
+            Some(&pin),
+            wait
+        )
+        .unwrap());
+        assert!(Instant::now() >= deadline);
+        assert!(has_link(root, &message.id).unwrap());
+        assert!(!pending(&state));
+        let (next, other) = photo(8, 2);
+        assert!(matches!(
+            capture(&config, &state, &driver, &mut ring, &next, &other, Some(&pin), wait),
+            Err(CaptureError::Skipped(reason)) if reason == BUDGET_SPENT
+        ));
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
+        assert!(!pending(&state));
+    }
+
+    #[test]
+    fn a_single_video_or_oversized_photo_is_kept_and_the_next_photo_can_run() {
+        for video in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (mut config, driver) = setup(root);
+            let sample = root.join("sample.png");
+            let image = fs::read(&sample).unwrap();
+            if video {
+                fs::write(&sample, b"0000ftypisom").unwrap();
+            } else {
+                config.files.max_mb = 1;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&sample)
+                    .unwrap()
+                    .set_len(1024 * 1024 + 1)
+                    .unwrap();
+            }
+            let result = attempt(&config, &driver, 7, 1);
+            assert!(
+                matches!(result, Err(CaptureError::Rejected(_))),
+                "{result:?}"
+            );
+            assert!(!pending(&root.join("state")));
+            let kept = root.join("downloads/photo-7.png");
+            assert_eq!(fs::read(&kept).unwrap(), fs::read(&sample).unwrap());
+            assert_eq!(fs::metadata(&kept).unwrap().permissions().mode() & 0o077, 0);
+            assert!(!root.join("media/captured.jsonl").exists());
+            fs::write(&sample, image).unwrap();
+            assert!(attempt(&config, &driver, 8, 2).unwrap());
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n8\n");
         }
     }
 

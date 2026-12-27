@@ -40,6 +40,43 @@ fn run(cmd: &mut Command) -> String {
 }
 
 #[test]
+fn photo_review_is_visible_before_a_fresh_heartbeat_changes() {
+    let home = setup();
+    let dir = home.path().join(".agent-kakao-relay/state");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("photo-pending.json"), "fixture-private").unwrap();
+    let beat =
+        serde_json::json!({"state":"running", "heartbeat_at":jiff::Timestamp::now()}).to_string();
+    fs::write(home.path().join("bus/status/relay.json"), &beat).unwrap();
+    for (args, expected, code) in [
+        (&["status"][..], "queued sends", 0),
+        (&["status", "--lang", "en"], "queued sends", 1),
+        (&["status", "--lang", "ko"], "전송", 1),
+    ] {
+        let out = cli(home.path(), args)
+            .env("COLUMNS", "200")
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        assert!(
+            text.contains("state/photo-pending.json") && text.contains(expected),
+            "{text}"
+        );
+        assert!(!text.contains("fixture-private"));
+    }
+    assert_eq!(
+        run(&mut cli(home.path(), &["status", "--json"])).trim(),
+        beat
+    );
+    let health = run(&mut cli(home.path(), &["status", "--health"]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&health).unwrap()["state"],
+        "running"
+    );
+}
+
+#[test]
 fn flags_environment_locale_and_json() {
     let home = setup();
     let auto = || cli(home.path(), &["status", "--color=auto"]);
@@ -187,6 +224,30 @@ fn trap_desktop_probes(home: &Path) {
         fs::write(&trap, "#!/bin/sh\n: > \"$HOME/probe-called\"\nexit 1\n").unwrap();
         fs::set_permissions(&trap, PermissionsExt::from_mode(0o700)).unwrap();
     }
+}
+
+#[test]
+fn doctor_stops_before_desktop_probes_during_photo_review() {
+    let home = setup();
+    let root = home.path();
+    trap_desktop_probes(root);
+    let dir = root.join(".agent-kakao-relay/state");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("photo-pending.json"), "fixture-private").unwrap();
+    let before = contents(root);
+    let output = cli(root, &["doctor"])
+        .env("PATH", root)
+        .env("COLUMNS", "200")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!root.join("probe-called").exists());
+    assert_eq!(contents(root), before);
+    let diagnostic = String::from_utf8(output.stderr).unwrap();
+    for hint in ["menu", "download folder", "state/photo-pending.json"] {
+        assert!(diagnostic.contains(hint), "{diagnostic}");
+    }
+    assert!(!diagnostic.contains("fixture-private"));
 }
 
 #[test]
