@@ -116,6 +116,7 @@ fn history(root: &Path) -> Result<Vec<Record>, String> {
 
 struct Row {
     envelope: Envelope,
+    previous: Option<poller::filing::PreviousPipe>,
     sent: Time,
     sender: String,
     text: String,
@@ -127,13 +128,22 @@ struct Row {
 
 impl Row {
     fn expanded_prefix(&self) -> Option<&str> {
-        if !self.preview {
-            return None;
-        }
-        self.text
-            .strip_suffix(native::PREVIEW_ELLIPSIS)
-            .map(str::trim_end)
-            .filter(|s| !s.is_empty())
+        poller::filing::expanded_prefix(&self.text, self.preview)
+    }
+
+    fn same_identity(&self, old: &Record) -> bool {
+        self.envelope.message.id == old.id
+            || self.previous.as_ref().is_some_and(|prior| {
+                prior.matches_stored(&old.id, &old.sender, &old.text)
+                    && self.sent.timestamp().div_euclid(60)
+                        == old.sent_at.timestamp().div_euclid(60)
+            })
+    }
+
+    fn conflicting_fields(&self, old: &Record) -> bool {
+        self.previous.as_ref().is_some_and(|prior| {
+            prior.has_id(&old.id) && !prior.matches_stored(&old.id, &old.sender, &old.text)
+        })
     }
 
     fn fits(&self, old: &Record, pass: usize) -> bool {
@@ -148,6 +158,7 @@ impl Row {
             _ => old.captured_at >= self.sent,
         };
         eligible
+            && !self.conflicting_fields(old)
             && (self.text == old.text
                 || self
                     .expanded_prefix()
@@ -163,7 +174,7 @@ fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
         if let Some(i) = history
             .iter()
             .enumerate()
-            .position(|(i, old)| !used[i] && old.id == row.envelope.message.id)
+            .position(|(i, old)| !used[i] && row.same_identity(old))
         {
             used[i] = true;
             row.matched = true;
@@ -207,7 +218,10 @@ fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
             .iter()
             .zip(&used)
             .filter(|(old, taken)| {
-                !**taken && old.sender == sender && old.sent_at.timestamp().div_euclid(60) == minute
+                !**taken
+                    && old.sender == sender
+                    && old.sent_at.timestamp().div_euclid(60) == minute
+                    && !group.iter().any(|row| row.conflicting_fields(old))
             })
             .count();
         if available == 0 {
@@ -307,6 +321,7 @@ fn plan_room(
             && sent < *mark;
         report.candidates += usize::from(candidate);
         rows.push(Row {
+            previous: row.previous,
             sender: normalize_hash_input(&msg.sender),
             text: normalize_hash_input(&msg.text),
             sent,
@@ -472,6 +487,50 @@ mod tests {
         old.message.captured_at = "2026-09-10T17:00:00+09:00".into();
         poller::write_envelope(dir, &old).unwrap();
         old
+    }
+
+    #[test]
+    fn pipe_recovery_preserves_the_original_and_uses_live_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = dir.path();
+        seed(bus);
+        let mut dump = sample();
+        dump.rows[3].items[0].value = Some("A".into());
+        dump.rows[3].items[1].value = Some("B|C".into());
+        let raw = native::extract_messages(&dump, 30).messages[2].clone();
+        let live = kakao::build_envelope(
+            &dump.chat,
+            "sample",
+            &raw,
+            &state::now_kst(),
+            1,
+            kakao::ENGINE_NATIVE,
+        );
+        let mut old = live.clone();
+        old.message.sender = "A|B".into();
+        old.message.text = "C".into();
+        old.message.id =
+            "sha256:aa7da0d85e22512805b4f344fb9b8fb42294a7590bce049e8d06271686850ae3".into();
+        let path = poller::write_envelope(bus, &old).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mark = stamp("2026-09-12T00:00:00+09:00");
+        let (_, missing) = plan_room(dump.clone(), "sample", bus, Some(&mark), None).unwrap();
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].message.id, live.message.id);
+        for envelope in &missing {
+            assert!(publish(bus, envelope).unwrap());
+        }
+        assert!(plan_room(dump.clone(), "sample", bus, Some(&mark), None)
+            .unwrap()
+            .1
+            .is_empty());
+        dump.rows[3].items[0].value = Some("A|B".into());
+        dump.rows[3].items[1].value = Some("C".into());
+        assert!(plan_room(dump, "sample", bus, Some(&mark), None)
+            .unwrap()
+            .1
+            .is_empty());
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]

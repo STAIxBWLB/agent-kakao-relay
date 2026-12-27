@@ -254,6 +254,14 @@ impl DedupeStore {
 
 /// Path: messages/<room-slug>/<YYYY-MM-DD>/<hhmmss>-<hash8>.json
 pub fn envelope_path(sync_root: &Path, envelope: &kakao::Envelope) -> std::path::PathBuf {
+    envelope_path_for_id(sync_root, envelope, &envelope.message.id)
+}
+
+fn envelope_path_for_id(
+    sync_root: &Path,
+    envelope: &kakao::Envelope,
+    id: &str,
+) -> std::path::PathBuf {
     let sent = &envelope.message.sent_at; // "YYYY-MM-DDTHH:MM:SS+09:00"
     let date = &sent[..10];
     let hhmmss: String = sent[11..19].chars().filter(|c| *c != ':').collect();
@@ -261,7 +269,7 @@ pub fn envelope_path(sync_root: &Path, envelope: &kakao::Envelope) -> std::path:
         .join("messages")
         .join(&envelope.message.room_slug)
         .join(date)
-        .join(format!("{hhmmss}-{}.json", kakao::hash8(envelope)))
+        .join(format!("{hhmmss}-{}.json", kakao::id_prefix(id)))
 }
 
 pub fn write_envelope(
@@ -6560,6 +6568,79 @@ esac
         assert_eq!(retry_cycle(dir, &config, &client).new, 1);
         assert_eq!(filed_texts(&config), ["different", "estimated"]);
         assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+    }
+
+    #[test]
+    fn pipe_pair_survives_a_failed_write_and_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = retry_rig(dir);
+        let day = "2026-09-11";
+        let pair = [
+            ("A|B", "C", "09:25", Some(day)),
+            ("A", "B|C", "09:25", Some(day)),
+        ];
+        std::fs::write(dir.join("read-dump.json"), read_dump(RETRY_ROOM, &pair)).unwrap();
+        let blocked = block_day(&config, day);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert!(DedupeStore::load(dir)
+            .unwrap()
+            .resume
+            .contains_key(RETRY_ROOM));
+        std::fs::remove_file(blocked).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 2);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        std::fs::remove_file(dir.join("dedupe.json")).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert_eq!(filed_texts(&config), ["B|C", "C"]);
+    }
+
+    #[test]
+    fn pipe_pair_only_reuses_the_matching_old_envelope() {
+        let day = Some("2026-09-11");
+        let dated = "f8b792382507f19562ea732c11b607487734532b108df8e5f38c4b2277f6e2f8";
+        let estimate = "0c0f25095ba829a446f211e610a35f4adba5d2c6007ba58ac2692868411cf220";
+        for (date, author, body, hash) in [
+            (day, "A|B", "C", dated),
+            (day, "A", "B|C", dated),
+            (None, "A", "B|C", estimate),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = retry_rig(dir);
+            let bus = config.sync_root();
+            let slug = &build_slug_map(&config, &bus).unwrap()[RETRY_ROOM];
+            let mut old = kakao::build_envelope(
+                RETRY_ROOM,
+                slug,
+                &RawMessage {
+                    author: author.into(),
+                    body: body.into(),
+                    time_raw: "09:25".into(),
+                    date: date.map(str::to_owned),
+                    ..Default::default()
+                },
+                &chrono::DateTime::parse_from_rfc3339("2001-01-01T12:00:00+09:00").unwrap(),
+                1,
+                kakao::ENGINE_NATIVE,
+            );
+            old.message.id = format!("sha256:{hash}");
+            let path = write_envelope(&bus, &old).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            let mut store = DedupeStore::load(dir).unwrap();
+            store.record(RETRY_ROOM, hash);
+            store.record(RETRY_ROOM, estimate);
+            store.observe_high_water(RETRY_ROOM, &old.message.sent_at);
+            store.save(dir).unwrap();
+            let pair = [("A|B", "C", "09:25", date), ("A", "B|C", "09:25", date)];
+            std::fs::write(dir.join("read-dump.json"), read_dump(RETRY_ROOM, &pair)).unwrap();
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            std::fs::remove_file(dir.join("dedupe.json")).unwrap();
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            assert_eq!(filed_texts(&config), ["B|C", "C"]);
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
     }
 
     /// A message whose write fails on one cycle is written on

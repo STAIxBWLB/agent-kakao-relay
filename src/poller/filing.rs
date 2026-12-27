@@ -9,6 +9,7 @@ use std::path::Path;
 
 pub(crate) struct FilingRow {
     pub envelope: kakao::Envelope,
+    pub(crate) previous: Option<PreviousPipe>,
     legacy: String,
     // A dated occurrence of this same message can disambiguate a legacy hit.
     legacy_hit: bool,
@@ -18,8 +19,42 @@ pub(crate) struct FilingRow {
     mark: Option<String>,
 }
 
+// The previous format could give several rows the same ID. A ring hit
+// alone therefore cannot say which one was published.
+pub(crate) struct PreviousPipe {
+    dated: String,
+    undated: String,
+    sender: String,
+    text: String,
+    preview: bool,
+}
+
+pub(crate) fn expanded_prefix(text: &str, preview: bool) -> Option<&str> {
+    if !preview {
+        return None;
+    }
+    text.strip_suffix(crate::native::PREVIEW_ELLIPSIS)
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+}
+
+impl PreviousPipe {
+    pub(crate) fn has_id(&self, id: &str) -> bool {
+        self.dated == id || self.undated == id
+    }
+
+    pub(crate) fn matches_stored(&self, id: &str, sender: &str, text: &str) -> bool {
+        if !self.has_id(id) || self.sender != kakao::normalize_hash_input(sender) {
+            return false;
+        }
+        let stored = kakao::normalize_hash_input(text);
+        self.text == stored
+            || expanded_prefix(&self.text, self.preview)
+                .is_some_and(|prefix| stored.starts_with(prefix))
+    }
+}
+
 // Read the full identity, never just the eight hex digits in the filename.
-// Ignore the message body, which may have been expanded since hashing.
 #[derive(serde::Deserialize)]
 struct Capture {
     schema: String,
@@ -30,6 +65,19 @@ struct Capture {
 struct CapturedMessage {
     id: String,
     sent_at: DateTime<FixedOffset>,
+    sender: String,
+    text: String,
+}
+
+pub(super) struct Published {
+    id: String,
+    sent_at: String,
+}
+
+impl CapturedMessage {
+    fn timestamp(&self) -> String {
+        crate::state::fmt_kst(&self.sent_at.with_timezone(&crate::state::kst()))
+    }
 }
 
 fn capture(path: &Path) -> io::Result<CapturedMessage> {
@@ -51,16 +99,26 @@ pub(super) fn published_estimates(
     slug: &str,
     plan: &[FilingRow],
     store: &DedupeStore,
-) -> io::Result<HashMap<String, String>> {
+) -> io::Result<HashMap<String, Published>> {
     let mut found = HashMap::new();
-    let (wanted, prefixes): (HashSet<_>, HashSet<_>) = plan
-        .iter()
-        .filter(|r| {
-            let msg = &r.envelope.message;
-            msg.sent_at_estimated && r.in_window && !r.anchored && !store.seen(&msg.chat, &r.legacy)
-        })
-        .map(|r| (r.envelope.message.id.as_str(), kakao::hash8(&r.envelope)))
-        .unzip();
+    // Index both spellings, but count each requested message only once.
+    let mut wanted: HashMap<&str, Vec<&FilingRow>> = HashMap::new();
+    let mut requested = 0;
+    for row in plan {
+        let msg = &row.envelope.message;
+        if msg.sent_at_estimated
+            && row.in_window
+            && !row.anchored
+            && !store.seen(&msg.chat, &row.legacy)
+        {
+            requested += 1;
+            wanted.entry(&msg.id).or_default().push(row);
+            if let Some(old) = &row.previous {
+                wanted.entry(&old.undated).or_default().push(row);
+            }
+        }
+    }
+    let prefixes: HashSet<_> = wanted.keys().map(|id| kakao::id_prefix(id)).collect();
     if wanted.is_empty() {
         return Ok(found);
     }
@@ -91,17 +149,32 @@ pub(super) fn published_estimates(
             else {
                 continue;
             };
-            if prefixes.contains(short) {
-                let msg = capture(&file.path())?;
-                if wanted.contains(msg.id.as_str()) {
+            if !prefixes.contains(short) {
+                continue;
+            }
+            let msg = capture(&file.path())?;
+            let Some(rows) = wanted.get(msg.id.as_str()) else {
+                continue;
+            };
+            for row in rows {
+                let id = &row.envelope.message.id;
+                if *id == msg.id
+                    || row
+                        .previous
+                        .as_ref()
+                        .is_some_and(|old| old.matches_stored(&msg.id, &msg.sender, &msg.text))
+                {
                     found.insert(
-                        msg.id,
-                        crate::state::fmt_kst(&msg.sent_at.with_timezone(&crate::state::kst())),
+                        id.clone(),
+                        Published {
+                            id: msg.id.clone(),
+                            sent_at: msg.timestamp(),
+                        },
                     );
-                    if found.len() == wanted.len() {
-                        return Ok(found);
-                    }
                 }
+            }
+            if found.len() == requested {
+                return Ok(found);
             }
         }
     }
@@ -110,20 +183,29 @@ pub(super) fn published_estimates(
 
 impl FilingRow {
     pub(super) fn published_at(
-        &self,
+        &mut self,
         root: &Path,
-        estimates: &io::Result<HashMap<String, String>>,
+        estimates: &io::Result<HashMap<String, Published>>,
     ) -> io::Result<Option<String>> {
         let msg = &self.envelope.message;
         if msg.sent_at_estimated {
             let found = estimates
                 .as_ref()
                 .map_err(|err| io::Error::other(err.to_string()))?;
-            if let Some(sent_at) = found.get(&msg.id) {
-                return Ok(Some(sent_at.clone()));
+            if let Some(saved) = found.get(&msg.id) {
+                self.envelope.message.id.clone_from(&saved.id);
+                return Ok(Some(saved.sent_at.clone()));
             }
         }
-        let path = super::envelope_path(root, &self.envelope);
+        match self.at_path(root, &msg.id)? {
+            Some(saved) if saved.id == msg.id => Ok(Some(msg.sent_at.clone())),
+            Some(_) => Err(io::Error::other("another message occupies the same path")),
+            None => self.previous_at(root),
+        }
+    }
+
+    fn at_path(&self, root: &Path, id: &str) -> io::Result<Option<CapturedMessage>> {
+        let path = super::envelope_path_for_id(root, &self.envelope, id);
         if path
             .ancestors()
             .skip(1)
@@ -144,17 +226,42 @@ impl FilingRow {
                 Ok(None)
             }
             Err(e) => Err(e),
-            Ok(saved) if saved.id == msg.id => Ok(Some(msg.sent_at.clone())),
-            Ok(_) => Err(io::Error::other("another message occupies the same path")),
+            Ok(saved) => Ok(Some(saved)),
         }
     }
 
-    pub fn find_existing(&mut self, root: &std::path::Path) -> bool {
-        if super::envelope_path(root, &self.envelope).is_file() {
-            return true;
+    fn previous_at(&mut self, root: &Path) -> io::Result<Option<String>> {
+        let Some(old) = &self.previous else {
+            return Ok(None);
+        };
+        for id in [&old.dated, &old.undated] {
+            let Some(saved) = self.at_path(root, id)? else {
+                continue;
+            };
+            if saved.id == *id && old.matches_stored(&saved.id, &saved.sender, &saved.text) {
+                // Attachments must point at the ID actually on disk.
+                let sent_at = saved.timestamp();
+                self.envelope.message.id = saved.id;
+                return Ok(Some(sent_at));
+            }
         }
-        self.envelope.message.id = format!("sha256:{}", self.legacy);
-        super::envelope_path(root, &self.envelope).is_file()
+        Ok(None)
+    }
+
+    pub fn find_existing(&mut self, root: &Path) -> bool {
+        for id in [
+            self.envelope.message.id.clone(),
+            format!("sha256:{}", self.legacy),
+        ] {
+            if self
+                .at_path(root, &id)
+                .is_ok_and(|saved| saved.is_some_and(|m| m.id == id))
+            {
+                self.envelope.message.id = id;
+                return true;
+            }
+        }
+        self.previous_at(root).ok().flatten().is_some()
     }
 
     pub fn failed(&self, store: &mut DedupeStore, room: &str) {
@@ -222,28 +329,43 @@ pub(crate) fn filing_plan(
         let mut envelope = kakao::build_envelope(room, slug, raw, reference, occurrence, engine);
         let msg = &mut envelope.message;
         let minute = kakao::identity_time_key(raw, Some(&msg.sent_at));
+        let sender = kakao::normalize_hash_input(&raw.author);
+        let text = kakao::normalize_hash_input(&raw.body);
         let (n, seen_twin) = counts
-            .entry((
-                minute.clone(),
-                kakao::normalize_hash_input(&raw.author),
-                kakao::normalize_hash_input(&raw.body),
-            ))
+            .entry((minute.clone(), sender.clone(), text.clone()))
             .or_insert((0u32, false));
         *n += 1;
         // Even an estimated row participates in numbering the whole read
         // and can match the resume point, but never becomes an anchor.
-        let key = kakao::identity_hash(origin, raw, minute, *n);
+        let dated = kakao::numbered_time(minute, *n);
+        let key = kakao::message_hash(origin, &dated, &sender, &text);
         // The short window may give the next twin legacy occurrence 1
         // again. Only a previously filed twin in this read proves that.
         // An unrelated anchor cannot disambiguate a shifted window.
         let known_twin_before = *seen_twin;
         *seen_twin |= !msg.sent_at_estimated && store.seen(room, &key);
-        let legacy =
-            kakao::identity_hash(origin, raw, kakao::identity_time_key(raw, None), occurrence);
+        let undated = kakao::numbered_time(kakao::identity_time_key(raw, None), occurrence);
+        let legacy = kakao::message_hash(origin, &undated, &sender, &text);
+        let previous = kakao::needs_framing(&sender, &text).then(|| {
+            let id = |time| {
+                format!(
+                    "sha256:{}",
+                    kakao::legacy_message_hash(origin, time, &sender, &text)
+                )
+            };
+            PreviousPipe {
+                dated: id(&dated),
+                undated: id(&undated),
+                sender,
+                text,
+                preview: raw.long_preview_row.is_some(),
+            }
+        });
         let identity = if msg.sent_at_estimated { &legacy } else { &key };
         msg.id = format!("sha256:{identity}");
         rows.push(FilingRow {
             envelope,
+            previous,
             key,
             legacy_hit: !known_twin_before && store.seen(room, &legacy),
             legacy,
@@ -264,11 +386,19 @@ pub(crate) fn filing_plan(
     // Consume the old point once. Only another dated failure sets a new one.
     if let Some(point) = store.resume.remove(room) {
         let tail = &mut rows[after_anchor..];
-        let start = tail.iter().position(|r| r.key == point.key).or_else(|| {
-            let first = &tail.first()?.envelope.message;
-            (after_anchor == 0 && !first.sent_at_estimated && first.sent_at >= point.sent_at)
-                .then_some(0)
-        });
+        let start = tail
+            .iter()
+            .position(|r| {
+                r.key == point.key
+                    || r.previous.as_ref().is_some_and(|old| {
+                        old.dated.strip_prefix("sha256:") == Some(point.key.as_str())
+                    })
+            })
+            .or_else(|| {
+                let first = &tail.first()?.envelope.message;
+                (after_anchor == 0 && !first.sent_at_estimated && first.sent_at >= point.sent_at)
+                    .then_some(0)
+            });
         if let Some(start) = start {
             for row in &mut tail[start..] {
                 row.mark = Some(point.mark.clone());
@@ -522,6 +652,75 @@ mod phase_two_model {
         assert!(cycle(dir, &view, Some(0)).is_empty());
         assert!(DedupeStore::load(dir).unwrap().resume.is_empty());
         assert_eq!(cycle(dir, &view, None), [0]);
+    }
+
+    #[test]
+    fn pipe_previous_preview_matches_only_the_same_expansion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let raw = RawMessage {
+            author: "A|B".into(),
+            body: "a preview…".into(),
+            long_preview_row: Some(1),
+            ..row(1)
+        };
+        let mut old = kakao::build_envelope("0", "0", &raw, &now, 1, "native");
+        old.message.id = format!(
+            "sha256:{}",
+            kakao::legacy_message_hash("0", "2026-12-02T00:01", "A|B", "a preview…")
+        );
+        old.message.sender = " A|B ".into();
+        for (body, matched) in [("another message", false), ("a  preview continued", true)] {
+            old.message.text = body.into();
+            super::super::write_envelope(tmp.path(), &old).unwrap();
+            let mut plan = filing_plan(
+                std::slice::from_ref(&raw),
+                3,
+                "0",
+                "0",
+                &now,
+                "native",
+                &mut DedupeStore::default(),
+            );
+            let saved = plan[0]
+                .published_at(tmp.path(), &Ok(HashMap::new()))
+                .unwrap();
+            assert_eq!(saved.is_some(), matched);
+            assert_eq!(plan[0].envelope.message.id == old.message.id, matched);
+        }
+    }
+
+    #[test]
+    fn pipe_file_links_require_the_old_sender_and_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-02T03:00:00+09:00").unwrap();
+        let first = RawMessage {
+            author: "A|B".into(),
+            body: "C".into(),
+            has_attachment: true,
+            ..row(1)
+        };
+        let other = RawMessage {
+            author: "A".into(),
+            body: "B|C".into(),
+            ..first.clone()
+        };
+        let mut old = kakao::build_envelope("0", "0", &first, &now, 1, "native");
+        old.message.id =
+            "sha256:99ba1baa7fd0db186b8ef94378473fe73ccf693a6048e19d63fad89b79828ce1".into();
+        super::super::write_envelope(tmp.path(), &old).unwrap();
+        let mut plan = filing_plan(
+            &[first, other],
+            3,
+            "0",
+            "0",
+            &now,
+            "native",
+            &mut DedupeStore::default(),
+        );
+        assert!(plan[0].find_existing(tmp.path()));
+        assert_eq!(plan[0].envelope.message.id, old.message.id);
+        assert!(!plan[1].find_existing(tmp.path()));
     }
 
     #[test]

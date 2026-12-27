@@ -116,11 +116,17 @@ A single text in the middle, 15 points high and without sender or time (links ar
 
 ## Message identity
 
-The id is the SHA-256 of `chat|time|sender|text`. Text is compared in NFC, without zero-width characters, and with each run of whitespace as one space, because KakaoTalk can return the same message with small differences.
+The ID is `sha256:` followed by the lowercase hexadecimal SHA-256 digest of four fields in order: `chat`, `time`, `sender`, `text`. For a renamed room, `chat` keeps its original value. The relay removes zero-width characters from sender and text, trims whitespace, collapses each whitespace run to one space and normalizes to NFC. For a long message, it uses the visible preview even if it later saves the full text.
 
 - `time` is `YYYY-MM-DDTHH:MM` when the date is known, and `HH:MM` when it is estimated.
 - The second and later identical messages in the same minute add `#2`, `#3` and so on to `time`.
 - A message that holds only photos puts `photo:<count>:` in front of `time`.
+
+If neither sender nor text contains `|`, the input is still the UTF-8 bytes of `chat|time|sender|text`. A pipe in the room name alone does not change this rule.
+
+If sender or text contains `|`, start the input with the single byte `0xff`. For each of the four fields, append its UTF-8 byte length as an unsigned 64-bit big-endian integer, then its UTF-8 bytes. There are no separators or trailing newline. For example, `("Orchard", "2026-09-11T09:25", "A|B", "C")` gives `sha256:984299ecfd61fdda3834b7972e1dd5f51f1c262767637f9f182cf9042b45e752`. Moving the boundary to `"A", "B|C"` gives a different ID.
+
+Collection and offline recovery also check the older pipe-separated ID. Since that ID can represent either message, the stored sender and text must agree after normalization. A marked preview can match the beginning of its saved expansion. Existing files keep their bytes and IDs, including the IDs used to link attachments.
 
 The relay writes the message file before it saves the room's recent IDs. If that save fails or the local state becomes unreadable, a later read can reconstruct the recent IDs from published messages. For a dated message the relay checks its destination. For an estimate the same ID may appear under an earlier date, so it searches the room's date folders. The short hash in the filename narrows the search. Only a matching full ID restores the entry, using the original timestamp without counting a new message.
 

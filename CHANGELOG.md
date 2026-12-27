@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Collection and offline recovery now distinguish messages whose sender or text contains `|` even when the old IDs were identical. Existing files keep their IDs. Messages without a pipe in either field keep the same ID rule.
+
 - The relay now dates messages with no visible date using the time it read each room. This prevents messages that arrived during collection from being filed a day early or skipped. Existing message files stay unchanged.
 - A stale file with the original name no longer hides a recent numbered copy. The relay checks modification times before choosing a download or pressing Save again. New Save requests reject files older than the recorded start time. For pending requests from older versions, the relay checks the minute before the recorded return time only if it finds no later download.
 - If the relay cannot write a message or verify an existing file, it reports `message_storage_failed` for that room. Check the message folder's permissions, free space and any conflicting file. Waiting for a complete transcript leaves the previous failure and night count unchanged. A successful retry clears the failure.
