@@ -614,8 +614,9 @@ fn is_metadata_label(text: &str) -> bool {
     let lower = trimmed.to_lowercase();
     trimmed == "·"
         || trimmed == "•"
-        || crate::files::is_expiry_text(trimmed)
+        || lower.contains("expiry")
         || lower.contains("size:")
+        || trimmed.contains("만료")
         || trimmed.contains("용량")
 }
 
@@ -933,7 +934,7 @@ impl TimeMeta {
 /// `extract_messages` with the reference day pinned, so date separators
 /// without a year are testable.
 fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput {
-    extract_with_row_times(dump, limit, today, None).0
+    extract_with_row_times(dump, limit, today, None, false).0
 }
 
 /// File capture uses the same sender and time rules on its flattened snapshot.
@@ -943,7 +944,14 @@ pub(crate) struct FileContext {
 }
 
 pub(crate) fn file_row_context(dump: &ReadDump) -> std::collections::HashMap<usize, FileContext> {
-    extract_with_row_times(dump, u32::MAX, jiff::ZonedDateTime::now().date(), None).1
+    extract_with_row_times(
+        dump,
+        u32::MAX,
+        jiff::ZonedDateTime::now().date(),
+        None,
+        true,
+    )
+    .1
 }
 
 /// Trace only the successful read requested by the shadow poller. Source
@@ -959,6 +967,7 @@ pub(crate) fn extract_traced(
         limit,
         crate::rooms::today_kst(),
         Some(&mut copy["rows"]),
+        false,
     )
     .0
 }
@@ -1016,6 +1025,7 @@ fn extract_with_row_times(
     limit: u32,
     today: Date,
     mut trace: Option<&mut serde_json::Value>,
+    for_files: bool,
 ) -> (ReadOutput, std::collections::HashMap<usize, FileContext>) {
     let transcript = dump.transcript.as_ref();
     let mut skipped_notices = 0;
@@ -1113,14 +1123,37 @@ fn extract_with_row_times(
         let explicit_time = time_label.map(|(_, text)| normalize_ws(text));
         let minutes = explicit_time.as_deref().and_then(minutes_of_day);
 
-        let named = statics.iter().copied().find(|text| {
-            !is_time_text(text)
-                && !crate::kakao::is_unread_count(text)
-                && !crate::kakao::is_ui_label(text)
-                && !is_date_like(text)
-                && !is_attachment_metadata(text)
-                && !(has_attachment && looks_like_filename(text))
-        });
+        // In a file snapshot the last non-label text can be a filename
+        // without an extension. Use its frame for side detection and keep
+        // it out of the sender chain. Published message IDs still depend
+        // on the original name and side rules.
+        let file_label = if for_files && has_attachment {
+            labels.iter().rposition(|(_, text)| {
+                !crate::files::is_row_noise(text)
+                    && !is_time_text(text)
+                    && !is_date_like(text)
+                    && !crate::kakao::is_ui_label(text)
+                    && *text != "•"
+                    && !text.contains("용량")
+            })
+        } else {
+            None
+        };
+        // A sender label and the filename can have identical text.
+        let named = statics
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != file_label)
+            .map(|(_, text)| *text)
+            .find(|text| {
+                !is_time_text(text)
+                    && !crate::kakao::is_unread_count(text)
+                    && !crate::kakao::is_ui_label(text)
+                    && !is_date_like(text)
+                    && !is_attachment_metadata(text)
+                    && !(has_attachment && looks_like_filename(text))
+                    && !(for_files && has_attachment && crate::files::is_row_noise(text))
+            });
         let standalone = body_item.is_none() && !has_attachment;
         let mut photos: Vec<&Frame> = row
             .items
@@ -1138,18 +1171,21 @@ fn extract_with_row_times(
         // A row without a text area (a file bubble) takes its side from the
         // bubble's own content, the filename else the largest photo: the
         // full-width row frame sits mid-transcript and reads as left.
-        let content_frame = row
-            .items
-            .iter()
-            .filter(|item| item.role == STATIC_TEXT)
-            .find(|item| filenames.first() == Some(&item.text().trim()))
-            .and_then(|item| item.frame.as_ref())
-            .or_else(|| {
-                photos
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
-            });
+        let content_frame = match file_label {
+            Some(index) => labels[index].0.frame.as_ref(),
+            None => row
+                .items
+                .iter()
+                .filter(|item| item.role == STATIC_TEXT)
+                .find(|item| filenames.first() == Some(&item.text().trim()))
+                .and_then(|item| item.frame.as_ref()),
+        }
+        .or_else(|| {
+            photos
+                .iter()
+                .copied()
+                .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        });
         let side = side_of(
             &row.items,
             body_frame.as_ref(),
@@ -2116,6 +2152,92 @@ mod tests {
         assert_eq!(captioned.image_count, 1);
         assert!(out.messages[1].has_image);
         assert!(!out.messages[2].has_image);
+    }
+
+    #[test]
+    fn extensionless_names_never_anchor_file_senders_or_change_messages() {
+        let attachment = |index, labels: &[&str], x| {
+            let mut row = labelled_row(index, labels);
+            // The full-width cell is left by the legacy rule, even when
+            // the actual file is on the right. A false name then leaks.
+            row.frame = Some(frame(0.0, 600.0));
+            row.items.last_mut().unwrap().frame = Some(frame(x, 120.0));
+            row.items.push(DumpItem {
+                role: STATIC_TEXT.into(),
+                value: Some("Size: 1KB".into()),
+                ..Default::default()
+            });
+            row
+        };
+        let mut first = labelled_row(0, &["Brook", "3:10 PM"]);
+        first.items.push(DumpItem {
+            role: TEXT_AREA.into(),
+            value: Some("Two files".into()),
+            frame: Some(frame(70.0, 120.0)),
+            ..Default::default()
+        });
+        let dump = ReadDump {
+            chat: "Garden".into(),
+            transcript: Some(frame(0.0, 600.0)),
+            rows: vec![
+                first,
+                attachment(1, &["Seed"], 70.0),
+                attachment(2, &["Soil"], 70.0),
+                attachment(3, &["notes.pdf"], 70.0),
+                attachment(4, &["Reed", "Leaves"], 70.0),
+                attachment(5, &["Mine"], 460.0),
+                attachment(6, &["after.pdf"], 70.0),
+                attachment(7, &["Ivy", "3:15 PM", "Roots"], 70.0),
+                attachment(8, &["3:05 PM", "Older"], 70.0),
+            ],
+            ..Default::default()
+        };
+        // Pin the existing message hash inputs, even where a filename was
+        // historically emitted as an author. Only file metadata changes.
+        let output = extract_at(&dump, 30, today());
+        assert_eq!(
+            plain(&output),
+            [
+                ("Brook", "Two files", "3:10 PM", None),
+                ("Seed", "", "3:10 PM", None),
+                ("Soil", "", "3:10 PM", None),
+                ("Soil", "notes.pdf", "3:10 PM", None),
+                ("Reed", "", "3:10 PM", None),
+                ("Mine", "", "3:10 PM", None),
+                ("Mine", "after.pdf", "3:10 PM", None),
+                ("Ivy", "", "3:15 PM", None),
+                ("Older", "", "3:05 PM", None),
+            ]
+        );
+        let id = |row: usize| {
+            let raw = &output.messages[row];
+            let time = crate::kakao::identity_time_key(raw, None);
+            crate::kakao::identity_hash(&dump.chat, raw, time, 1)
+        };
+        assert_eq!(
+            id(1),
+            "e0fc4917c04016d9c8ccf669b03bedf445402d17ba5840c0fa1ac67081c39d8a"
+        );
+        assert_eq!(
+            id(3),
+            "d161d7627d4d38a8b8fd26d4df3c8bf7f15930e127330a3ec1b28b90a6e4b7c0"
+        );
+        let context = file_row_context(&dump);
+        assert_eq!(
+            (1..=8)
+                .map(|index| context[&index].author.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Brook",
+                "Brook",
+                "Brook",
+                "Reed",
+                SELF_AUTHOR,
+                UNKNOWN_AUTHOR,
+                "Ivy",
+                UNKNOWN_AUTHOR
+            ]
+        );
     }
 
     #[test]

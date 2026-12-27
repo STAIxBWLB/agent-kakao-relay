@@ -183,12 +183,13 @@ fn is_sender_candidate(text: &str) -> bool {
         && !is_time(trimmed)
         && !crate::kakao::is_unread_count(trimmed)
         && !has_known_extension(trimmed)
+        && !is_expiry_text(trimmed)
 }
 
 /// Only the whole annotation counts. Both label words and date ranges can
 /// appear in a filename, including a filename with no extension.
 pub(crate) fn is_expiry_text(text: &str) -> bool {
-    parse_expiry(text).is_some()
+    expiry_parts(text).is_some()
 }
 
 /// True for a `Size: ...` / `크기: ...` label.
@@ -204,7 +205,7 @@ fn is_size_text(text: &str) -> bool {
 /// `·` bubble separator, empty, a clock time, an unread count shown on its
 /// own (it drains, so as a sender it would flip the capture key), an
 /// expiry label, or a size label.
-fn is_row_noise(text: &str) -> bool {
+pub(crate) fn is_row_noise(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.is_empty()
         || trimmed == "·"
@@ -246,10 +247,8 @@ pub fn parse_size(label: &str) -> Option<u64> {
     Some((number * multiplier).round() as u64)
 }
 
-/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
-/// and `~2026-08-26`: a four-digit first component means year-first,
-/// otherwise the US month/day/year order is assumed.
-pub fn parse_expiry(text: &str) -> Option<Date> {
+// Even an impossible calendar date is still a metadata label.
+fn expiry_parts(text: &str) -> Option<[&str; 3]> {
     let text = text.trim();
     let token = match text
         .strip_prefix("Expiry")
@@ -271,13 +270,16 @@ pub fn parse_expiry(text: &str) -> Option<Date> {
     {
         return None;
     }
-    let parts: Vec<&str> = token
-        .split(['/', '.', '-'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.len() != 3 {
-        return None;
-    }
+    let mut parts = token.split(['/', '.', '-']).filter(|part| !part.is_empty());
+    let date = [parts.next()?, parts.next()?, parts.next()?];
+    parts.next().is_none().then_some(date)
+}
+
+/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
+/// and `~2026-08-26`: a four-digit first component means year-first,
+/// otherwise the US month/day/year order is assumed.
+pub fn parse_expiry(text: &str) -> Option<Date> {
+    let parts = expiry_parts(text)?;
     let mut nums = [0i16; 3];
     for (slot, part) in nums.iter_mut().zip(parts) {
         *slot = part.parse().ok()?;
@@ -387,11 +389,8 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
             sender: last_sender.clone(),
             time_raw: nearest_time(&times, position).map(str::to_string),
             name: remaining[name_pos].trim().to_string(),
-            expiry: row
-                .texts
-                .iter()
-                .filter(|text| text.as_str() != remaining[name_pos])
-                .find_map(|text| parse_expiry(text)),
+            // Complete expiry labels were already excluded from the filename candidates.
+            expiry: row.texts.iter().find_map(|text| parse_expiry(text)),
             size_label,
             size_bytes,
         });
@@ -562,6 +561,32 @@ pub struct PressReply {
     pub confirmed: Option<bool>,
 }
 
+// A manifest write can survive the loss of the following files.json update.
+// Keep the proof separately, under the same writer lock as the append. The
+// local index contains no paths, room titles or raw file metadata.
+const RECEIPTS: &str = "file-receipts.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileReceipt {
+    captured_at: String,
+    identity: String,
+    request: String,
+}
+
+type Receipts = HashMap<String, Vec<FileReceipt>>;
+
+fn load_receipts(dir: &Path) -> Result<Receipts, String> {
+    match crate::atomic_file::open_regular(&dir.join(RECEIPTS)) {
+        Ok(file) => serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| {
+            format!("cannot read {RECEIPTS}: {err}. Restore the file before retrying capture.")
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Receipts::new()),
+        Err(err) => Err(format!(
+            "cannot open {RECEIPTS}: {err}. Restore read access before retrying capture."
+        )),
+    }
+}
+
 /// Per-room rolling ring of captured file keys, the file counterpart of
 /// `poller::DedupeStore`.
 #[derive(Debug, Default)]
@@ -569,6 +594,7 @@ pub struct FileRing {
     /// A failed state read must block writes and every Save button, and
     /// protect windows whose pending confirmations cannot be inspected.
     pub(crate) read_error: Option<String>,
+    receipts: Receipts,
     origins: HashMap<String, String>,
     /// room name -> keys, newest first.
     rings: HashMap<String, VecDeque<String>>,
@@ -650,11 +676,18 @@ impl FileRing {
     /// A missing or successfully backed-up corrupt snapshot starts fresh.
     /// Any other error leaves the ring unavailable for the entire cycle.
     pub fn load(state_dir: &Path) -> Self {
-        let empty = Self {
+        let mut empty = Self {
             seeded: true,
             state_dir: Some(state_dir.to_path_buf()),
             ..Self::default()
         };
+        match load_receipts(state_dir) {
+            Ok(receipts) => empty.receipts = receipts,
+            Err(error) => {
+                empty.read_error = Some(error);
+                return empty;
+            }
+        }
         let file = match crate::atomic_file::load_snapshot::<FileRingFile>(
             state_dir,
             "files.json",
@@ -695,6 +728,7 @@ impl FileRing {
         });
         let mut ring = Self {
             read_error: None,
+            receipts: empty.receipts,
             origins: file.origins,
             rings,
             stable,
@@ -707,15 +741,13 @@ impl FileRing {
             dropped: file.dropped,
             state_dir: Some(state_dir.to_path_buf()),
         };
-        // Upgrade path-only claims in place. Keep an inaccessible claim
-        // until its file is readable again, but forget missing/replaced files.
+        // Retain the previous identity as evidence for an older-mtime
+        // replacement. path_claimed excludes only the same occupant.
         ring.claimed_paths
             .retain(|path| match file_identity(Path::new(path)) {
                 Ok(identity) => {
-                    ring.claimed_files
-                        .entry(path.clone())
-                        .or_insert_with(|| identity.clone())
-                        == &identity
+                    ring.claimed_files.entry(path.clone()).or_insert(identity);
+                    true
                 }
                 Err(err) => err.kind() != std::io::ErrorKind::NotFound,
             });
@@ -1186,15 +1218,17 @@ impl FileRing {
 /// The local ring stores an opaque fingerprint only. No file identity
 /// fields are added to the synced manifest.
 fn file_identity(path: &Path) -> std::io::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = path.symlink_metadata()?;
+    Ok(identity_from_stat(&rustix::fs::lstat(path)?))
+}
+
+fn identity_from_stat(meta: &rustix::fs::Stat) -> String {
     let mut hash = Sha256::new();
-    hash.update(meta.dev().to_le_bytes());
-    hash.update(meta.ino().to_le_bytes());
-    hash.update(meta.len().to_le_bytes());
-    hash.update(meta.mtime().to_le_bytes());
-    hash.update(meta.mtime_nsec().to_le_bytes());
-    Ok(format!("{:x}", hash.finalize()))
+    // A remount can change st_dev without changing the file.
+    hash.update(meta.st_ino.to_le_bytes());
+    hash.update(meta.st_size.to_le_bytes());
+    hash.update(meta.st_mtime.to_le_bytes());
+    hash.update(meta.st_mtime_nsec.to_le_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 /// Readers must never quarantine a corrupt snapshot or inspect download
@@ -1428,7 +1462,7 @@ pub fn lock_manifest(sync_root: &Path) -> Result<fs::File, String> {
 /// mid-file; readers must skip any unparseable line. See README.md,
 /// "Manifest (`media/captured.jsonl`)" write guarantees.
 pub fn append_manifest(sync_root: &Path, entry: &Captured) -> Result<(), String> {
-    append_capture(sync_root, entry, false).map(|_| ())
+    append_capture(sync_root, entry, None).map(|_| ())
 }
 
 /// True only when this cycle added a line. Restoring a lost ring update
@@ -1436,70 +1470,131 @@ pub fn append_manifest(sync_root: &Path, entry: &Captured) -> Result<(), String>
 fn append_capture(
     sync_root: &Path,
     entry: &Captured,
-    check_existing: bool,
+    capture: Option<(&mut FileRing, &str)>,
 ) -> Result<bool, String> {
     let _lock = lock_manifest(sync_root)?;
     let path = sync_root.join("media").join("captured.jsonl");
-    // A crash can lose the ring update in either folder layout. Compare
-    // under the append lock, retaining path-based recovery for old lines.
-    if check_existing {
-        use std::io::BufRead;
-        match crate::atomic_file::open_regular(&path) {
-            Ok(file) => {
-                for line in std::io::BufReader::new(file).split(b'\n') {
-                    let line = line.map_err(|err| {
-                        format!("cannot check prior capture: {err}; check bus access")
-                    })?;
-                    let Ok(old) = serde_json::from_slice::<Captured>(&line) else {
-                        continue;
-                    };
-                    if old.schema != MANIFEST_SCHEMA {
-                        continue;
-                    }
-                    if old.saved_path == entry.saved_path
-                        && (old.chat == entry.chat
-                            || (!entry.room_slug.is_empty() && old.room_slug == entry.room_slug))
-                    {
-                        // New entries retain sub-second precision. Legacy entries
-                        // could have been written at any point in that second.
-                        if let (Some(when), Ok(modified)) = (
-                            state::parse_rfc3339(&old.captured_at)
-                                .and_then(|at| SystemTime::try_from(at).ok()),
-                            fs::metadata(&entry.saved_path).and_then(|m| m.modified()),
-                        ) {
-                            let precision = if old.captured_at.contains('.') {
-                                Duration::ZERO
-                            } else {
-                                Duration::from_secs(1)
-                            };
-                            if modified > when + precision {
-                                continue;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-            Err(err) => {
-                return Err(format!(
-                    "cannot check prior capture: {err}; check bus access"
-                ))
-            }
-        }
-    }
     let mut line = serde_json::to_string(entry)
         .map_err(|err| format!("cannot serialize manifest entry: {err}"))?;
     line.push('\n');
-    let mut file = fs::OpenOptions::new()
-        .mode(0o600)
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .map(|_| true)
-        .map_err(|err| format!("cannot append to {}: {err}", path.display()))
+    let write = || {
+        let mut file = fs::OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+        file.write_all(line.as_bytes())
+            .map_err(|err| format!("cannot append to {}: {err}", path.display()))
+    };
+    let Some((ring, key)) = capture else {
+        return write().map(|()| true);
+    };
+    let saved = Path::new(&entry.saved_path);
+    let identity = file_identity(saved).map_err(|err| {
+        format!("cannot identify downloaded file: {err}. Check the download and retry.")
+    })?;
+    let slot = format!("{:x}", Sha256::digest(entry.saved_path.as_bytes()));
+    let request = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let (last, reused) = latest_capture(&path, &entry.saved_path)?;
+    let receipts = ring.receipts.entry(slot).or_default();
+    // Keep the last committed receipt until its successor actually appears
+    // in the manifest. An interrupted append cannot authorize settlement.
+    receipts.retain(|r| {
+        last.as_ref()
+            .is_some_and(|old| old.captured_at == r.captured_at)
+    });
+    let mut added = true;
+    if let Some(old) = last {
+        let unclear = "cannot distinguish a replacement from a retry. Check the saved file and capture manifest before retrying.";
+        if let Some(receipt) = receipts.last() {
+            if receipt.identity == identity {
+                if receipt.request != request
+                    || (old.chat != entry.chat
+                        && (entry.room_slug.is_empty() || old.room_slug != entry.room_slug))
+                {
+                    return Err(unclear.into());
+                }
+                added = false;
+            }
+        } else {
+            // Legacy lines have no receipt. A known different claim or a
+            // file strictly newer than the old line proves a replacement.
+            let changed = ring
+                .claimed_files
+                .get(&entry.saved_path)
+                .is_some_and(|old| *old != identity);
+            let newer = state::parse_rfc3339(&old.captured_at)
+                .and_then(|at| SystemTime::try_from(at).ok())
+                .is_some_and(|when| {
+                    let precision = if old.captured_at.contains('.') {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    saved
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|mtime| mtime > when + precision)
+                });
+            // With several lines an old claim may refer to an earlier
+            // occupant. Without its receipt it cannot identify the last one.
+            if !newer && (!changed || reused) {
+                return Err(unclear.into());
+            }
+        }
+        if added && old.captured_at == entry.captured_at {
+            return Err(unclear.into());
+        }
+    }
+    if added {
+        receipts.push(FileReceipt {
+            captured_at: entry.captured_at.clone(),
+            identity: identity.clone(),
+            request,
+        });
+        if let Some(dir) = &ring.state_dir {
+            let bytes = serde_json::to_vec(&ring.receipts).map_err(|err| err.to_string())?;
+            crate::atomic_file::write_atomic_private(&dir.join(RECEIPTS), &bytes).map_err(
+                |err| {
+                    format!("cannot save {RECEIPTS}: {err}. Check state folder access and retry.")
+                },
+            )?;
+        }
+        write()?;
+    }
+    // Claim the identity checked for this append, even if the path has
+    // already been reused by the time the ring is persisted.
+    ring.claimed_paths.insert(entry.saved_path.clone());
+    ring.claimed_files
+        .insert(entry.saved_path.clone(), identity);
+    Ok(added)
+}
+
+fn latest_capture(path: &Path, saved_path: &str) -> Result<(Option<Captured>, bool), String> {
+    use std::io::BufRead;
+    let file = match crate::atomic_file::open_regular(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, false)),
+        Err(err) => {
+            return Err(format!(
+                "cannot check prior capture: {err}. Check bus access."
+            ))
+        }
+    };
+    let mut last = None;
+    let mut reused = false;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let line =
+            line.map_err(|err| format!("cannot check prior capture: {err}. Check bus access."))?;
+        if let Ok(old) = serde_json::from_slice::<Captured>(&line) {
+            if old.schema == MANIFEST_SCHEMA && old.saved_path == saved_path {
+                reused = last.is_some();
+                last = Some(old);
+            }
+        }
+    }
+    Ok((last, reused))
 }
 
 // ---------------------------------------------------------------------------
@@ -2347,7 +2442,7 @@ pub enum FileUiBackend {
 /// where `deploy/setup.sh` and the helper's `build.sh` put it), then the
 /// install directory.
 fn driver_dirs() -> Vec<PathBuf> {
-    std::env::current_exe()
+    crate::cli_path::relay_executable()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .into_iter()
@@ -3021,10 +3116,9 @@ pub fn capture_room(
                     // Record only once the manifest line is durably written:
                     // a key marked captured with no manifest line would be
                     // lost for good, since the ring never offers it again.
-                    match append_capture(sync_root, &entry, true) {
+                    match append_capture(sync_root, &entry, Some((ring, &key))) {
                         Ok(added) => {
                             ring.settle(room, &key, stable.as_deref());
-                            ring.claim_path(&saved);
                             report.captured += u32::from(added);
                             if let Err(err) = ring.persist() {
                                 report
@@ -3203,6 +3297,8 @@ fn reconcile_room(
             for dir in std::iter::once(downloads.root).chain(folder.as_deref()) {
                 let scope = (dir != downloads.root).then_some(entry.slug.as_str());
                 let best = |name: &str, size, modified| {
+                    // A changed identity proves path reuse. A file modified
+                    // before this Save could still belong to another message.
                     modified >= cutoff
                         && pending_owner(ring, scope, name, size, modified)
                             == Some((room, entry.key.as_str()))
@@ -3265,10 +3361,9 @@ fn reconcile_room(
             };
             // Same order as capture_room: the manifest line first, the ring
             // only once it is durably written.
-            match append_capture(sync_root, &captured, true) {
+            match append_capture(sync_root, &captured, Some((ring, &entry.key))) {
                 Ok(added) => {
                     ring.settle(room, &entry.key, None);
-                    ring.claim_path(&saved);
                     report.promoted += u32::from(added);
                     if let Err(err) = ring.persist() {
                         report
@@ -3348,6 +3443,8 @@ pub(crate) mod tests {
         let root = tmp.path().to_path_buf();
         let manifest = root.join("media/captured.jsonl");
         let lock = lock_manifest(&root).unwrap();
+        let saved = root.join("a.png");
+        fs::write(&saved, [0; 1024]).unwrap();
         let entry = Captured {
             schema: MANIFEST_SCHEMA.to_string(),
             chat: "room".into(),
@@ -3358,14 +3455,17 @@ pub(crate) mod tests {
             size_bytes: Some(1024),
             expiry: None,
             time_raw: None,
-            saved_path: "/x/a.png".into(),
-            captured_at: "2026-10-03 10:00:00".into(),
+            saved_path: saved.display().to_string(),
+            captured_at: capture_time(),
             adopted: false,
             message_id: None,
         };
         let writer = std::thread::spawn({
             let root = root.clone();
-            move || append_manifest(&root, &entry)
+            move || {
+                let mut ring = FileRing::load(&root);
+                append_capture(&root, &entry, Some((&mut ring, "key")))
+            }
         });
         std::thread::sleep(Duration::from_millis(150));
         assert!(!writer.is_finished(), "append must wait for the lock");
@@ -3376,7 +3476,8 @@ pub(crate) mod tests {
         assert_eq!(line.lines().count(), 1);
         let mut renamed: Captured = serde_json::from_str(&line).unwrap();
         renamed.chat = "Renamed".into();
-        assert!(!append_capture(&root, &renamed, true).unwrap());
+        let mut ring = FileRing::load(&root);
+        assert!(!append_capture(&root, &renamed, Some((&mut ring, "key"))).unwrap());
         assert_eq!(fs::read_to_string(&manifest).unwrap(), line);
     }
 
@@ -3604,6 +3705,68 @@ pub(crate) mod tests {
             row(2, true, &["second.pdf"]),
         ]);
         assert_eq!(older[1].sender, None);
+    }
+
+    #[test]
+    fn an_extensionless_filename_can_equal_a_separate_sender_label() {
+        let save = |index: usize, texts: &[&str]| {
+            let mut items: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    serde_json::json!({
+                        "role": "AXStaticText", "value": text,
+                        "frame": {"x": 70, "y": 120, "w": 140, "h": 32}
+                    })
+                })
+                .collect();
+            items.push(serde_json::json!({"role": "AXButton", "title": "Save"}));
+            serde_json::json!({
+                "index": index, "message_index": index, "has_save": true,
+                "transcript": {"x": 0, "y": 0, "w": 600, "h": 700},
+                "texts": texts, "items": items
+            })
+            .to_string()
+        };
+        let raw = [
+            save(0, &["Brook", "first.pdf"]),
+            save(1, &["Reed", "Reed"]),
+            save(2, &["Sprout"]),
+        ]
+        .join("\n");
+        let files = parse_rows(&parse_helper_rows(&raw, &mut BTreeSet::new()));
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].sender.as_deref(), Some("Brook"));
+        assert_eq!(files[1].name, "Reed");
+        assert_eq!(files[1].sender.as_deref(), Some("Reed"));
+        assert_eq!(files[2].name, "Sprout");
+        assert_eq!(files[2].sender.as_deref(), Some("Reed"));
+    }
+
+    #[test]
+    fn parse_rows_excludes_invalid_expiry_labels_from_names_and_senders() {
+        for label in ["Expiry : ~13/40/2026", "만료 : ~2026.2.30", "~2032.06.31"] {
+            let files = parse_rows(&[
+                row(0, true, &[label, "Size: 1KB"]),
+                row(1, true, &["Orchard", "notes", label, "Size: 1KB"]),
+                row(2, true, &[label, "draft.pdf"]),
+                row(3, false, &[label, "previous.pdf"]),
+                row(4, true, &["next.pdf"]),
+            ]);
+            assert_eq!(files.len(), 3);
+            assert_eq!(files[0].name, "notes");
+            assert_eq!(files[0].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[1].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[2].sender, None);
+            assert!(files.iter().all(|file| file.expiry.is_none()));
+        }
+        for name in [
+            "Expiry notes",
+            "만료 예정",
+            "~2032.06.31 draft",
+            "~2032.06.31.pdf",
+        ] {
+            assert!(!is_expiry_text(name));
+        }
     }
 
     #[test]
@@ -4177,9 +4340,14 @@ pub(crate) mod tests {
                 fs::hard_link(&target, &source).unwrap();
             }
             let ui = FakeUi::new(root.path(), vec![row(0, true, &[name, "Size: 1KB"])]);
-            // The second invocation loses just the ring update after append.
+            // Lose only the ring update after the append, preserving the
+            // private receipt just as a restart after the append would.
+            let state = TempDir::new().unwrap();
             for expected in [1, 0] {
-                let mut ring = FileRing::default();
+                if expected == 0 {
+                    fs::remove_file(state.path().join("files.json")).unwrap();
+                }
+                let mut ring = FileRing::load(state.path());
                 let report = capture_room(
                     &ui,
                     &mut ring,
@@ -6538,6 +6706,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_claim_survives_a_changed_device_number() {
+        let state = TempDir::new().unwrap();
+        let path = state.path().join("orchard.pdf");
+        fs::write(&path, b"fixture").unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.claim_path(&path);
+        // Simulate the previous mount without changing the actual filesystem.
+        let mut previous = rustix::fs::lstat(&path).unwrap();
+        previous.st_dev = previous.st_dev.wrapping_add(1);
+        ring.claimed_files
+            .insert(path.display().to_string(), identity_from_stat(&previous));
+        ring.persist().unwrap();
+
+        let loaded = FileRing::load(state.path());
+        assert!(loaded.path_claimed(&path));
+        assert!(loaded.claimed_paths_seed().contains(&path));
+        fs::write(&path, b"larger replacement").unwrap();
+        assert!(!loaded.path_claimed(&path));
+    }
+
+    #[test]
     fn moving_a_claimed_file_allows_a_late_replacement_but_never_an_unchanged_file() {
         let downloads = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
@@ -6595,6 +6784,174 @@ pub(crate) mod tests {
         let report = reconcile_pending(&mut ring, dir.path(), sync.path(), today());
         assert_eq!(report.promoted, 1, "{:?}", report.errors);
         assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    fn older_replacement(path: &Path) {
+        fs::rename(path, path.with_extension("moved")).unwrap();
+        fs::write(path, [1; 1024]).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    #[test]
+    fn adoption_records_a_replacement_with_an_older_mtime() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        fs::write(&path, [0; 1024]).unwrap();
+        let adopt = |sender: &str| {
+            let ui = FakeUi::new(
+                downloads.path(),
+                vec![row(0, true, &[sender, "garden.pdf", "Size: 1KB"])],
+            );
+            let report = capture_room(
+                &ui,
+                &mut FileRing::load(state.path()),
+                &files_config(downloads.path()),
+                "Garden",
+                "garden",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(!ui.calls().iter().any(|call| call.starts_with("save:")));
+            assert_eq!(report.captured, 1, "{:?}", report.errors);
+        };
+        adopt("Brook");
+        older_replacement(&path);
+        adopt("Reed");
+        let lines = manifest_values(sync.path());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["sender"], "Reed");
+        assert_eq!(lines[1]["adopted"], true);
+    }
+
+    #[test]
+    fn reconcile_records_an_older_replacement_once_even_after_losing_the_ring_update() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        fs::write(&path, [0; 1024]).unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.add_pending(
+            "Garden",
+            pending_entry("first", "garden.pdf", 1024, &pressed),
+        );
+        assert_eq!(run(&mut ring).promoted, 1);
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+        let snapshot = state.path().join("files.json");
+        let before = fs::read(&snapshot).unwrap();
+        older_replacement(&path);
+        let report = run(&mut FileRing::load(state.path()));
+        assert_eq!(report.promoted, 1, "{:?}", report.errors);
+        let lines = manifest_lines(sync.path());
+        assert_eq!(lines.len(), 2);
+        let receipts = state.path().join(RECEIPTS);
+        assert!(!sync.path().join(RECEIPTS).exists());
+        assert!(!fs::read_to_string(&receipts)
+            .unwrap()
+            .contains("garden.pdf"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(receipts.metadata().unwrap().permissions().mode() & 0o077, 0);
+
+        // The append survived but the ring still claims the first occupant.
+        fs::write(&snapshot, &before).unwrap();
+        let mut restarted = FileRing::load(state.path());
+        let retry = run(&mut restarted);
+        assert_eq!((retry.promoted, retry.still_pending), (0, 0));
+        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
+        assert!(restarted.pending_for("Garden").is_empty());
+        assert!(restarted.path_claimed(&path));
+        assert_eq!(manifest_lines(sync.path()), lines);
+
+        // With both the new claim and its receipt gone, the first claim
+        // alone cannot prove which file the second line recorded.
+        fs::write(&snapshot, before).unwrap();
+        fs::remove_file(receipts).unwrap();
+        let uncertain = run(&mut FileRing::load(state.path()));
+        assert_eq!((uncertain.promoted, uncertain.still_pending), (0, 1));
+        assert!(!uncertain.errors.is_empty());
+        assert_eq!(manifest_lines(sync.path()), lines);
+    }
+
+    #[test]
+    fn a_failed_receipt_write_leaves_no_line_and_retries_without_a_press() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let mut ring = FileRing::load(state.path());
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+        let saved = downloads.path().join("garden.pdf");
+        fs::write(&saved, [0; 1024]).unwrap();
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        let receipts = state.path().join(RECEIPTS);
+        fs::create_dir(&receipts).unwrap();
+        let blocked = run(&mut ring);
+        assert_eq!((blocked.promoted, blocked.still_pending), (0, 1));
+        assert!(blocked.errors.iter().any(|err| err.contains(RECEIPTS)));
+        assert!(manifest_lines(sync.path()).is_empty());
+        assert!(!ring.path_claimed(&saved));
+        assert!(FileRing::load(state.path()).read_error.is_some());
+
+        fs::remove_dir(&receipts).unwrap();
+        assert_eq!(run(&mut FileRing::load(state.path())).promoted, 1);
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
+        fs::write(&receipts, "{").unwrap();
+        assert!(FileRing::load(state.path()).read_error.is_some());
+        assert_eq!(fs::read(&receipts).unwrap(), b"{");
+    }
+
+    #[test]
+    fn ambiguous_manifest_match_keeps_the_request_open() {
+        let downloads = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().minutes(2)));
+        fs::write(&path, [0; 1024]).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let line = serde_json::json!({
+            "schema": MANIFEST_SCHEMA, "chat": "Garden", "room_slug": "bang",
+            "name": "garden.pdf", "size_label": "1KB", "saved_path": path,
+            "captured_at": capture_time(),
+        });
+        append_manifest(sync.path(), &serde_json::from_value(line).unwrap()).unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.add_pending(
+            "Garden",
+            pending_entry("unknown", "garden.pdf", 1024, &pressed),
+        );
+        let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
+        assert_eq!((report.promoted, report.still_pending), (0, 1));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("cannot distinguish")));
+        assert_eq!(ring.pending_for("Garden").len(), 1);
+        assert!(!ring.path_claimed(&path));
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
     }
 
     #[test]
@@ -6720,11 +7077,12 @@ pub(crate) mod tests {
         let sync = TempDir::new().unwrap();
         let state_dir = TempDir::new().unwrap();
         let mut ring = FileRing::load(state_dir.path());
-        let now = now_kst_string();
+        // Keep the press clear of the filesystem's mtime rounding boundary.
+        let pressed = state::fmt_kst(&(state::now_kst() - jiff::Span::new().seconds(2)));
         // The pending entry's name is NFC, as read from the accessibility
         // tree; the file KakaoTalk actually wrote to disk is NFD, as macOS
         // stores Korean filenames.
-        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
+        ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &pressed));
         let nfd_name: String = "보고서.hwp".nfd().collect();
         fs::write(downloads.path().join(&nfd_name), vec![b'x'; 1024]).unwrap();
 
@@ -6932,6 +7290,45 @@ pub(crate) mod tests {
         fs::write(&suffix, [1; 1024]).unwrap();
         assert_eq!(run(&mut ring).promoted, 1);
         assert!(ring.path_claimed(&suffix) && !ring.path_claimed(&exact));
+    }
+
+    #[test]
+    fn a_replacement_at_a_claimed_path_must_reach_the_pending_press_time() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        fs::write(&path, [0; 1024]).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        ring.claim_path(&path);
+        assert!(ring.path_claimed(&path));
+        let pressed = now_kst_string();
+        let cutoff = SystemTime::try_from(state::parse_rfc3339(&pressed).unwrap()).unwrap();
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+
+        older_replacement(&path);
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(cutoff - Duration::from_secs(1)).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        let before = run(&mut ring);
+        assert_eq!((before.promoted, before.still_pending), (0, 1));
+        assert_eq!(ring.pending_for("Garden")[0].key, "next");
+        assert!(!ring.path_claimed(&path));
+        assert!(manifest_lines(sync.path()).is_empty());
+
+        file.set_modified(cutoff).unwrap();
+        let at_press = run(&mut ring);
+        assert_eq!((at_press.promoted, at_press.still_pending), (1, 0));
+        assert!(ring.pending_for("Garden").is_empty());
+        assert!(ring.path_claimed(&path));
+        assert_eq!(run(&mut FileRing::load(state_dir.path())).promoted, 0);
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
     }
 
     #[test]

@@ -580,6 +580,17 @@ function roomPage() {
   return { page, get };
 }
 
+test('the setup guide shows a collection block until status clears it', async () => {
+  const { page, get } = roomPage();
+  const status = { kakao: { ready: true, block: 'collection blocked' }, sync_root_writable: true };
+  page.api = async () => status;
+  await page.refreshStatus();
+  assert.equal(get('guide-status').textContent, '수집 차단 / Blocked');
+  status.kakao.block = null;
+  await page.refreshStatus();
+  assert.equal(get('guide-status').textContent, '실행 중 / Running');
+});
+
 test('a room-list read recovers without clearing a scan failure', async () => {
   const { page, get } = roomPage();
   const feedback = () => get('scan-error').textContent + get('rooms-updated').textContent;

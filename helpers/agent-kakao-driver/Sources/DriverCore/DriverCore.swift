@@ -942,6 +942,40 @@ public func readiness(_ windows: [WindowSummary]) -> Readiness {
     return Readiness(chatUI: false, loggedIn: isLoginForm(main) ? false : nil, locked: nil)
 }
 
+/// An unreadable child can hide a sheet even after all tabs were found.
+public func probeWindow(
+    _ window: WindowSummary, children: [(role: String, identifier: String?)?]?
+) -> WindowSummary? {
+    guard let children else { return nil }
+    var summary = window
+    for child in children {
+        guard let child, !child.role.isEmpty else { return nil }
+        if child.role == "AXSheet" { summary.hasSheet = true }
+        if child.role == "AXButton", let id = child.identifier { summary.buttons.append(id) }
+    }
+    return summary
+}
+
+/// Only an observed empty list and a confirmed background app justify
+/// requesting a second check. A failed read supplies neither fact.
+public func probeNeedsActivation(_ windows: [WindowSummary?]?, frontmost: Bool?) -> Bool {
+    windows?.isEmpty == true && frontmost == false
+}
+
+/// A probe can release queued sends. A partial window list cannot
+/// establish that the chat UI is unobstructed, even with a readable main window.
+public func probeReady(_ windows: [WindowSummary?]?) -> Bool {
+    guard let windows else { return false }
+    var readable: [WindowSummary] = []
+    for window in windows {
+        guard let window, window.role == "AXWindow", let subrole = window.subrole,
+            !subrole.isEmpty, !window.hasSheet
+        else { return false }
+        readable.append(window)
+    }
+    return readiness(readable).chatUI == true
+}
+
 /// One AX element in a saved snapshot.
 public struct SnapshotNode: Equatable {
     public var role: String
