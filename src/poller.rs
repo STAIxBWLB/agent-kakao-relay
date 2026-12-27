@@ -1939,6 +1939,11 @@ fn load_config(
     match Config::load(path) {
         Ok(config) => {
             *backoff = BlockBackoff::default();
+            // A fresh snapshot resolves a failed under-lock config recheck
+            // even if the next collection is hours away.
+            if runtime.collection_error.as_deref() == Some(crate::config::CONFIG_CHANGED) {
+                runtime.collection_error = None;
+            }
             if config_blocked(runtime) {
                 match runtime.block_under_config.take() {
                     Some(earlier) => note_block(state_dir, runtime, &earlier),
@@ -5592,14 +5597,25 @@ esac
                 let rt = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
                 let report = run_cycle(&snapshot, &client, dir, &rt, cycle);
                 assert!(report.collection_blocked && report.rooms.is_empty());
-                let rt = rt.read().unwrap();
-                let why = rt.collection_error.as_deref().unwrap();
+                let mut rt = rt.write().unwrap();
+                let mut backoff = BlockBackoff::default();
+                let why = rt.collection_error.clone().unwrap();
                 if pending {
                     assert_eq!(why, crate::room_rename::BLOCK);
-                    assert_eq!(rt.block_logged.as_deref(), Some(why));
+                    assert_eq!(rt.block_logged.as_deref(), Some(why.as_str()));
                 } else {
                     assert!(why.contains("Config changed"));
+                    std::fs::write(&path, "chats: [").unwrap();
+                    assert!(load_config(&path, &mut backoff, dir, &mut rt).is_err());
+                    assert_eq!(rt.collection_error.as_deref(), Some(why.as_str()));
+                    renamed.save(&path).unwrap();
                 }
+                let loaded = load_config(&path, &mut backoff, dir, &mut rt).unwrap();
+                assert_eq!(loaded.chats[0].name, "Current");
+                assert_eq!(
+                    rt.collection_error.as_deref(),
+                    pending.then_some(crate::room_rename::BLOCK)
+                );
                 assert!(driver_args(&driver).is_empty());
                 assert!(!dir.join("dedupe.json").exists());
             }
