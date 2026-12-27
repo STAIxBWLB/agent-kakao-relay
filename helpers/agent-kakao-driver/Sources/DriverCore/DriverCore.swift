@@ -1158,6 +1158,10 @@ public func singlePhotoIndex(_ items: [RowItem]) -> Int? {
     return indices.count == 1 ? indices.first : nil
 }
 
+public enum PhotoPress: Equatable {
+    case notPressed, failed, succeeded
+}
+
 public enum PhotoMenuResult: Equatable {
     case downloaded, refused, uncertain, stuck
 }
@@ -1166,13 +1170,17 @@ public enum PhotoMenuResult: Equatable {
 /// Destructive siblings are never selected by position or partial title.
 public func usePhotoMenu(
     show: () -> Bool, items: () -> [(title: String, enabled: Bool)]?,
-    press: (Int) -> Bool, closeAndVerify: () -> Bool
+    press: (Int) -> PhotoPress, closeAndVerify: () -> Bool
 ) -> PhotoMenuResult {
     var result = PhotoMenuResult.refused
     if show(), let entries = items() {
         let matches = entries.indices.filter { entries[$0].title == "Download" }
         if matches.count == 1, let index = matches.first, entries[index].enabled {
-            result = press(index) ? .downloaded : .uncertain
+            switch press(index) {
+            case .notPressed: result = .refused
+            case .failed: result = .uncertain
+            case .succeeded: result = .downloaded
+            }
         }
     }
     return closeAndVerify() ? result : .stuck

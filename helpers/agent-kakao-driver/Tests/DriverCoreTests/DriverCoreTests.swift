@@ -1382,7 +1382,7 @@ let longHash = sha256Hex(longPreview)
         var presses = 0
         let result = usePhotoMenu(
             show: { open = true; return true }, items: { menu },
-            press: { _ in presses += 1; return true },
+            press: { _ in presses += 1; return .succeeded },
             closeAndVerify: { open = false; return true })
         #expect(result == .refused)
         #expect(!open)
@@ -1392,7 +1392,7 @@ let longHash = sha256Hex(longPreview)
 
 @Test func photoMenuPressAndClosureFailuresNeverTriggerAnotherPress() {
     for showOK in [true, false] {
-        for pressOK in [true, false] {
+        for action in [PhotoPress.notPressed, .failed, .succeeded] {
             for closureConfirmed in [true, false] {
                 var open = false
                 var attempts: [Int] = []
@@ -1400,14 +1400,17 @@ let longHash = sha256Hex(longPreview)
                 let result = usePhotoMenu(
                     show: { open = true; return showOK },
                     items: { [("Delete", true), ("Download", true), ("Forward", true)] },
-                    press: { index in attempts.append(index); return pressOK },
+                    press: { index in
+                        if action != .notPressed { attempts.append(index) }
+                        return action
+                    },
                     closeAndVerify: { cleanups += 1; open = false; return closureConfirmed })
                 #expect(!open)
                 #expect(cleanups == 1)
-                #expect(attempts == (showOK ? [1] : []))
+                #expect(attempts == (showOK && action != .notPressed ? [1] : []))
                 if !closureConfirmed { #expect(result == .stuck) }
-                else if !showOK { #expect(result == .refused) }
-                else if !pressOK { #expect(result == .uncertain) }
+                else if !showOK || action == .notPressed { #expect(result == .refused) }
+                else if action == .failed { #expect(result == .uncertain) }
                 else { #expect(result == .downloaded) }
             }
         }

@@ -391,9 +391,15 @@ fn run_queue(
 // The scheduler's snapshot lock is process-local. Another relay can
 // publish a rename journal while a queue pass is still running.
 pub(crate) fn dispatch_held(state_dir: &Path) -> bool {
-    state::is_paused(state_dir)
-        || crate::room_rename::pending(state_dir)
-        || crate::files::photos::pending(state_dir)
+    dispatch_hold_reason(state_dir).is_some()
+}
+
+fn dispatch_hold_reason(state_dir: &Path) -> Option<&'static str> {
+    crate::files::photo_review(state_dir).or_else(|| {
+        (state::is_paused(state_dir) || crate::room_rename::pending(state_dir)).then_some(
+            "Queue paused or room rename pending. Resume or finish the rename to continue.",
+        )
+    })
 }
 
 fn run_queue_with_current_config(
@@ -952,10 +958,8 @@ fn send_one(
         );
     }
 
-    if dispatch_held(state_dir) {
-        return QueueOutcome::Deferred(
-            "Queue paused or room rename pending. Resume or finish the rename to continue.".into(),
-        );
+    if let Some(reason) = dispatch_hold_reason(state_dir) {
+        return QueueOutcome::Deferred(reason.into());
     }
     // Never retried: the in-flight marker goes down before the
     // driver runs, so a relay that stops mid-send settles it on its next
@@ -1248,6 +1252,31 @@ mod tests {
             assert!(matches!(collision, QueueOutcome::Failed(why) if why.contains("ambiguous")));
             assert_eq!(sender.texts.lock().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_photo_review_holds_the_request_and_names_the_journal() {
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let path = fx.write_pending("held", &valid_request("held", "Lantern Society"));
+        fs::create_dir_all(&fx.state_dir).unwrap();
+        fs::write(fx.state_dir.join("photo-pending.json"), b"{").unwrap();
+        let result = process_one(
+            &fx.config,
+            &fx.sync_root,
+            &path,
+            &fresh_chats(),
+            &sender,
+            &fx.state_dir,
+            future_now(),
+        );
+        assert!(
+            matches!(result, QueueOutcome::Deferred(ref reason)
+            if reason.contains("state/photo-pending.json") && reason.contains("review")),
+            "{result:?}"
+        );
+        assert!(sender.texts.lock().unwrap().is_empty());
+        assert!(path.exists() && fx.done("held").is_none());
     }
 
     #[test]

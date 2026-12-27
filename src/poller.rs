@@ -1085,6 +1085,8 @@ fn poll_once_with_guard(
                 let mut files_collected: Option<bool> = None;
                 let mut files_news = 0;
                 let mut photo_started = None;
+                let mut photo_presses = 0;
+                let mut photo_skips = std::collections::BTreeMap::<String, u32>::new();
                 let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
                     // Stop new writes after a failure, but keep checking earlier
@@ -1182,16 +1184,20 @@ fn poll_once_with_guard(
                                             .date
                                             .as_deref()
                                             .is_none_or(|date| date == read_day.to_string())
-                                        && dialog_left_open.is_none()
-                                        && count.files < config.files.per_cycle_limit
-                                        && !(honor_pause && state::is_paused(state_dir))
                                     {
+                                        use files::photos::{CaptureError::*, PhotoWait};
                                         let started = *photo_started
                                             .get_or_insert_with(std::time::Instant::now);
-                                        if room_budget
-                                            .is_none_or(|budget| started.elapsed() < budget)
-                                        {
-                                            match files::photos::capture(
+                                        let deadline = room_budget
+                                            .and_then(|budget| started.checked_add(budget));
+                                        let result = if dialog_left_open.is_some() {
+                                            Err(Skipped("unresolved input".into()))
+                                        } else if photo_presses >= config.files.per_cycle_limit {
+                                            Err(Skipped("files.per_cycle_limit reached".into()))
+                                        } else if honor_pause && state::is_paused(state_dir) {
+                                            Err(Skipped("collection paused".into()))
+                                        } else {
+                                            files::photos::capture(
                                                 config,
                                                 state_dir,
                                                 client.driver(),
@@ -1199,35 +1205,26 @@ fn poll_once_with_guard(
                                                 raw,
                                                 &envelope.message,
                                                 output.photo_sha256.as_deref(),
-                                            ) {
-                                                Ok(true) => {
-                                                    count.files += 1;
-                                                    report.files_captured += 1;
-                                                }
-                                                Ok(false) => {}
-                                                Err(error) => {
-                                                    count.files_failed += 1;
-                                                    report.files_failed += 1;
-                                                    match error {
-                                                        files::photos::CaptureError::Skipped(
-                                                            reason,
-                                                        ) => {
-                                                            let note = format!(
-                                                                "photo skipped in {}: {reason}",
-                                                                chat.name
-                                                            );
-                                                            state::log_line(state_dir, &note);
-                                                            runtime.push_error(note);
-                                                        }
-                                                        files::photos::CaptureError::Uncertain(
-                                                            reason,
-                                                        ) => {
-                                                            dialog_left_open = Some(format!(
-                                                                "photo download: {reason}"
-                                                            ));
-                                                        }
-                                                    }
-                                                }
+                                                PhotoWait::new(deadline),
+                                            )
+                                        };
+                                        if matches!(result, Ok(true) | Err(Rejected(_))) {
+                                            photo_presses += 1;
+                                        }
+                                        match result {
+                                            Ok(true) => {
+                                                count.files += 1;
+                                                report.files_captured += 1;
+                                            }
+                                            Ok(false) => {}
+                                            Err(Skipped(reason) | Rejected(reason)) => {
+                                                *photo_skips.entry(reason).or_default() += 1;
+                                            }
+                                            Err(Uncertain(reason)) => {
+                                                count.files_failed += 1;
+                                                report.files_failed += 1;
+                                                dialog_left_open =
+                                                    Some(format!("photo download: {reason}"));
                                             }
                                         }
                                     }
@@ -1265,10 +1262,22 @@ fn poll_once_with_guard(
                         filed,
                     );
                 }
+                for (reason, skipped) in photo_skips {
+                    count.files_failed += skipped;
+                    report.files_failed += skipped;
+                    let unit = if skipped == 1 { "photo" } else { "photos" };
+                    let note =
+                        format!("{slug}: {skipped} {unit} skipped ({reason}). No automatic retry.");
+                    state::log_line(state_dir, &note);
+                    runtime.push_error(note);
+                }
                 if let Some(sent_at) = newest_sent_at {
                     dedupe.observe_high_water(&chat.name, &sent_at);
                 }
                 if let Some(reason) = &dialog_left_open {
+                    if let Some(started) = photo_started {
+                        count.files_pass_ms = started.elapsed().as_millis() as u64;
+                    }
                     state::log_line(
                         state_dir,
                         &format!(
@@ -1281,7 +1290,7 @@ fn poll_once_with_guard(
                     let pass_started = photo_started.unwrap_or_else(std::time::Instant::now);
                     let mut remaining = config.files.clone();
                     remaining.per_cycle_limit =
-                        remaining.per_cycle_limit.saturating_sub(count.files);
+                        remaining.per_cycle_limit.saturating_sub(photo_presses);
                     let mut file_report = files::capture_room(
                         file_ui.as_ref(),
                         &mut file_ring,
@@ -1292,7 +1301,7 @@ fn poll_once_with_guard(
                         today,
                         &file_messages,
                         &|| honor_pause && state::is_paused(state_dir),
-                        room_budget.map(|budget| pass_started + budget),
+                        room_budget.and_then(|budget| pass_started.checked_add(budget)),
                     );
                     count.files_pass_ms = pass_started.elapsed().as_millis() as u64;
                     count.files += file_report.captured;
@@ -7007,6 +7016,83 @@ esac
             }
         }
         dump.to_string()
+    }
+
+    #[test]
+    fn photo_skips_are_counted_once_per_room_and_not_retried() {
+        for reason in [
+            "per_cycle_limit",
+            "room time budget",
+            "unresolved input",
+            "paused",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, _) = dialog_rig(dir, &[BUDDY]);
+            config.files.photos_enabled = true;
+            config.chats[0].photos_allowed = true;
+            match reason {
+                "per_cycle_limit" => config.files.per_cycle_limit = 0,
+                "room time budget" => config.files.room_time_budget_secs = 1,
+                _ => (),
+            }
+            let driver = client.driver();
+            let mut dump: serde_json::Value = serde_json::from_str(&photo_dump(&read_dump(
+                BUDDY,
+                &[
+                    ("Synthetic", "photo", "09:00", None),
+                    ("Synthetic", "photo", "09:01", None),
+                    ("Synthetic", "photo", "09:02", None),
+                ],
+            )))
+            .unwrap();
+            dump["photo_sha256"] = "a".repeat(64).into();
+            std::fs::write(
+                format!("{}.read.{BUDDY}", driver.display()),
+                dump.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                driver.with_extension("photo"),
+                r#"{"error":"[PHOTO_UNKNOWN] check the menu"}"#,
+            )
+            .unwrap();
+            let mut rt = RuntimeInfo::default();
+            let mut calls = 0;
+            let report = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| {
+                calls += 1;
+                if reason == "paused" && calls == 2 {
+                    state::set_paused(dir, true).unwrap();
+                }
+                Ok(false)
+            });
+            let uncertain = reason == "unresolved input";
+            assert_eq!(report.new_messages, 3, "{reason}");
+            let notes: Vec<_> = rt
+                .errors
+                .iter()
+                .filter(|e| e.contains("photos skipped") && e.contains(reason))
+                .collect();
+            assert_eq!(notes.len(), 1, "{reason}: {:?}", rt.errors);
+            assert!(notes[0].contains(if uncertain { "2 photos" } else { "3 photos" }));
+            assert!(!notes[0].contains("Synthetic"));
+            assert_eq!(report.collection_blocked, uncertain);
+            if uncertain {
+                std::fs::remove_file(dir.join("photo-pending.json")).unwrap();
+            }
+            state::set_paused(dir, false).unwrap();
+            config.files.per_cycle_limit = 10;
+            config.files.room_time_budget_secs = 120;
+            let second = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| Ok(false));
+            assert_eq!(second.new_messages, 0);
+            assert_eq!(
+                driver_args(driver)
+                    .iter()
+                    .filter(|a| a.starts_with("download-photo "))
+                    .count(),
+                usize::from(uncertain)
+            );
+        }
     }
 
     #[test]

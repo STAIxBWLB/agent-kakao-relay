@@ -221,7 +221,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
@@ -291,7 +291,9 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 Reading an enabled room records photo placeholders. The relay ignores `media.cache_dirs`. Experimental single-photo downloads require both `files.photos_enabled: true` and `photos_allowed: true` on the room in addition to the ordinary file settings below. Both photo settings default to false. Restart after editing the configuration. Use a private download folder with no competing writers. A single unrelated arrival can look like the requested download.
 
-Only new photo-only messages are eligible. The relay links the saved image to its exact message ID in the file manifest. Videos, oversized items and ambiguous downloads stay in the folder for review. An uncertain result stops collection. Check the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for the limits. The native menu and warning behavior have only synthetic coverage.
+Only new photo-only messages are eligible. The relay links each accepted image to its message ID. It waits up to 60 seconds for one new file to stay unchanged for 3 seconds, within the remaining room budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
+
+A missing or ambiguous arrival, a warning, an uncertain press or an unconfirmed menu closure stops collection and holds queued sends, scans, room registration, renames and test sends. Check `akakao status`, the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for recovery. The native menu and warning behavior have only synthetic coverage.
 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 

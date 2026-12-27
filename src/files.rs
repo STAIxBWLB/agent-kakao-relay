@@ -52,6 +52,11 @@ use crate::state;
 
 pub(crate) mod photos;
 
+/// Local status can precede the next heartbeat. Never read journal contents.
+pub fn photo_review(state_dir: &Path) -> Option<&'static str> {
+    photos::pending(state_dir).then_some(photos::REVIEW)
+}
+
 /// Schema tag of every line in `media/captured.jsonl`.
 pub const MANIFEST_SCHEMA: &str = "kakao-file/v1";
 /// Captured keys kept per room in `state/files.json`.

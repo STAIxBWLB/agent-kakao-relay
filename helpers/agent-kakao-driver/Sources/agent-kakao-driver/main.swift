@@ -2018,9 +2018,12 @@ func commandDownloadPhoto(_ args: Args) {
             guard safe(), let current = menus(), current.count == 1, CFEqual(shown[0], current[0]),
                 let parent = axElement(attribute(button, "AXParent")), CFEqual(parent, shown[0]),
                 role(button) == "AXMenuItem", text(button, "AXTitle") == "Download",
-                attribute(button, "AXEnabled") as? Bool == true, children(button).isEmpty
-            else { return false }
+                attribute(button, "AXEnabled") as? Bool == true,
+                let attrs = try? readAttrs(button, ["AXChildren"], strict: true).get(),
+                rowChildren(attrs, as: AXUIElement.self)?.isEmpty == true
+            else { return .notPressed }
             return AXUIElementPerformAction(button, "AXPress" as CFString) == .success
+                ? .succeeded : .failed
         },
         closeAndVerify: {
             // AXCancel only the menu opened by this action, never its window.
@@ -2045,7 +2048,7 @@ func commandDownloadPhoto(_ args: Args) {
             fail("[PHOTO_UNKNOWN] check the download warning. No dialog was answered.")
         }
         emit(["ok": true, "menu_closed": true])
-    case .refused: fail("[REFUSED] expected one enabled Download item. Menu closed.")
+    case .refused: fail("[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing.")
     case .uncertain: fail("[PHOTO_UNKNOWN] verify the download before collecting again")
     case .stuck: fail("[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing.")
     }

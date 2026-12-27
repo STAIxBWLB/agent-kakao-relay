@@ -14,6 +14,8 @@ use crate::config::Config;
 use crate::kakao::{MessageBody, RawMessage};
 
 const JOURNAL: &str = "photo-pending.json";
+pub(crate) const REVIEW: &str = "Photo review pending. Room input and queued sends are held. Check the menu, the download folder and state/photo-pending.json before continuing.";
+const BUDGET_SPENT: &str = "room time budget too short to verify a download";
 const UNCERTAIN: &str = "Photo download outcome uncertain. Check the room menu, any warning and the download folder, then move photo-pending.json aside after review. Do not repeat the press.";
 
 #[derive(Deserialize, Serialize)]
@@ -82,7 +84,7 @@ pub(crate) fn recover(config: &Config, state: &Path, ring: &mut FileRing) -> Res
             .files_download_dir()
             .is_some_and(|dir| saved.parent() == Some(dir.as_path()))
         || saved.file_name().and_then(|name| name.to_str()) != Some(entry.name.as_str())
-        || Some(check_image(saved, config.files.max_mb)?) != entry.size_bytes
+        || Some(check_image(saved, config.files.max_mb).map_err(|_| UNCERTAIN)?) != entry.size_bytes
         || attempt.identity.as_ref() != Some(&super::file_identity(saved).map_err(|_| UNCERTAIN)?)
     {
         return Err(UNCERTAIN.into());
@@ -109,17 +111,26 @@ fn snapshot(dir: &Path) -> Result<HashSet<PathBuf>, String> {
 
 /// A video can look exactly like an image before the press. Do not trust
 /// the extension alone, and never unlink rejected or ambiguous arrivals.
-fn check_image(path: &Path, max_mb: u64) -> Result<u64, String> {
+fn check_image(path: &Path, max_mb: u64) -> Result<u64, CaptureError> {
     use std::os::unix::fs::MetadataExt;
-    let file = open_regular(path).map_err(|err| format!("Cannot open downloaded photo: {err}"))?;
-    let meta = file.metadata().map_err(|err| err.to_string())?;
-    if meta.nlink() != 1 || meta.len() == 0 || meta.len() > max_mb.saturating_mul(1024 * 1024) {
-        return Err("Photo is empty, shared or over files.max_mb. Inspect the download.".into());
+    use CaptureError::{Rejected, Uncertain};
+    let failed = |err| {
+        Uncertain(format!(
+            "Cannot inspect downloaded photo: {err}. {UNCERTAIN}"
+        ))
+    };
+    let file = open_regular(path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if meta.nlink() != 1 || meta.len() == 0 {
+        return Err(Uncertain(format!("Empty or shared download. {UNCERTAIN}")));
+    }
+    if meta.len() > max_mb.saturating_mul(1024 * 1024) {
+        return Err(Rejected(
+            "Download exceeds files.max_mb. Inspect the retained file.".into(),
+        ));
     }
     let mut header = Vec::new();
-    file.take(32)
-        .read_to_end(&mut header)
-        .map_err(|err| err.to_string())?;
+    file.take(32).read_to_end(&mut header).map_err(failed)?;
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -134,54 +145,86 @@ fn check_image(path: &Path, max_mb: u64) -> Result<u64, String> {
         _ => false,
     };
     if !image {
-        return Err(
-            "Unexpected photo type. Inspect the download for video or an unsupported image.".into(),
-        );
+        return Err(Rejected(
+            "Unexpected photo type. Inspect the retained video or unsupported image.".into(),
+        ));
     }
     Ok(meta.len())
 }
 
-fn arrival(dir: &Path, before: &HashSet<PathBuf>, start: SystemTime) -> Result<PathBuf, String> {
-    let deadline = Instant::now() + super::QUICK_ARRIVAL;
-    let mut last = None;
-    loop {
-        let current = snapshot(dir)?;
-        let mut new = current.difference(before);
-        if let Some(path) = new.next() {
-            if new.next().is_some() {
-                return Err("Multiple new downloads. Cannot identify the photo.".into());
-            }
-            let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
-            if !meta.is_file() || meta.modified().map_err(|err| err.to_string())? < start {
-                return Err("Unexpected or stale download. Check the photo folder.".into());
-            }
-            let sample = (
-                path.clone(),
-                meta.len(),
-                meta.modified().map_err(|err| err.to_string())?,
-            );
-            if last.as_ref() == Some(&sample) && meta.len() != 0 {
-                return Ok(path.clone());
-            }
-            last = Some(sample);
-        } else {
-            last = None;
+/// Single-photo requests cannot be reconciled by filename later. Give the
+/// writer time to finish, but never extend the room's existing deadline.
+#[derive(Clone, Copy)]
+pub(crate) struct PhotoWait {
+    room_deadline: Option<Instant>,
+    timeout: Duration,
+    quiet: Duration,
+}
+
+impl PhotoWait {
+    pub(crate) fn new(room_deadline: Option<Instant>) -> Self {
+        Self {
+            room_deadline,
+            timeout: Duration::from_secs(60),
+            quiet: Duration::from_secs(3),
         }
-        if Instant::now() >= deadline {
-            return Err("No stable photo appeared. Check the download folder.".into());
+    }
+
+    fn deadline(&self, now: Instant) -> Instant {
+        let limit = now + self.timeout;
+        self.room_deadline.map_or(limit, |end| end.min(limit))
+    }
+
+    fn arrival(
+        &self,
+        dir: &Path,
+        before: &HashSet<PathBuf>,
+        start: SystemTime,
+        mut wait: impl FnMut(Duration) -> Instant,
+    ) -> Result<(PathBuf, String), String> {
+        let mut now = wait(Duration::ZERO);
+        let deadline = self.deadline(now);
+        let mut last = None;
+        let mut unchanged_since = now;
+        while now < deadline {
+            let current = snapshot(dir)?;
+            let mut new = current.difference(before);
+            if let Some(path) = new.next() {
+                if new.next().is_some() {
+                    return Err("Multiple new downloads. Cannot identify the photo.".into());
+                }
+                let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
+                if !meta.is_file() || meta.modified().map_err(|err| err.to_string())? < start {
+                    return Err("Unexpected or stale download. Check the photo folder.".into());
+                }
+                let identity = super::file_identity(path).map_err(|err| err.to_string())?;
+                let sample = (path.clone(), identity);
+                if last.as_ref() != Some(&sample) {
+                    unchanged_since = now;
+                    last = Some(sample);
+                } else if meta.len() > 0 && now.duration_since(unchanged_since) >= self.quiet {
+                    return Ok(sample);
+                }
+            } else {
+                last = None;
+            }
+            now = wait(super::DOWNLOAD_POLL.min(self.quiet).min(deadline - now));
         }
-        std::thread::sleep(super::DOWNLOAD_POLL);
+        Err("No stable photo appeared in time. Check the download folder.".into())
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum CaptureError {
-    /// No download was pressed. The normal file pass can still run.
+    /// No Download was pressed.
     Skipped(String),
+    /// The download is complete but unsupported. Its press still counts.
+    Rejected(String),
     /// A menu, press or saved file still needs verification before more input.
     Uncertain(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture(
     config: &Config,
     state: &Path,
@@ -190,6 +233,7 @@ pub(crate) fn capture(
     raw: &RawMessage,
     message: &MessageBody,
     fingerprint: Option<&str>,
+    wait: PhotoWait,
 ) -> Result<bool, CaptureError> {
     use CaptureError::{Skipped, Uncertain};
     if !config
@@ -235,6 +279,12 @@ pub(crate) fn capture(
         identity: None,
         verified: None,
     };
+    if wait
+        .room_deadline
+        .is_some_and(|end| end.saturating_duration_since(Instant::now()) <= wait.quiet)
+    {
+        return Err(Skipped(BUDGET_SPENT.into()));
+    }
     save(state, &attempt).map_err(Skipped)?;
     let start = SystemTime::now();
     let reply = run_driver(
@@ -263,16 +313,26 @@ pub(crate) fn capture(
     if reply["ok"] != true || reply["menu_closed"] != true {
         return Err(Uncertain(UNCERTAIN.into()));
     }
-    let photo =
-        arrival(&dir, &before, start).map_err(|err| Uncertain(format!("{err} {UNCERTAIN}")))?;
-    let bytes = check_image(&photo, config.files.max_mb)
+    let (photo, identity) = wait
+        .arrival(&dir, &before, start, |delay| {
+            std::thread::sleep(delay);
+            Instant::now()
+        })
         .map_err(|err| Uncertain(format!("{err} {UNCERTAIN}")))?;
     protect_download(&photo).map_err(Uncertain)?;
+    let checked = check_image(&photo, config.files.max_mb);
+    if super::file_identity(&photo).ok().as_ref() != Some(&identity) {
+        return Err(Uncertain(UNCERTAIN.into()));
+    }
+    if matches!(checked, Err(CaptureError::Rejected(_))) {
+        clear(state).map_err(Uncertain)?;
+    }
+    let bytes = checked?;
     let name = photo
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Uncertain(UNCERTAIN.into()))?;
-    attempt.identity = Some(super::file_identity(&photo).map_err(|_| Uncertain(UNCERTAIN.into()))?);
+    attempt.identity = Some(identity);
     attempt.verified = Some(Captured {
         schema: MANIFEST_SCHEMA.into(),
         chat: message.chat.clone(),
@@ -316,6 +376,14 @@ echo "$3" >> calls
 if test -e uncertain; then
   echo '{"error":"[PHOTO_UNKNOWN] verify the download"}'
   exit 1
+fi
+if test -e warning; then
+  echo '{"error":"[PHOTO_UNKNOWN] check the download warning. No dialog was answered."}'
+  exit 1
+fi
+if test -e missing; then
+  echo '{"ok":true,"menu_closed":true}'
+  exit 0
 fi
 if test -e unknown; then
   echo '{"ok":true,"menu_closed":false}'
@@ -392,6 +460,11 @@ echo '{"ok":true,"menu_closed":true}'
             &raw,
             &message,
             Some(&"a".repeat(64)),
+            PhotoWait {
+                quiet: Duration::from_millis(5),
+                timeout: Duration::from_secs(1),
+                ..PhotoWait::new(None)
+            },
         )
     }
 
@@ -421,6 +494,7 @@ echo '{"ok":true,"menu_closed":true}'
             &raw,
             &message,
             None,
+            PhotoWait::new(None),
         );
         assert!(matches!(result, Err(CaptureError::Skipped(_))));
         assert!(!tmp.path().join("calls").exists());
@@ -448,6 +522,7 @@ echo '{"ok":true,"menu_closed":true}'
             &raw,
             &message,
             Some(&"a".repeat(64)),
+            PhotoWait::new(None),
         );
         assert!(matches!(result, Err(CaptureError::Skipped(_))));
         assert_eq!(ring.pending_for("Orchard").len(), 1);
@@ -524,7 +599,7 @@ echo '{"ok":true,"menu_closed":true}'
 
     #[test]
     fn ambiguous_arrivals_and_unconfirmed_menus_stop_input_across_restarts() {
-        for mode in ["ambiguous", "unknown", "uncertain"] {
+        for mode in ["ambiguous", "unknown", "uncertain", "warning", "missing"] {
             let tmp = tempfile::tempdir().unwrap();
             let (config, driver) = setup(tmp.path());
             fs::write(tmp.path().join(mode), "").unwrap();
@@ -534,8 +609,99 @@ echo '{"ok":true,"menu_closed":true}'
                     Err(CaptureError::Uncertain(_))
                 ));
             }
+            assert!(pending(&tmp.path().join("state")));
             assert_eq!(fs::read_to_string(tmp.path().join("calls")).unwrap(), "7\n");
             assert!(!tmp.path().join("media/captured.jsonl").exists());
+        }
+    }
+
+    #[test]
+    fn a_late_photo_must_settle_again_after_a_stall_and_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.jpg");
+        let wait = PhotoWait::new(None);
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let (saved, _) = wait
+            .arrival(
+                dir.path(),
+                &HashSet::new(),
+                SystemTime::UNIX_EPOCH,
+                |step| {
+                    elapsed += step;
+                    if elapsed >= Duration::from_secs(4) && !path.exists() {
+                        fs::write(&path, [255, 216, 255]).unwrap();
+                    }
+                    if elapsed >= Duration::from_secs(6) && fs::metadata(&path).unwrap().len() == 3
+                    {
+                        fs::write(&path, [255, 216, 255, 224]).unwrap();
+                    }
+                    start + elapsed
+                },
+            )
+            .unwrap();
+        assert_eq!(saved, path);
+        assert_eq!(fs::metadata(saved).unwrap().len(), 4);
+        assert!(elapsed >= Duration::from_secs(6) + wait.quiet);
+    }
+
+    #[test]
+    fn photo_wait_ends_at_the_earlier_of_room_budget_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        for budget in [None, Some(Duration::from_secs(4))] {
+            let start = Instant::now();
+            let wait = PhotoWait {
+                timeout: Duration::from_secs(8),
+                room_deadline: budget.map(|d| start + d),
+                ..PhotoWait::new(None)
+            };
+            let mut elapsed = Duration::ZERO;
+            let result = wait.arrival(
+                dir.path(),
+                &HashSet::new(),
+                SystemTime::UNIX_EPOCH,
+                |step| {
+                    elapsed += step;
+                    start + elapsed
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(elapsed, budget.unwrap_or(wait.timeout));
+        }
+    }
+
+    #[test]
+    fn a_single_video_or_oversized_photo_is_kept_and_the_next_photo_can_run() {
+        for video in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (mut config, driver) = setup(root);
+            let sample = root.join("sample.png");
+            let image = fs::read(&sample).unwrap();
+            if video {
+                fs::write(&sample, b"0000ftypisom").unwrap();
+            } else {
+                config.files.max_mb = 1;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&sample)
+                    .unwrap()
+                    .set_len(1024 * 1024 + 1)
+                    .unwrap();
+            }
+            let result = attempt(&config, &driver, 7, 1);
+            assert!(
+                matches!(result, Err(CaptureError::Rejected(_))),
+                "{result:?}"
+            );
+            assert!(!pending(&root.join("state")));
+            let kept = root.join("downloads/photo-7.png");
+            assert_eq!(fs::read(&kept).unwrap(), fs::read(&sample).unwrap());
+            assert_eq!(fs::metadata(&kept).unwrap().permissions().mode() & 0o077, 0);
+            assert!(!root.join("media/captured.jsonl").exists());
+            fs::write(&sample, image).unwrap();
+            assert!(attempt(&config, &driver, 8, 2).unwrap());
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n8\n");
         }
     }
 

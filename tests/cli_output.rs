@@ -40,6 +40,43 @@ fn run(cmd: &mut Command) -> String {
 }
 
 #[test]
+fn photo_review_is_visible_before_a_fresh_heartbeat_changes() {
+    let home = setup();
+    let dir = home.path().join(".agent-kakao-relay/state");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("photo-pending.json"), "fixture-private").unwrap();
+    let beat =
+        serde_json::json!({"state":"running", "heartbeat_at":jiff::Timestamp::now()}).to_string();
+    fs::write(home.path().join("bus/status/relay.json"), &beat).unwrap();
+    for (args, expected, code) in [
+        (&["status"][..], "queued sends", 0),
+        (&["status", "--lang", "en"], "queued sends", 1),
+        (&["status", "--lang", "ko"], "전송", 1),
+    ] {
+        let out = cli(home.path(), args)
+            .env("COLUMNS", "200")
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        assert!(
+            text.contains("state/photo-pending.json") && text.contains(expected),
+            "{text}"
+        );
+        assert!(!text.contains("fixture-private"));
+    }
+    assert_eq!(
+        run(&mut cli(home.path(), &["status", "--json"])).trim(),
+        beat
+    );
+    let health = run(&mut cli(home.path(), &["status", "--health"]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&health).unwrap()["state"],
+        "running"
+    );
+}
+
+#[test]
 fn flags_environment_locale_and_json() {
     let home = setup();
     let auto = || cli(home.path(), &["status", "--color=auto"]);
