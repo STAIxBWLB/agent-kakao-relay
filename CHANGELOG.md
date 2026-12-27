@@ -6,6 +6,7 @@
 - Add experimental single-photo downloads with separate global and room permissions, both off by default. Downloads are linked to the newly filed message. An uncertain action stops collection for review and is never repeated automatically.
 
 - File saves now check the filename and size at the selected row. The relay refreshes shifted rows at most twice per room. Update both the driver and relay before collecting files.
+- Resuming immediately after a pause lets the relay retry a daily run that stopped early. A day stays claimed once every enabled room has been attempted. If the relay cannot record a daily claim, it logs the error once and retries after one minute, doubling the delay up to 15 minutes. A schedule refresh preserves queued manual requests.
 - Collection and offline recovery now distinguish messages whose sender or text contains `|` even when the old IDs were identical. Existing files keep their IDs. Messages without a pipe in either field keep the same ID rule.
 
 - The relay now dates messages with no visible date using the time it read each room. This prevents messages that arrived during collection from being filed a day early or skipped. Existing message files stay unchanged.
