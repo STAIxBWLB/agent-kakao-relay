@@ -283,6 +283,8 @@ pub struct CycleReport {
     /// A pause stopped the cycle before it had done all its work. Recorded
     /// where it stopped: the flag may be gone by the end of the cycle.
     pub paused: bool,
+    /// Completed decisions without a read. Excluded from attempted room counts.
+    pub skipped_unchanged: usize,
     pub rooms: Vec<RoomCycleCount>,
     pub new_messages: usize,
     pub files_captured: u32,
@@ -486,6 +488,14 @@ fn poll_once_with_guard(
     runtime.sync_root_writable = Some(state::sync_root_writable(&sync_root));
 
     let mut report = CycleReport::default();
+    let scheduled = runtime.cycle_kind != Some("manual");
+    // Consume proof before probing. A crash, blocked cycle or pause cannot
+    // leave a previously qualified series in place for a later attempt.
+    let mut observations = if scheduled {
+        SkipHistory::begin(config, state_dir)
+    } else {
+        None
+    };
     if rooms.is_empty() {
         runtime.kakao_ready = None;
         runtime.collection_error = None;
@@ -734,10 +744,9 @@ fn poll_once_with_guard(
             crate::rooms::slug_for(&chat.name, &std::collections::HashSet::new())
         })
     };
-    // Decide from the pass above which rooms the
-    // skip-unchanged rule would skip, record it, and open every room anyway.
+    // Keep the original shadow decision even for file rooms. Their file UI
+    // can change without a newer chat-list row, so they always open.
     let mut last_read = state::LastRead::load(state_dir);
-    let scheduled = runtime.cycle_kind != Some("manual");
     let decision_day = read_date(started.date());
     let night = scheduled.then(|| decision_day.to_string());
     let skips: Vec<bool> = rooms
@@ -771,6 +780,7 @@ fn poll_once_with_guard(
     );
     // Would-skip rooms that had a new message or file this cycle.
     let mut skipped_news: Vec<String> = Vec::new();
+    let mut complete = scan.is_some() && runtime.sync_root_writable == Some(true);
 
     for (chat, &would_skip) in rooms.iter().zip(&skips) {
         // Pause can be toggled between rooms; honor it quickly.
@@ -780,6 +790,24 @@ fn poll_once_with_guard(
             break;
         }
         let slug = slug_of(chat);
+        if let Some(history) = &mut observations {
+            let eligible = would_skip
+                && !chat.files_allowed
+                && !dedupe.resume.contains_key(&chat.name)
+                && dedupe.ring_len(&chat.name) > 0;
+            let last = last_read.date_of(&slug, &chat.name);
+            if eligible && history.can_skip(&slug, last, decision_day) {
+                report.skipped_unchanged += 1;
+                continue;
+            }
+            // Tentative until the read and the entire cycle both succeed.
+            // A regular sweep neither earns evidence nor breaks a series.
+            if eligible {
+                history.observe(&slug);
+            } else if !full_sweep_day(decision_day) {
+                history.clean.remove(&slug);
+            }
+        }
         let mut count = RoomCycleCount {
             chat: chat.name.clone(),
             slug: slug.clone(),
@@ -1339,6 +1367,13 @@ fn poll_once_with_guard(
                     files_collected,
                 ) {
                     last_read.record(&slug, &chat.name, read_day);
+                } else {
+                    complete = false;
+                }
+                if let Some(history) = &mut observations {
+                    if count.new > 0 || files_news > 0 {
+                        history.clean.remove(&slug);
+                    }
                 }
                 if would_skip && count.new > 0 {
                     if let Err(err) =
@@ -1439,6 +1474,7 @@ fn poll_once_with_guard(
     match dedupe.save(state_dir) {
         Ok(()) => {
             if let Err(err) = last_read.save(state_dir) {
+                complete = false;
                 state::log_line(
                     state_dir,
                     &format!(
@@ -1449,6 +1485,7 @@ fn poll_once_with_guard(
             }
         }
         Err(err) => {
+            complete = false;
             let msg = format!("cannot persist dedupe store: {err}");
             state::log_line(state_dir, &msg);
             runtime.push_error(msg);
@@ -1486,10 +1523,35 @@ fn poll_once_with_guard(
 
     if files_on {
         if let Err(err) = file_ring.save(state_dir) {
+            complete = false;
             let msg = format!("cannot persist file ring: {err}");
             state::log_line(state_dir, &msg);
             runtime.push_error(msg);
         }
+    }
+
+    if let Some(history) = observations {
+        let clean = complete
+            && !report.paused
+            && !state::is_paused(state_dir)
+            && !report.collection_blocked
+            && report.rooms.len() + report.skipped_unchanged == rooms.len()
+            && report
+                .rooms
+                .iter()
+                .all(|room| room.error.is_none() && !room.truncated)
+            && skipped_news.is_empty();
+        if clean {
+            history.save(state_dir);
+        }
+        state::log_line(
+            state_dir,
+            &format!(
+                "skip-unchanged: {} rooms skipped, shadow series {}",
+                report.skipped_unchanged,
+                if clean { "clean" } else { "reset" }
+            ),
+        );
     }
 
     runtime.room_counts = report.rooms.clone();
@@ -1717,6 +1779,114 @@ fn read_complete(
 /// row says.
 const FULL_SWEEP_DAY: jiff::civil::Weekday = jiff::civil::Weekday::Sunday;
 
+fn full_sweep_day(today: jiff::civil::Date) -> bool {
+    today.weekday() == FULL_SWEEP_DAY
+}
+
+const SKIP_HISTORY: &str = "skip-unchanged.json";
+const SHADOW_RUNS: u8 = 7;
+
+/// Private, disposable evidence. Losing it costs extra reads only. Never
+/// infer a series from historical logs or from the number of daily claims.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipHistory {
+    profile: String,
+    clean: HashMap<String, u8>,
+}
+
+impl SkipHistory {
+    fn begin(config: &Config, dir: &Path) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+
+        let path = dir.join(SKIP_HISTORY);
+        let input = match crate::atomic_file::open_regular(&path) {
+            Ok(file) => {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    state::log_line(
+                        dir,
+                        &format!(
+                            "skip-unchanged: cannot reset observations: {e}; opening all rooms"
+                        ),
+                    );
+                    return None;
+                }
+                Some(file)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                state::log_line(
+                    dir,
+                    &format!("skip-unchanged: cannot read observations: {e}; opening all rooms"),
+                );
+                return None;
+            }
+        };
+        if !config.collect.skip_unchanged {
+            return None;
+        }
+        // A different profile, changed grants, schedule or read window must
+        // earn fresh observations. Exclude UI credentials from the input.
+        let scope = serde_json::to_vec(&(
+            &config.sync_root,
+            &config.chats,
+            &config.renamed_slugs,
+            config.time_zone().iana_name(),
+            &config.schedule,
+            config.poll_interval_seconds,
+            config.read_limit,
+            &config.collect,
+            config.files.enabled,
+        ))
+        .ok()?;
+        let profile = format!("{:x}", Sha256::digest(scope));
+        let history = input
+            .and_then(|file| serde_json::from_reader::<_, Self>(file).ok())
+            .filter(|h| h.profile == profile && h.clean.values().all(|&n| n <= SHADOW_RUNS));
+        Some(history.unwrap_or_else(|| Self {
+            profile,
+            clean: HashMap::new(),
+        }))
+    }
+
+    fn can_skip(
+        &self,
+        slug: &str,
+        last: Option<jiff::civil::Date>,
+        today: jiff::civil::Date,
+    ) -> bool {
+        // If the machine missed Sunday, catch up at the next opportunity.
+        self.clean.get(slug) == Some(&SHADOW_RUNS)
+            && last.is_some_and(|date| {
+                date <= today
+                    && !full_sweep_day(today)
+                    && crate::rooms::most_recent_weekday(today, FULL_SWEEP_DAY)
+                        .is_some_and(|sunday| date >= sunday)
+            })
+    }
+
+    fn observe(&mut self, slug: &str) {
+        let n = self.clean.entry(slug.into()).or_default();
+        *n = (*n + 1).min(SHADOW_RUNS);
+    }
+
+    fn save(&self, dir: &Path) {
+        let result = serde_json::to_vec(self)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                crate::atomic_file::write_atomic_private(&dir.join(SKIP_HISTORY), &bytes)
+            });
+        if let Err(err) = result {
+            state::log_line(
+                dir,
+                &format!(
+                    "skip-unchanged: cannot save observations: {err}; restarting shadow checks"
+                ),
+            );
+        }
+    }
+}
+
 /// The skip-unchanged rule: a room may go unopened only when its one
 /// chat-list row's date (`row_date`) is strictly earlier than the local date
 /// of its last successful read, its file ring owes nothing for it
@@ -1732,7 +1902,7 @@ fn would_skip(
     today: jiff::civil::Date,
 ) -> bool {
     scheduled
-        && today.weekday() != FULL_SWEEP_DAY
+        && !full_sweep_day(today)
         && !files_owed
         && !failing
         && matches!((row_date, last_read), (Some(row), Some(read)) if row < read)
@@ -2181,8 +2351,8 @@ pub fn retry_ready(now: std::time::Instant, next_attempt: Option<std::time::Inst
     next_attempt.is_none_or(|deadline| now >= deadline)
 }
 
-/// A paused daily cycle may be resumed only when it stopped before attempting
-/// every enabled room. Zero-room configurations and fully attempted cycles
+/// A paused daily cycle may be resumed only when it stopped before deciding
+/// every enabled room. Zero-room configurations and fully processed cycles
 /// remain claimed. A blocked UI is also retryable; ordinary room errors are not.
 pub fn should_unclaim_interrupted_daily(
     config: &Config,
@@ -2192,7 +2362,8 @@ pub fn should_unclaim_interrupted_daily(
     let managed = config.managed_chats().len();
     managed > 0
         && (report.collection_blocked
-            || (state::is_paused(state_dir) && report.rooms.len() < managed))
+            || (state::is_paused(state_dir)
+                && report.rooms.len() + report.skipped_unchanged < managed))
 }
 
 /// Blocking loop: keep the daemon/UI alive and emit a liveness heartbeat every
@@ -8486,7 +8657,7 @@ esac
     }
 
     // -----------------------------------------------------------------
-    // The skip-unchanged decision, recorded only
+    // The skip-unchanged decision, shadow measurement and opt-in gate
 
     use crate::config::RoomKind;
 
@@ -8742,7 +8913,17 @@ esac
         client: &KakaoClient,
         kind: &'static str,
     ) -> CycleReport {
-        TEST_TODAY.with(|today| today.set(Some(day(MONDAY.0, MONDAY.1))));
+        shadow_cycle_on(dir, config, client, kind, day(MONDAY.0, MONDAY.1))
+    }
+
+    fn shadow_cycle_on(
+        dir: &Path,
+        config: &Config,
+        client: &KakaoClient,
+        kind: &'static str,
+        date: jiff::civil::Date,
+    ) -> CycleReport {
+        TEST_TODAY.with(|today| today.set(Some(date)));
         let mut runtime = RuntimeInfo {
             cycle_kind: Some(kind),
             ..Default::default()
@@ -8769,6 +8950,134 @@ esac
             .into_iter()
             .filter(|line| line.starts_with("open ") || line.starts_with("read "))
             .collect()
+    }
+
+    #[test]
+    fn skip_unchanged_earns_seven_reads_preserves_state_and_collects_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, driver) = native_rig(dir, &["Quiet"]);
+        config.schedule = Some(Default::default());
+        config.collect.skip_unchanged = true;
+        set_chats(&driver, &[("Quiet", "2026-09-15")]);
+        let cycle = |date| shadow_cycle_on(dir, &config, &client, "scheduled", date);
+        // First read, six qualifying reads, Sunday sweep, seventh observation.
+        assert!(cycle(day(11, 22)).new_messages > 0);
+        for date in 23..=30 {
+            let report = cycle(day(11, date));
+            assert_eq!(report.skipped_unchanged, 0, "Nov {date}");
+            assert_eq!(report.rooms[0].would_skip, date != 29);
+        }
+        let before = opens_and_reads(&driver);
+        let read = state::LastRead::load(dir);
+        let failures = RoomsFailing::load(dir);
+        let ids = std::fs::read(dir.join("dedupe.json")).unwrap();
+        let skipped = cycle(day(12, 1));
+        assert_eq!(skipped.skipped_unchanged, 1);
+        assert!(skipped.rooms.is_empty());
+        assert_eq!(opens_and_reads(&driver), before);
+        assert_eq!(state::LastRead::load(dir), read);
+        assert_eq!(RoomsFailing::load(dir), failures);
+        assert_eq!(std::fs::read(dir.join("dedupe.json")).unwrap(), ids);
+        state::set_paused(dir, true).unwrap();
+        assert!(!should_unclaim_interrupted_daily(&config, &skipped, dir));
+        state::set_paused(dir, false).unwrap();
+        assert_eq!(
+            shadow_cycle_on(dir, &config, &client, "manual", day(12, 1))
+                .rooms
+                .len(),
+            1
+        );
+        assert_eq!(cycle(day(12, 2)).skipped_unchanged, 1);
+        // A missed Sunday must force a read the next time the Mac wakes.
+        assert_eq!(cycle(day(12, 7)).rooms.len(), 1);
+        assert_eq!(cycle(day(12, 8)).skipped_unchanged, 1);
+        assert_eq!(cycle(day(12, 13)).rooms.len(), 1);
+        set_chats(&driver, &[("Quiet", "2026-12-14")]);
+        std::fs::write(
+            format!("{}.read.Quiet", driver.display()),
+            read_dump(
+                "Quiet",
+                &[("Robin", "new activity", "11:20", Some("2026-12-14"))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(cycle(day(12, 14)).new_messages, 1);
+    }
+
+    #[test]
+    fn skip_unchanged_discards_unsafe_or_interrupted_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, driver) = native_rig(dir, &["Quiet"]);
+        config.collect.skip_unchanged = true;
+        set_chats(&driver, &[("Quiet", "2026-09-15")]);
+        shadow_cycle(dir, &config, &client, "scheduled");
+        let qualify = |cfg: &Config| {
+            let mut history = SkipHistory::begin(cfg, dir).unwrap();
+            history.clean.insert("quiet".into(), SHADOW_RUNS);
+            history.save(dir);
+        };
+        qualify(&config);
+        state::set_paused(dir, true).unwrap();
+        let paused = poll_once_with_guard(
+            &config,
+            &config.managed_chats(),
+            &client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            true,
+            &mut |_| {},
+            Some(Box::new(OneFileUi {
+                downloads: dir.to_path_buf(),
+            })),
+        );
+        assert!(paused.paused && should_unclaim_interrupted_daily(&config, &paused, dir));
+        state::set_paused(dir, false).unwrap();
+        assert!(!dir.join(SKIP_HISTORY).exists());
+        std::fs::write(dir.join(SKIP_HISTORY), "{broken").unwrap();
+        assert_eq!(
+            shadow_cycle(dir, &config, &client, "scheduled").rooms.len(),
+            1
+        );
+        qualify(&config);
+        config.read_limit += 1;
+        assert_eq!(
+            shadow_cycle(dir, &config, &client, "scheduled").rooms.len(),
+            1
+        );
+        qualify(&config);
+        std::fs::write(
+            format!("{}.chats", driver.display()),
+            r#"{"error":"scan failed"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shadow_cycle(dir, &config, &client, "scheduled").rooms.len(),
+            1
+        );
+        assert!(!dir.join(SKIP_HISTORY).exists());
+        set_chats(&driver, &[("Quiet", "2026-09-15")]);
+        std::fs::write(
+            format!("{}.read.Quiet", driver.display()),
+            read_dump("Quiet", &[("Robin", "missed", "10:15", Some("2026-10-01"))]),
+        )
+        .unwrap();
+        assert_eq!(
+            shadow_cycle(dir, &config, &client, "scheduled").new_messages,
+            1
+        );
+        assert!(!dir.join(SKIP_HISTORY).exists());
+        qualify(&config);
+        config.collect.skip_unchanged = false;
+        assert_eq!(
+            shadow_cycle(dir, &config, &client, "scheduled").rooms.len(),
+            1
+        );
+        assert!(!dir.join(SKIP_HISTORY).exists());
     }
 
     #[test]
@@ -8985,6 +9294,7 @@ esac
     struct ClockFileUi {
         downloads: std::path::PathBuf,
         files: u32,
+        save_button: Option<bool>,
         on_scroll: Box<dyn Fn()>,
         /// What each `Save` press replies, besides saving the file.
         reply: files::PressReply,
@@ -8996,6 +9306,7 @@ esac
         ClockFileUi {
             downloads,
             files,
+            save_button: None,
             on_scroll: Box::new(|| {}),
             reply: files::PressReply::default(),
             list_error: None,
@@ -9021,8 +9332,11 @@ esac
                         format!("notes-{index}.pdf"),
                         "Size: 1.0KB".to_string(),
                         "오후 3:13".to_string(),
-                    ],
-                    has_save: true,
+                    ]
+                    .into_iter()
+                    .chain(self.save_button.map(|_| "Expiry : ~12/31/2099".to_string()))
+                    .collect(),
+                    has_save: self.save_button.unwrap_or(true),
                 })
                 .collect())
         }
@@ -9069,6 +9383,40 @@ esac
             Some(Box::new(ui)),
         );
         report.rooms.remove(0)
+    }
+
+    #[test]
+    fn skip_unchanged_file_room_saves_when_the_button_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, downloads) = dialog_rig(dir, &["Quiet"]);
+        config.collect.skip_unchanged = true;
+        set_chats(client.driver(), &[("Quiet", "2026-09-15")]);
+        let dump = include_str!("../fixtures/native/file-and-link.json")
+            .replace("샘플 자료방", "Quiet")
+            .replace("회의자료_초안.pdf", "notes-0.pdf");
+        std::fs::write(format!("{}.read.Quiet", client.driver().display()), dump).unwrap();
+        let cycle = |has_save| {
+            let mut ui = clock_ui(downloads.clone(), 1);
+            ui.save_button = Some(has_save);
+            files_shadow_cycle(dir, &config, &client, ui, false)
+        };
+        let first = cycle(false);
+        assert!(first.new > 0 && first.files == 0);
+        assert_eq!(log_count(dir, "no_save=1"), 1);
+        // Even stale proof must never allow skipping a granted file room.
+        let mut history = SkipHistory::begin(&config, dir).unwrap();
+        history.clean.insert("quiet".into(), SHADOW_RUNS);
+        history.save(dir);
+        let second = cycle(true);
+        assert!(second.would_skip && second.new == 0);
+        assert_eq!(second.files, 1);
+        assert_eq!(cycle(true).files, 0);
+        let lines =
+            std::fs::read_to_string(config.sync_root().join("media/captured.jsonl")).unwrap();
+        assert_eq!(lines.lines().count(), 1);
+        let saved: serde_json::Value = serde_json::from_str(&lines).unwrap();
+        assert!(saved["message_id"].is_string());
     }
 
     /// A read that starts before midnight and whose files pass ends after it

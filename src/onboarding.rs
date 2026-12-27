@@ -491,6 +491,7 @@ fn remove_state(dir: &Path) -> io::Result<()> {
                         | "last-read.json"
                         | "rooms-failing.json"
                         | "files.json"
+                        | "skip-unchanged.json"
                         | "paused"
                         | "relay.log"
                         | "relay.log.old"

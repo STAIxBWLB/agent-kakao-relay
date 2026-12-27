@@ -237,7 +237,7 @@ fn sidebar_weekday(value: &str) -> Option<Weekday> {
     })
 }
 
-fn most_recent_weekday(today: Date, weekday: Weekday) -> Option<Date> {
+pub(crate) fn most_recent_weekday(today: Date, weekday: Weekday) -> Option<Date> {
     let mut date = today.yesterday().ok()?;
     while date.weekday() != weekday {
         date = date.yesterday().ok()?;

@@ -255,11 +255,16 @@ pub struct CollectConfig {
     /// preview: the driver opens and closes the message's own window once
     /// per new long message.
     pub expand_long: bool,
+    /// Only after seven clean shadow observations for that room.
+    pub skip_unchanged: bool,
 }
 
 impl Default for CollectConfig {
     fn default() -> Self {
-        Self { expand_long: true }
+        Self {
+            expand_long: true,
+            skip_unchanged: false,
+        }
     }
 }
 
@@ -998,6 +1003,21 @@ mod tests {
         let off: Config = serde_yaml::from_str("collect:\n  expand_long: false\n").unwrap();
         assert!(!off.collect.expand_long);
         assert!(off.extra.is_empty());
+    }
+
+    #[test]
+    fn skip_unchanged_needs_explicit_opt_in() {
+        for yaml in [
+            DEFAULT_CONFIG_YAML,
+            "collect: {expand_long: false}",
+            include_str!("../config.example.yaml"),
+        ] {
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            assert!(!config.collect.skip_unchanged);
+        }
+        let config: Config = serde_yaml::from_str("collect: {skip_unchanged: true}").unwrap();
+        assert!(config.collect.skip_unchanged && config.collect.expand_long);
+        assert!(serde_yaml::from_str::<Config>("collect: {skip_unchanged: 1}").is_err());
     }
 
     #[test]

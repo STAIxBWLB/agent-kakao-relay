@@ -167,6 +167,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `poll_interval_seconds` | `300` | Used only without `schedule`. Minimum 60. |
 | `read_limit` | `30` | Messages per room and cycle. Maximum 100. |
 | `collect.expand_long` | `true` | Open long messages to read their full text |
+| `collect.skip_unchanged` | `false` | Experimental. Keep off pending maintainer approval and a fresh observation series. |
 | `files.enabled` | `false` | Save files, see [Files](#files) |
 | `send.enabled` | `false` | Master switch for sending |
 | `send.max_age_seconds` | omitted | Optional lifetime for queued sends in whole positive seconds |
@@ -179,6 +180,12 @@ These [defaults](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/src/co
 To keep Korean dates while travelling, set `timezone: Asia/Seoul` at the top level. An unknown zone or a numeric offset fails config validation. Check the setting with `doctor --config-only`. The relay leaves archived messages and existing Korean identifiers intact. The status field `last_claimed_kst_date` keeps its original name and reports a date in `schedule.timezone`.
 
 When clocks advance, the daily run moves forward by the size of the gap (02:30 becomes 03:30 for a one-hour gap). When clocks go back, the first occurrence is due. The date remains claimed after a restart. For repeated message times, the relay uses the first occurrence unless the order of messages shows the clock has gone back.
+
+### Experimental skipping
+
+By default the relay opens every enabled room and logs which reads it could have skipped. After opt-in, it still opens a room for at least seven consecutive qualifying scheduled observations with no unexpected messages or files. The chat list must show one matching room whose activity date precedes its last complete read. A failed scan, interrupted or incomplete cycle, unexpected news in a candidate room, or a change to the room list or schedule restarts the checks. Evidence lives in the private `state/skip-unchanged.json`. Old logs do not count.
+
+A skipped room retains its last read, message IDs and failure state. Skips are logged separately and excluded from read counts. New or unclear activity requires a read. Manual collection always opens the selected rooms. Sunday in the configured time zone is a full sweep, with a catch-up after a missed Sunday. Rooms with `files_allowed` always open because a file row can gain a `Save` button without new chat activity. A synthetic test covers this transition. The cause of late downloads in actual use remains unverified.
 
 ## Local access
 
