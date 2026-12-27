@@ -327,6 +327,40 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).
 public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
 
+/// The row number alone is unsafe: an older driver must also reject the new
+/// invocation before touching the UI. Its parser requires a bare integer.
+public func checkedSaveIndex(_ token: String) -> Int? {
+    guard token.hasPrefix("v2:"), let index = Int(token.dropFirst(3)), index >= 0 else { return nil }
+    return index
+}
+
+/// The filename is the label directly before the expiry and size metadata.
+/// A sender whose name happens to match the expected file is not enough.
+public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bool {
+    guard !name.isEmpty, !size.isEmpty else { return false }
+    let labels = texts.map { nfc($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        .filter { !$0.isEmpty && $0 != "·" }
+    let sizes = labels.indices.compactMap { index -> (Int, String)? in
+        let label = labels[index]
+        guard let colon = label.firstIndex(of: ":") else { return nil }
+        let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard header.lowercased() == "size" || header == "크기" else { return nil }
+        return (index, label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    guard sizes.count == 1, let (index, value) = sizes.first, value == nfc(size), index > 0 else {
+        return false
+    }
+    var candidate = index - 1
+    let previous = labels[candidate]
+    if previous.hasPrefix("~") || previous.hasPrefix("Expiry :") || previous.hasPrefix("Expiry:")
+        || previous.hasPrefix("만료 :") || previous.hasPrefix("만료:")
+    {
+        guard candidate > 0 else { return false }
+        candidate -= 1
+    }
+    return labels[candidate] == nfc(name)
+}
+
 /// Whether a transcript row counts as readable in `read`'s viewport counts:
 /// a non-empty text area (a message body) or a Save-family button.
 /// A strict subset of the relay's `native::has_readable_item`: Open plus

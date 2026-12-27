@@ -142,7 +142,8 @@ A change to the rules for time, sender or text can therefore give an old message
 
 ## What the driver may press
 
-- `press-save` presses the `Save` button of one file. If the exact English warning about people who are not on the friends list appears, it presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
+- `press-save TITLE v2:INDEX [--snapshot-dir DIR] [--accept-nonfriend-warning]` reads `{"name":"sample.pdf","size_label":"4 KB"}` on stdin. `INDEX` is the flattened index from `rows`. The driver requires one exact `Save` button and compares the filename and size label in NFC on that row only. A missing or changed target returns `[SAVE_ROW_CHANGED]` before any press. The relay refreshes the listing at most twice per room per pass and checks the remaining original occurrences. An older driver requires an integer and rejects `v2:INDEX` before accessing KakaoTalk. Update both binaries together. There is no fallback to a numeric index alone.
+- After `Save`, if the exact English warning about people who are not on the friends list appears, the driver presses `OK` once, unless `files.accept_nonfriend_warning` is `false`. Every other dialog stays open for the user.
 - A window that shows a dialog, or whose last press is uncertain, is never closed by the relay.
 - Input goes only to the expected KakaoTalk window. If another app is in front, the driver stops with `[NOT_FRONTMOST]`.
 - `send` checks the room and the result. An uncertain result is `[SEND_UNVERIFIED]` and is never repeated.

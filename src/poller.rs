@@ -2925,7 +2925,11 @@ pub(crate) mod tests {
             }])
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             std::fs::write(self.downloads.join("회의자료_초안.pdf"), [b'x'; 1024])
                 .map(|_| files::PressReply::default())
                 .map_err(|err| err.to_string())
@@ -5913,7 +5917,11 @@ esac
             Ok(Vec::new())
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             Ok(files::PressReply::default())
         }
 
@@ -6059,7 +6067,11 @@ esac
             }])
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             self.calls.borrow_mut().push("save".to_string());
             if let Some(err) = &self.press_error {
                 return Err(err.clone());
@@ -6288,7 +6300,11 @@ esac
             Ok(Vec::new())
         }
 
-        fn press_save(&self, _room: &str, _row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            _file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
             Ok(files::PressReply::default())
         }
 
@@ -8862,7 +8878,12 @@ esac
                 .collect())
         }
 
-        fn press_save(&self, _room: &str, row_index: u32) -> Result<files::PressReply, String> {
+        fn press_save(
+            &self,
+            _room: &str,
+            file: &files::FileRow,
+        ) -> Result<files::PressReply, String> {
+            let row_index = file.index;
             std::fs::write(
                 self.downloads.join(format!("notes-{row_index}.pdf")),
                 [b'x'; 1024],

@@ -78,6 +78,8 @@ pub const AWAITING_CONFIRMATION: &str = "confirmation";
 pub const AWAITING_PRESS_UNKNOWN: &str = "press-result-unknown";
 /// The driver's refusal while the room's window has a dialog on it.
 const DIALOG_OPEN: &str = "a dialog is open on the room's window";
+const SAVE_ROW_CHANGED: &str = "[SAVE_ROW_CHANGED] file row no longer matches";
+const MAX_ROW_RELISTS: usize = 2;
 /// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
 pub const DRIVER_NAME: &str = "agent-kakao-driver";
@@ -1886,7 +1888,7 @@ pub trait RoomFileUi {
         self.list_rows(room)
     }
     /// What showed right after the press; empty when nothing did.
-    fn press_save(&self, room: &str, row_index: u32) -> Result<PressReply, String>;
+    fn press_save(&self, room: &str, file: &FileRow) -> Result<PressReply, String>;
     /// Leaving room windows open is what corrupts later scans, so closing is
     /// not optional.
     fn close_window(&self, room: &str) -> Result<(), String>;
@@ -2056,7 +2058,7 @@ impl RoomFileUi for SystemEventsUi<'_> {
             .map(|raw| parse_row_lines(&raw))
     }
 
-    fn press_save(&self, _room: &str, _row_index: u32) -> Result<PressReply, String> {
+    fn press_save(&self, _room: &str, _file: &FileRow) -> Result<PressReply, String> {
         Err("System Events files backend is disabled: cannot detect Save dialogs".into())
     }
 
@@ -2291,8 +2293,12 @@ impl RoomFileUi for AxHelperUi {
 
     /// A reply that does not parse still means the press went through:
     /// nothing seen, not a failure, which would press the row again.
-    fn press_save(&self, room: &str, row_index: u32) -> Result<PressReply, String> {
-        let index = row_index.to_string();
+    fn press_save(&self, room: &str, file: &FileRow) -> Result<PressReply, String> {
+        // A legacy driver requires an integer here and exits before touching
+        // KakaoTalk. Never fall back to an unverified press by row number.
+        let index = format!("v2:{}", file.index);
+        let expected =
+            serde_json::json!({"name": file.name, "size_label": file.size_label}).to_string();
         let dir = self
             .snapshot_dir
             .as_ref()
@@ -2304,7 +2310,23 @@ impl RoomFileUi for AxHelperUi {
         if self.accept_nonfriend_warning {
             args.push("--accept-nonfriend-warning");
         }
-        let raw = self.run(&args, PRESS_SAVE_TIMEOUT)?;
+        let raw = run_driver_with_input(
+            &self.binary,
+            &args,
+            Some(expected.as_bytes()),
+            PRESS_SAVE_TIMEOUT,
+        )
+        .map_err(|error| {
+            if error.ends_with("press-save needs a window title and a row index") {
+                format!(
+                    "[REFUSED] outdated {DRIVER_NAME}. Update the driver for checked file saves"
+                )
+            } else if error == format!("{DRIVER_NAME} press-save: {SAVE_ROW_CHANGED}") {
+                SAVE_ROW_CHANGED.to_string()
+            } else {
+                error
+            }
+        })?;
         Ok(serde_json::from_str(raw.trim()).unwrap_or_default())
     }
 
@@ -2515,7 +2537,7 @@ impl PassCounts {
 }
 
 /// Capture the new files of one room: scroll to the bottom, list the loaded
-/// transcript rows once, and for every file that is not already captured,
+/// transcript rows (relisting only on a confirmed row change), and for every file that is not already captured,
 /// not expired, not larger than `max_mb` and within the cycle budget, press
 /// `Save`. Failures are counted and reported, never fatal.
 ///
@@ -2661,7 +2683,9 @@ pub fn capture_room(
             // this room's `reconcile_room` call below, so a press promoted
             // here cannot double up with an adoption above.
             let mut claimed: HashSet<PathBuf> = ring.claimed_paths_seed();
-            'pass: {
+            let mut relists = 0;
+            let mut remaining: Option<HashSet<String>> = None;
+            'pass: loop {
                 if scroll_refused {
                     break 'pass;
                 }
@@ -2686,7 +2710,16 @@ pub fn capture_room(
                 if seed.is_err() {
                     return counts.finish(report);
                 }
-                for (file, key, stable, already_captured) in ring.match_pass(room, files) {
+                let targets = ring.match_pass(room, files);
+                // A refresh may introduce an unrelated file at the old index.
+                // Only finish the original, as-yet-unhandled occurrences.
+                let outstanding = remaining.get_or_insert_with(|| {
+                    targets.iter().map(|(_, key, _, _)| key.clone()).collect()
+                });
+                for (file, key, stable, already_captured) in targets {
+                    if !outstanding.remove(&key) {
+                        continue;
+                    }
                     let expired = file.expiry.is_some_and(|expiry| expiry < today);
                     let too_big = file.size_bytes.is_some_and(|bytes| bytes > max_bytes);
                     if already_captured || expired || too_big {
@@ -2773,8 +2806,22 @@ pub fn capture_room(
                             };
                             // A file can land before the driver returns from Save.
                             let pressed_at = state::now_kst_string();
-                            let (pressed, cut_off) = match ui.press_save(room, file.index) {
+                            let (pressed, cut_off) = match ui.press_save(room, &file) {
                                 Ok(pressed) => (pressed, false),
+                                Err(err) if err == SAVE_ROW_CHANGED => {
+                                    if relists == MAX_ROW_RELISTS {
+                                        report.errors.push(format!(
+                                            "{room}: file rows kept changing after {relists} refreshes. Wait for the transcript to settle and collect again"
+                                        ));
+                                        break 'pass;
+                                    }
+                                    relists += 1;
+                                    report.notes.push(format!(
+                                        "{room}: file row changed before Save. Refreshing the list ({relists}/{MAX_ROW_RELISTS})"
+                                    ));
+                                    outstanding.insert(key);
+                                    continue 'pass;
+                                }
                                 // Nothing was pressed: no failure, and no
                                 // further input to this room's window.
                                 Err(err) if err.contains(DIALOG_OPEN) => {
@@ -2993,6 +3040,13 @@ pub fn capture_room(
                         }
                     }
                 }
+                if !outstanding.is_empty() {
+                    report.errors.push(format!(
+                        "{room}: {} expected file rows disappeared. Collect again when the transcript is stable",
+                        outstanding.len()
+                    ));
+                }
+                break;
             }
             if budget_hit {
                 report.skipped += 1;
@@ -4005,7 +4059,8 @@ pub(crate) mod tests {
             Ok(self.rows.clone())
         }
 
-        fn press_save(&self, _room: &str, row_index: u32) -> Result<PressReply, String> {
+        fn press_save(&self, _room: &str, file: &FileRow) -> Result<PressReply, String> {
+            let row_index = file.index;
             self.calls.borrow_mut().push(format!("save:{row_index}"));
             if self.save_fails {
                 return Err("button vanished".to_string());
@@ -7366,6 +7421,12 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------
     // Native helper
 
+    fn save_target(index: u32) -> FileRow {
+        parse_rows(&[row(index, true, &["sample.pdf", "Size: 4 B"])])
+            .pop()
+            .unwrap()
+    }
+
     #[cfg(unix)]
     fn fake_helper(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -7375,6 +7436,110 @@ pub(crate) mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&binary, permissions).unwrap();
         binary
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rechecks_the_file_and_reloads_only_the_original_targets() {
+        for moving in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let downloads = temp.path().join("downloads");
+            fs::create_dir(&downloads).unwrap();
+            if moving {
+                fs::write(temp.path().join("moving"), "").unwrap();
+            }
+            let binary = fake_helper(
+                temp.path(),
+                "moving-driver",
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  scroll-bottom) echo '{"ok":true}' ;;
+  rows)
+    echo list >> lists
+    if test -e shifted; then
+      echo '{"index":0,"texts":["other.pdf","Size: 4 B"],"has_save":true}'
+      echo '{"index":1,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
+    else
+      echo '{"index":0,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
+    fi ;;
+  press-save)
+    cat > expected
+    touch shifted
+    if test "$3" = v2:0 || test -e moving; then
+      echo '{"error":"[SAVE_ROW_CHANGED] file row no longer matches"}'
+      exit 1
+    fi
+    echo "$3" >> presses
+    printf data > downloads/sample.pdf
+    echo '{"ok":true}' ;;
+esac
+"#,
+            );
+            let ui = AxHelperUi {
+                binary,
+                snapshot_dir: None,
+                accept_nonfriend_warning: false,
+            };
+            let report = capture_room(
+                &ui,
+                &mut FileRing::default(),
+                &files_config(&downloads),
+                "Garden",
+                "garden",
+                temp.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            let expected = fs::read(temp.path().join("expected")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&expected).unwrap(),
+                serde_json::json!({"name":"sample.pdf", "size_label":"4 B"})
+            );
+            let lists = fs::read_to_string(temp.path().join("lists")).unwrap();
+            let presses = temp.path().join("presses");
+            assert_eq!((report.failed, report.pending), (0, 0));
+            if moving {
+                assert_eq!(lists.lines().count(), 3);
+                assert!(!presses.exists());
+                assert_eq!(report.captured, 0);
+                assert!(report
+                    .errors
+                    .iter()
+                    .any(|err| err.contains("kept changing")));
+            } else {
+                assert_eq!(lists.lines().count(), 2);
+                assert_eq!(fs::read_to_string(presses).unwrap(), "v2:1\n");
+                assert_eq!(report.captured, 1, "{report:?}");
+                assert_eq!(manifest_lines(temp.path()).len(), 1);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_driver_cannot_press_by_numeric_index() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "legacy-driver",
+            r#"#!/bin/sh
+case "$3" in
+  *[!0-9]*) echo '{"error":"press-save needs a window title and a row index"}'; exit 1 ;;
+  *) touch "$0.pressed"; echo '{"ok":true}' ;;
+esac
+"#,
+        );
+        let ui = AxHelperUi {
+            binary: binary.clone(),
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+        let error = ui.press_save("Garden", &save_target(4)).unwrap_err();
+        assert!(error.contains("outdated") && error.contains("Update the driver"));
+        assert!(!binary.with_extension("pressed").exists());
     }
 
     #[cfg(unix)]
@@ -7423,7 +7588,7 @@ esac
             ]
         );
         ui.scroll_to_bottom("방").unwrap();
-        ui.press_save("방", 7).unwrap();
+        ui.press_save("방", &save_target(7)).unwrap();
         ui.close_window("방").unwrap();
 
         let args = fs::read_to_string(binary.with_extension("args")).unwrap();
@@ -7432,7 +7597,7 @@ esac
             vec![
                 "rows 가을 텃밭 가꾸기",
                 "scroll-bottom 방",
-                "press-save 방 7",
+                "press-save 방 v2:7",
                 "close 방",
             ]
         );
@@ -7452,7 +7617,7 @@ esac
             snapshot_dir: None,
             accept_nonfriend_warning: false,
         };
-        let err = ui.press_save("방", 3).unwrap_err();
+        let err = ui.press_save("방", &save_target(3)).unwrap_err();
         assert!(err.contains("press-save"), "{err}");
         assert!(err.contains("row 3 is gone"), "{err}");
     }
@@ -7468,7 +7633,7 @@ esac
             "dialog-driver",
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
-[ "$3" = 1 ] && printf '{"ok":true}\n' && exit 0
+[ "$3" = v2:1 ] && printf '{"ok":true}\n' && exit 0
 printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","subrole":null,"titled":false,"texts":["Download a file from someone who is not a friend?"],"buttons":["Download","Cancel"]},"snapshot":"/s/dialog-1.json"}\n'
 "#,
         );
@@ -7480,7 +7645,7 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","subrole":null,"ti
         };
 
         assert_eq!(
-            ui.press_save("방", 0).unwrap(),
+            ui.press_save("방", &save_target(0)).unwrap(),
             PressReply {
                 dialog: Some(test_dialog()),
                 observed: None,
@@ -7488,11 +7653,14 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","subrole":null,"ti
                 confirmed: None,
             }
         );
-        assert_eq!(ui.press_save("방", 1).unwrap(), PressReply::default());
+        assert_eq!(
+            ui.press_save("방", &save_target(1)).unwrap(),
+            PressReply::default()
+        );
         let args = fs::read_to_string(binary.with_extension("args")).unwrap();
         assert_eq!(
             args.lines().next().unwrap(),
-            format!("press-save 방 0 --snapshot-dir {}", snapshots.display())
+            format!("press-save 방 v2:0 --snapshot-dir {}", snapshots.display())
         );
     }
 
@@ -7516,14 +7684,17 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
                 snapshot_dir: None,
                 accept_nonfriend_warning: on,
             };
-            assert_eq!(ui.press_save("방", 0).unwrap().confirmed, Some(true));
+            assert_eq!(
+                ui.press_save("방", &save_target(0)).unwrap().confirmed,
+                Some(true)
+            );
         }
         let args = fs::read_to_string(binary.with_extension("args")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             [
-                "press-save 방 0 --accept-nonfriend-warning",
-                "press-save 방 0"
+                "press-save 방 v2:0 --accept-nonfriend-warning",
+                "press-save 방 v2:0"
             ]
         );
     }
@@ -7571,7 +7742,10 @@ printf '{"ok":true,"dialog":{"owner":"sheet","role":"AXSheet","texts":[],"button
             }
         }
         let ui = SystemEventsUi { runner: &NeverRun };
-        assert!(ui.press_save("room", 0).unwrap_err().contains("disabled"));
+        assert!(ui
+            .press_save("room", &save_target(0))
+            .unwrap_err()
+            .contains("disabled"));
         assert!(ui.close_window("room").unwrap_err().contains("disabled"));
         let cfg = FilesConfig {
             helper: "system-events".into(),

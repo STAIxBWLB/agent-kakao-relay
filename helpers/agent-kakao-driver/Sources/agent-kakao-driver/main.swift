@@ -11,8 +11,8 @@
 // prints a single `{"error": "..."}` object and exits non-zero.
 //
 //   agent-kakao-driver rows <window title> [--last N]
-//   agent-kakao-driver press-save <window title> <row index> [--snapshot-dir DIR]
-//                                [--accept-nonfriend-warning]
+//   agent-kakao-driver press-save <window title> v2:<row index> [--snapshot-dir DIR]
+//                                [--accept-nonfriend-warning] < JSON {name,size_label}
 //   agent-kakao-driver scroll-bottom <window title>
 //   agent-kakao-driver close <window title>
 //   agent-kakao-driver close-strays
@@ -548,7 +548,7 @@ func flattenRows(_ element: AXUIElement, depth: Int = 0) -> [AXUIElement] {
 struct RowInfo {
     var texts: [String] = []
     var buttons: [String] = []
-    var hasSave = false
+    var saveButtons: [AXUIElement] = []
     var image = false
 }
 
@@ -571,7 +571,7 @@ func collect(_ element: AXUIElement, into info: inout RowInfo, depth: Int = 0) {
             if let label = title ?? description { info.buttons.append(label) }
             // `Save As` opens a panel and is never pressed; only an exact
             // `Save` counts.
-            if title == "Save" || description == "Save" { info.hasSave = true }
+            if (title ?? description) == "Save" { info.saveButtons.append(child) }
         case "AXImage":
             info.image = true
         default:
@@ -585,21 +585,6 @@ func rowInfo(_ row: AXUIElement) -> RowInfo {
     var info = RowInfo()
     collect(row, into: &info)
     return info
-}
-
-func firstSaveButton(in element: AXUIElement, depth: Int = 0) -> AXUIElement? {
-    if depth > 6 { return nil }
-    for child in children(element) {
-        let childRole = role(child)
-        if childRole == "AXRow" { continue }
-        if childRole == "AXButton",
-            text(child, "AXTitle") == "Save" || text(child, "AXDescription") == "Save"
-        {
-            return child
-        }
-        if let found = firstSaveButton(in: child, depth: depth + 1) { return found }
-    }
-    return nil
 }
 
 // MARK: - Subcommands
@@ -627,7 +612,7 @@ func commandRows(_ args: Args) {
                 "index": index,
                 "texts": info.texts,
                 "buttons": info.buttons,
-                "has_save": info.hasSave,
+                "has_save": info.saveButtons.count == 1,
                 "image": info.image,
                 "message_index": messageIndex,
                 "items": items,
@@ -640,8 +625,16 @@ func commandRows(_ args: Args) {
 }
 
 func commandPressSave(_ args: Args) {
-    guard args.positional.count >= 2, let index = Int(args.positional[1]), index >= 0 else {
-        fail("press-save needs a window title and a row index")
+    struct ExpectedFile: Decodable {
+        let name: String
+        let size_label: String
+    }
+    guard args.positional.count == 2, let index = checkedSaveIndex(args.positional[1]),
+        let expected = try? JSONDecoder().decode(
+            ExpectedFile.self, from: FileHandle.standardInput.readDataToEndOfFile()),
+        !expected.name.isEmpty, !expected.size_label.isEmpty
+    else {
+        fail("[REFUSED] press-save requires v2:INDEX and file name and size on stdin. Update the relay.")
     }
     let title = nfc(args.title())
     let app = kakaoElement()
@@ -654,13 +647,15 @@ func commandPressSave(_ args: Args) {
         fail("[REFUSED] \(problem) ('\(title)')")
     }
     let window = titled[0]
-    let rows = flattenRows(messageTable(window))
-    guard index < rows.count else { fail("row \(index) is gone") }
-    guard let button = firstSaveButton(in: rows[index]) else {
-        fail("row \(index) has no Save button")
-    }
     let main = mainWindow(in: app)
     let mainHadSheet = main.map { sheet(of: $0) != nil } ?? false
+    let rows = flattenRows(messageTable(window))
+    let changed = "[SAVE_ROW_CHANGED] file row no longer matches"
+    guard index < rows.count else { fail(changed) }
+    let info = rowInfo(rows[index])
+    guard info.saveButtons.count == 1, let button = info.saveButtons.first,
+        matchesSaveTarget(texts: info.texts, name: expected.name, size: expected.size_label)
+    else { fail(changed) }
     if let problem = dialogGuard(window, in: app) { fail("[REFUSED] \(problem) ('\(title)')") }
     // The last read before the Save: a room window read with no sheet, so
     // any sheet seen after the press is new (the warning's precondition).

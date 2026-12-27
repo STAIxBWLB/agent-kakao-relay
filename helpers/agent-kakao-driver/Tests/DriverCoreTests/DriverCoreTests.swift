@@ -6,6 +6,22 @@ import Testing
 
 let title = "Garden Club"
 
+@Test func saveChecksBothFileLabelsAndRejectsLegacyArguments() {
+    #expect(checkedSaveIndex("v2:3") == 3)
+    #expect(checkedSaveIndex("3") == nil)
+    #expect(checkedSaveIndex("v2:-1") == nil)
+    #expect(Int("v2:3") == nil)
+    let name = "résumé.pdf"
+    let row = ["Author", name.decomposedStringWithCanonicalMapping, "Expiry : ~8/26/2026", "Size: 4 KB"]
+    #expect(matchesSaveTarget(texts: row, name: name, size: "4 KB"))
+    #expect(matchesSaveTarget(texts: [name, "크기: 4 KB"], name: name, size: "4 KB"))
+    #expect(!matchesSaveTarget(texts: row, name: "other.pdf", size: "4 KB"))
+    #expect(!matchesSaveTarget(texts: row, name: name, size: "5 KB"))
+    #expect(!matchesSaveTarget(texts: [name, "other.pdf", "Size: 4 KB"], name: name, size: "4 KB"))
+    #expect(!matchesSaveTarget(texts: [name], name: name, size: "4 KB"))
+    #expect(!matchesSaveTarget(texts: row + ["Size: 4 KB"], name: name, size: "4 KB"))
+}
+
 @Test func roomTitlesAreReservedBeforeOptionParsing() {
     let parsed = leadingRoomTitle(command: "send", arguments: ["--limit", "--kind", "group"])
     #expect(parsed.title == "--limit")
