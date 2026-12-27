@@ -22,6 +22,21 @@ let title = "Garden Club"
     #expect(!matchesSaveTarget(texts: row + ["Size: 4 KB"], name: name, size: "4 KB"))
 }
 
+@Test func saveChecksTheFilePositionEvenWhenTheSenderHasTheSameName() {
+    let same = ["Reed", "Reed", "Size: 4 KB"]
+    #expect(matchesSaveTarget(texts: same, name: "Reed", size: "4 KB"))
+    for file in ["Sprout", "~draft", "Expiry : notes", "만료 : 계획"] {
+        let shifted = ["Reed", file, "Size: 4 KB"]
+        #expect(!matchesSaveTarget(texts: shifted, name: "Reed", size: "4 KB"))
+        #expect(matchesSaveTarget(texts: shifted, name: file, size: "4 KB"))
+    }
+    for expiry in ["Expiry : ~13/40/2026", "만료 : ~2026.8.26", "~2026-08-26"] {
+        let row = ["Reed", "Sprout", expiry, "크기: 4 KB"]
+        #expect(!matchesSaveTarget(texts: row, name: "Reed", size: "4 KB"))
+        #expect(matchesSaveTarget(texts: row, name: "Sprout", size: "4 KB"))
+    }
+}
+
 @Test func roomTitlesAreReservedBeforeOptionParsing() {
     let parsed = leadingRoomTitle(command: "send", arguments: ["--limit", "--kind", "group"])
     #expect(parsed.title == "--limit")

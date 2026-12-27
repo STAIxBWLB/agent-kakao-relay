@@ -83,7 +83,7 @@ const MAX_ROW_RELISTS: usize = 2;
 /// Native accessibility driver (`helpers/agent-kakao-driver`), looked up by
 /// this name.
 pub const DRIVER_NAME: &str = "agent-kakao-driver";
-/// Marks a driver call the relay cut off at its time bound.
+/// The driver or one of its Accessibility calls reached its time bound.
 pub const DRIVER_TIMEOUT: &str = "[TIMEOUT]";
 /// The same binary's earlier name. Still accepted as a
 /// `files.helper` value; a binary of that name is no longer run.
@@ -2312,7 +2312,7 @@ pub(crate) fn run_driver(
     run_driver_with_input(binary, args, None, timeout)
 }
 
-/// `run_driver` with `input` on the driver's stdin (`send`'s text).
+/// `run_driver` with text for `send` or a file target for `press-save` on stdin.
 pub(crate) fn run_driver_with_input(
     binary: &Path,
     args: &[&str],
@@ -2744,26 +2744,34 @@ pub fn capture_room(
         };
         *cause = Some(err.clone());
     }
-    let mut scroll_refused = false;
-    if let Err(err) = ui.scroll_to_bottom(room) {
-        report.scroll_failed = true;
-        // A driver refusal is final for the room: no listing, no press,
-        // and no close unless it is about a dialog elsewhere.
-        scroll_refused = err.contains("[REFUSED]");
-        if err.contains(DIALOG_OPEN) {
-            report.dialog_refusals += 1;
-        } else {
-            report.keep_windows = scroll_refused;
-        }
-        report
-            .errors
-            .push(format!("scroll {room} to bottom: {err}"));
-    }
     match cfg.download_dir_path() {
         None => report
             .errors
             .push(format!("files.download_dir is not set; {room} skipped")),
         Some(download_dir) => {
+            // The folder may have become inaccessible since cycle preflight.
+            // Reopen it before scrolling without scanning every entry again.
+            if let Err(err) = fs::read_dir(&download_dir) {
+                let error = download_error(&download_dir, err);
+                report.deferred = Some(error.clone());
+                report.errors.push(error);
+                return counts.finish(report);
+            }
+            let mut scroll_refused = false;
+            if let Err(err) = ui.scroll_to_bottom(room) {
+                report.scroll_failed = true;
+                // A driver refusal is final for the room: no listing, no press,
+                // and no close unless it is about a dialog elsewhere.
+                scroll_refused = err.contains("[REFUSED]");
+                if err.contains(DIALOG_OPEN) {
+                    report.dialog_refusals += 1;
+                } else {
+                    report.keep_windows = scroll_refused;
+                }
+                report
+                    .errors
+                    .push(format!("scroll {room} to bottom: {err}"));
+            }
             let downloads = Downloads {
                 root: &download_dir,
                 room_folders: cfg.room_folders,
@@ -5279,7 +5287,44 @@ pub(crate) mod tests {
             "{:?}",
             report.errors
         );
-        assert!(!ui.calls().contains(&"close".to_string()));
+        assert!(ui.calls().is_empty());
+    }
+
+    #[test]
+    fn unavailable_file_storage_stops_before_any_file_ui_call() {
+        let temp = TempDir::new().unwrap();
+        let downloads = temp.path().join("downloads");
+        let ui = FakeUi::new(&downloads, vec![verified_rows()[0].clone()]);
+        for cause in ["download folder", RECEIPTS, "files.json"] {
+            if cause != "download folder" {
+                fs::create_dir_all(&downloads).unwrap();
+                fs::create_dir(temp.path().join(cause)).unwrap();
+            }
+            let mut ring = FileRing::load(temp.path());
+            let report = capture_room(
+                &ui,
+                &mut ring,
+                &files_config(&downloads),
+                "Garden",
+                "garden",
+                temp.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(
+                report
+                    .deferred
+                    .as_deref()
+                    .is_some_and(|e| e.contains(cause)),
+                "{report:?}"
+            );
+            assert!(ui.calls().is_empty(), "{cause}");
+            if cause != "download folder" {
+                fs::remove_dir(temp.path().join(cause)).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -6133,6 +6178,8 @@ pub(crate) mod tests {
             reloaded.pending_for("방")[0].awaiting.as_deref(),
             Some(AWAITING_PRESS_UNKNOWN)
         );
+        assert!(reloaded.receipts.is_empty());
+        assert!(reloaded.claimed_paths.is_empty() && reloaded.claimed_files.is_empty());
         assert!(
             reloaded.has_awaiting(),
             "next-room guard must keep stray windows"
@@ -7878,9 +7925,12 @@ esac
                 snapshot_dir: None,
                 accept_nonfriend_warning: false,
             };
+            let state_dir = temp.path().join("state");
+            fs::create_dir(&state_dir).unwrap();
+            let mut ring = FileRing::load(&state_dir);
             let report = capture_room(
                 &ui,
-                &mut FileRing::default(),
+                &mut ring,
                 &files_config(&downloads),
                 "Garden",
                 "garden",
@@ -7901,6 +7951,16 @@ esac
             if moving {
                 assert_eq!(lists.lines().count(), 3);
                 assert!(!presses.exists());
+                assert!(!state_dir.join(RECEIPTS).exists());
+                assert!(manifest_lines(temp.path()).is_empty());
+                for current in [&ring, &FileRing::load(&state_dir)] {
+                    assert!(current.read_error.is_none());
+                    assert!(current.pending_for("Garden").is_empty());
+                    assert!(current.pending_aliases.is_empty());
+                    assert!(current.receipts.is_empty());
+                    assert!(current.claimed_paths.is_empty() && current.claimed_files.is_empty());
+                    assert_eq!(current.ring_len("Garden"), 0);
+                }
                 assert_eq!(report.captured, 0);
                 assert!(report
                     .errors

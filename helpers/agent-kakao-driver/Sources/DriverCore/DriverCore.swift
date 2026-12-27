@@ -351,10 +351,10 @@ public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bo
         return false
     }
     var candidate = index - 1
-    let previous = labels[candidate]
-    if previous.hasPrefix("~") || previous.hasPrefix("Expiry :") || previous.hasPrefix("Expiry:")
-        || previous.hasPrefix("만료 :") || previous.hasPrefix("만료:")
-    {
+    // Like files::expiry_parts, skip only a complete date annotation.
+    // Skipping a filename such as "~draft" would compare the sender instead.
+    let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[0-9]+[./-][0-9]+[./-][0-9]+$"#
+    if labels[candidate].range(of: expiry, options: .regularExpression) != nil {
         guard candidate > 0 else { return false }
         candidate -= 1
     }

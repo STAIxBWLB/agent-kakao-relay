@@ -556,6 +556,25 @@ fn poll_once_with_guard(
     // close path closes that window, so it needs a backend that can close.
     let expand_on = config.collect.expand_long && can_close && !ui_disabled();
 
+    // Check file storage before the first driver call. A file outage
+    // defers just the file pass. Pending confirmations protect windows
+    // from the chats-tab guard even when capture is disabled.
+    let mut file_ring = files::FileRing::load(state_dir);
+    let unavailable = file_ring.read_error.clone().or_else(|| {
+        config
+            .files_download_dir()
+            .filter(|_| files_requested)
+            .and_then(|dir| files::dir_snapshot(&dir).err())
+    });
+    if let Some(reason) = unavailable {
+        let error = format!("files: no file saved: {reason}");
+        state::log_line(state_dir, &error);
+        runtime.push_error(error);
+        report.files_deferred = Some(reason);
+        files_on = false;
+        files_requested = false;
+    }
+
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
     // also blocks on a missing or ungranted driver.
@@ -570,25 +589,6 @@ fn poll_once_with_guard(
     if let Some(reason) = probe.block {
         driver_blocked(&mut report, runtime, state_dir, reason);
         return report;
-    }
-    // Before the first guard: an awaiting Save confirmation turns off its
-    // stray-window close.
-    let mut file_ring = files::FileRing::load(state_dir);
-    // Check shared storage once per cycle, before reconciling or pressing
-    // anything. A file outage must not interrupt the message pass.
-    let unavailable = file_ring.read_error.clone().or_else(|| {
-        config
-            .files_download_dir()
-            .filter(|_| files_requested)
-            .and_then(|dir| files::dir_snapshot(&dir).err())
-    });
-    if let Some(reason) = unavailable {
-        let error = format!("files: no file saved: {reason}");
-        state::log_line(state_dir, &error);
-        runtime.push_error(error);
-        report.files_deferred = Some(reason);
-        files_on = false;
-        files_requested = false;
     }
     // An unavailable main window is a blocked collection, not 49 unrelated
     // room failures. Do not consume the daily run while recovery is needed.
@@ -6342,6 +6342,30 @@ esac
     }
 
     #[test]
+    fn file_preflight_precedes_even_a_blocking_driver_status() {
+        for cause in ["download folder", "files.json", "file-receipts.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &[BUDDY]);
+            if cause == "download folder" {
+                std::fs::remove_dir(downloads).unwrap();
+            } else {
+                std::fs::create_dir(dir.join(cause)).unwrap();
+            }
+            set_status_reply(client.driver(), r#"{"error":"unavailable"}"#);
+            let mut runtime = RuntimeInfo::default();
+            let report = guarded_cycle(dir, &config, &client, &mut runtime, &mut |_| {
+                panic!("guard reached after failed status")
+            });
+            assert!(report.collection_blocked);
+            assert!(report
+                .files_deferred
+                .as_deref()
+                .is_some_and(|e| e.contains(cause)));
+        }
+    }
+
+    #[test]
     fn unavailable_download_folder_defers_once_without_losing_messages() {
         use std::os::unix::fs::PermissionsExt;
         for missing in [true, false] {
@@ -6360,7 +6384,7 @@ esac
                     .unwrap();
             }
             assert!(room.read > 0 && runtime.room_counts.len() == 2);
-            assert!(!calls.iter().any(|call| call == "save"));
+            assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
             let needle = format!("cannot read download folder {}", downloads.display());
             assert_eq!(
                 runtime
@@ -6387,7 +6411,7 @@ esac
         let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(room.read > 0);
-        assert!(!calls.iter().any(|call| call == "save"));
+        assert!(calls.iter().all(|call| call == "close"), "{calls:?}");
         assert_eq!(
             runtime
                 .errors
