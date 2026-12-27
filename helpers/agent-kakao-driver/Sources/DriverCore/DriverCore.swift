@@ -154,6 +154,39 @@ public func setupInfo(running: Bool, mainLabels: [String]?) -> (reason: SetupInf
     return (.ready, labels.contains("채팅") ? "ko" : "en")
 }
 
+/// One setup-info observation. The reader must preserve failed AX requests as
+/// nil. Only a complete read can establish an absent window or Chats label.
+public func setupWindowInfo<Element>(
+    app: Element, read: (Element, [String]) -> [String: AnyObject]?
+) -> (reason: SetupInfoReason, language: String) {
+    let failed = (SetupInfoReason.inspectionFailed, "unknown")
+    guard let windows = read(app, ["AXWindows"])?["AXWindows"] as? [Element] else { return failed }
+    for window in windows {
+        guard let attrs = read(window, ["AXTitle", "AXSubrole"]),
+            let title = attrs["AXTitle"] as? String, let subrole = attrs["AXSubrole"] as? String
+        else { return failed }
+        // Match mainWindow(in:) exactly. The broader status probe can also
+        // use an identifier, which is not sufficient for guided setup.
+        guard title == "KakaoTalk", subrole == "AXStandardWindow" else { continue }
+        guard let children = read(window, ["AXChildren"])?["AXChildren"] as? [Element]
+        else { return failed }
+        var labels: [String] = []
+        for child in children {
+            guard let role = read(child, ["AXRole"])?["AXRole"] as? String, !role.isEmpty
+            else { return failed }
+            guard role == "AXStaticText" else { continue }
+            guard let text = read(child, ["AXValue", "AXTitle"]) else { return failed }
+            if let value = text["AXValue"] as? String, !value.isEmpty {
+                labels.append(value)
+            } else if let title = text["AXTitle"] as? String, !title.isEmpty {
+                labels.append(title)
+            }
+        }
+        return setupInfo(running: true, mainLabels: labels)
+    }
+    return setupInfo(running: true, mainLabels: nil)
+}
+
 /// What `open` does once the chat list is scanned.
 public enum OpenPlan: Equatable {
     /// Not exactly one row to act on (several rows, a row whose kind cannot

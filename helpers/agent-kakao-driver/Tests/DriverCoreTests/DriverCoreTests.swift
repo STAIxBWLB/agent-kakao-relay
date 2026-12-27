@@ -163,6 +163,47 @@ func refused(_ decision: InputDecision) -> Bool {
     }
 }
 
+@Test func setupWindowInspectionPreservesReadFailures() {
+    // Exercise the same window and direct-child reads as setup-info. A
+    // successful read may omit an optional value. A failed read returns nil.
+    func inspect(
+        windows: [String] = ["window"], children: [String] = ["label"],
+        value: String = "Chats", title: String? = nil, failure: String? = nil
+    ) -> SetupInfoReason {
+        let nodes: [String: [String: AnyObject]] = [
+            "app": ["AXWindows": windows as NSArray],
+            "window": [
+                "AXTitle": "KakaoTalk" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+                "AXChildren": children as NSArray,
+            ],
+            "other": ["AXTitle": "Garden Club" as NSString, "AXSubrole": "AXStandardWindow" as NSString],
+            "label": ["AXRole": "AXStaticText" as NSString, "AXValue": value as NSString],
+            "button": ["AXRole": "AXButton" as NSString, "AXTitle": "Chats" as NSString],
+        ]
+        return setupWindowInfo(app: "app") { node, keys in
+            if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
+            var attrs = nodes[node] ?? [:]
+            if node == "label" { attrs["AXTitle"] = title as NSString? }
+            return attrs.filter { keys.contains($0.key) }
+        }.reason
+    }
+
+    for failure in [
+        "app.AXWindows", "window.AXTitle", "window.AXSubrole", "window.AXChildren",
+        "label.AXRole", "label.AXValue", "label.AXTitle",
+    ] {
+        #expect(inspect(value: "", title: "Chats", failure: failure) == .inspectionFailed)
+    }
+    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(windows: []) == .noMainWindow)
+    #expect(inspect(windows: ["other"]) == .noMainWindow)
+    #expect(inspect(children: []) == .chatsLabelNotFound)
+    #expect(inspect(children: ["button"]) == .chatsLabelNotFound)
+    #expect(inspect(value: "Friends", title: "Chats") == .chatsLabelNotFound)
+    #expect(inspect(value: "", title: "채팅") == .ready)
+    #expect(inspect() == .ready)
+}
+
 /// On the Friends tab a 1:1 title can match a friend row.
 @Test func refusesOffTheChatsTab() {
     for input in [ChatListInput.select, .returnKey] {

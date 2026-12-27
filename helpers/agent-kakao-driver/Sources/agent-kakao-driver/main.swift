@@ -2215,9 +2215,10 @@ func commandSetupInfo() {
             activate(running)
             let app = appElement(running, timeout: nativeMessagingTimeout)
             _ = waitFor(3) {
-                guard let main = mainWindow(in: app) else { return false }
-                info = setupInfo(running: true, mainLabels: mainLabels(main))
-                return info.reason == .ready
+                let observation = setupWindowInfo(app: app, read: probeAttrs)
+                guard observation.reason != .noMainWindow else { return false }
+                info = observation
+                return info.reason == .ready || info.reason == .inspectionFailed
             }
         } else {
             info.reason = .inspectionFailed
