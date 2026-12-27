@@ -22,6 +22,15 @@ For anyone who reviews a pull request, person or tool.
 
 Keep the evidence for each exact commit and archive together. All boxes start open, including on a successful CI run. Do not post personal paths, identities, credential values or private scan results.
 
+### Before choosing a release revision
+
+An integration build may contain later experiments. Review the diff against the scope in [#1](https://github.com/STAIxBWLB/agent-kakao-relay/issues/1) before choosing a release commit. The default-off photo and skip settings do not authorize their inclusion or activation.
+
+- [ ] Run the isolated tests on the exact commit. Check KST message IDs, local midnight, both daylight saving transitions and a daily retry after a rapid pause and resume. A room already skipped under the configured policy counts as decided for that daily run.
+- [ ] Check the [offline migration rehearsal](docs/migration.md) with synthetic data. A repeated filename with a new expiry must be saved once. A repeated run must leave the same manifest and message IDs.
+- [ ] Use a clean account to follow the [first-use guide](README.md#first-use-on-a-clean-mac). Record the OS, architecture, app version, interface language, launch context and grant states. Test cancellation, one consenting test room, a restart and removal. Verify that collected content remains. Keep test identities, paths and message data private.
+- [ ] Confirm naming, redistribution and the private reporting route. Keep publication, production migration and any external delivery as separate decisions.
+
 ### Before signing
 
 - [ ] Check repository protection in Settings. Require review and `ci-ok` on main, restrict creation, movement and deletion of `v*` tags to maintainers and require a human reviewer for the `release-signing` environment on these tags. Record any unavailable protections and stop if they cannot enforce this boundary. The workflow cannot configure repository protections.
