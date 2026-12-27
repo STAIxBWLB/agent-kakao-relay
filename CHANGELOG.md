@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (unreleased)
 
 - Confirmed uninstall removes the relay's backups of damaged `dedupe.json` and `files.json` snapshots, which can contain room titles and pending filenames. Declining guided setup exits successfully.
 - The saved heartbeat includes `kakao.block` so localized status reports collection blocks. The version 1 health report is unchanged.
