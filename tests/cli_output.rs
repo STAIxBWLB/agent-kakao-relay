@@ -190,6 +190,142 @@ fn trap_desktop_probes(home: &Path) {
 }
 
 #[test]
+fn health_is_offline_read_only_and_private_even_on_operational_errors() {
+    use serde_json::{json, Value};
+    let home = tempfile::tempdir().unwrap();
+    trap_desktop_probes(home.path());
+    let profile = home.path().join(".agent-kakao-relay");
+    let config = profile.join("config.yaml");
+    let file = home.path().join("fixture-bus/status/relay.json");
+    let state = profile.join("state");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let check = |state: &str, reasons: &[&str], dated| {
+        let before = contents(home.path());
+        let out = cli(home.path(), &["status", "--health", "--color=always"])
+            .env("FORCE_COLOR", "1")
+            .env("PATH", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(state != "running")),
+            "{out:?}"
+        );
+        assert_eq!(contents(home.path()), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(
+            !text.contains("fixture-") && !text.contains('/') && !text.contains(char::from(27))
+        );
+        let report: Value = serde_json::from_str(&text).unwrap();
+        let age = &report["heartbeat_age_seconds"];
+        assert!(if dated { age.is_i64() } else { age.is_null() });
+        assert_eq!(
+            report,
+            json!({"version":1,"state":state,"heartbeat_age_seconds":age,"reasons":reasons})
+        );
+    };
+    check("indeterminate", &["config_missing"], false);
+    assert!(!profile.exists());
+    fs::create_dir_all(&config).unwrap();
+    check("indeterminate", &["config_unreadable"], false);
+    fs::remove_dir(&config).unwrap();
+    fs::write(&config, "read_limit: fixture-invalid").unwrap();
+    check("indeterminate", &["config_invalid"], false);
+    fs::write(
+        &config,
+        format!(
+            "sync_root: ~/fixture-bus\nui: {{bind: '{}', token: fixture-token}}\n",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    check("indeterminate", &["heartbeat_missing"], false);
+    assert!(!home.path().join("fixture-bus").exists() && !state.exists());
+    fs::create_dir_all(&file).unwrap();
+    check("indeterminate", &["heartbeat_unreadable"], false);
+    fs::remove_dir(&file).unwrap();
+    for bad in [
+        "fixture-private error",
+        "[]",
+        "{}",
+        r#"{"state":"fixture-private"}"#,
+    ] {
+        fs::write(&file, bad).unwrap();
+        check("indeterminate", &["heartbeat_invalid"], false);
+    }
+    let mut beat = json!({
+        "state":"running", "heartbeat_at":chrono::Utc::now().to_rfc3339(),
+        "rooms":[{"name":"fixture-title","message":"fixture-message"}],
+        "last_error":"fixture-error", "kakao":{"ready":false, "detail":"fixture-detail"}
+    });
+    fs::write(&file, beat.to_string()).unwrap();
+    check("running", &[], true);
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(state.join("paused")).unwrap();
+    check("indeterminate", &["flags_unreadable"], true);
+    fs::remove_dir(state.join("paused")).unwrap();
+    fs::write(state.join("paused"), "fixture-local").unwrap();
+    check("transitioning", &["pause_mismatch"], true);
+    beat["state"] = json!("paused");
+    fs::write(&file, beat.to_string()).unwrap();
+    check("paused", &["paused"], true);
+    fs::write(state.join("room-rename.json"), "fixture-journal").unwrap();
+    beat["sync_root_writable"] = json!(false);
+    fs::write(&file, beat.to_string()).unwrap();
+    check(
+        "blocked",
+        &["rename_pending", "storage_unwritable", "paused"],
+        true,
+    );
+    beat["heartbeat_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(&file, beat.to_string()).unwrap();
+    check(
+        "stale",
+        &[
+            "heartbeat_stale",
+            "rename_pending",
+            "storage_unwritable",
+            "paused",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn health_rejects_mode_conflicts_without_echoing_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["status", "--health", "--json"][..],
+        &["status", "--json", "--health"],
+        &["status", "--health", "--health"],
+        &["status", "--health", "/fixture-secret"],
+        &["status", "--health=fixture-secret"],
+        &["status", "--health", "--color=fixture-secret"],
+    ] {
+        let out = cli(home.path(), args)
+            .env("FORCE_COLOR", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("Usage:")
+                && !stderr.contains("fixture-")
+                && !stderr.contains(char::from(27))
+        );
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn relocated_relay_resolves_the_installed_driver_without_a_checkout() {
     use std::os::unix::fs::PermissionsExt;
     let home = setup();
@@ -1382,13 +1518,46 @@ fn a_heartbeat_that_cannot_be_read_is_not_a_missing_one() {
 }
 
 #[test]
+fn registration_validates_all_options_before_loading_config_or_connecting() {
+    let home = tempfile::tempdir().unwrap();
+    let help = run(&mut cli(home.path(), &["rooms", "add", "--help"]));
+    assert!(help.contains("--kind direct|group") && help.contains("--priority high|medium|low"));
+    assert!(unwrapped(&help).contains("mark messages as read"));
+    for args in [
+        &["add"][..],
+        &["add", " "],
+        &["add", "Title", "--kind"],
+        &["add", "Title", "--kind", "unknown"],
+        &["add", "Title", "--kind", "group", "--kind", "group"],
+        &["add", "Title", "--kind", "--ascii", "direct"],
+        &["add", "Title", "--kind", "--help"],
+        &["add", "Title", "--priority"],
+        &["add", "Title", "--priority", "urgent"],
+        &["add", "Title", "--priority", "high", "--priority", "low"],
+        &["add", "Title", "--priority", "--color=never", "low"],
+        &["add", "Title", "--kind", "--priority", "high"],
+        &["add", "Title", "--send-allowed"],
+        &["add", "Title", "extra"],
+        &["disable", "Title", "--kind", "direct"],
+        &["rename", "Title", "Other", "--priority", "high"],
+    ] {
+        let out = cli(home.path(), &["rooms"]).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+        assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("Usage:"));
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn rooms_commands_use_the_authenticated_daemon_and_revision() {
     exercise_room_client(true);
     exercise_room_client(false);
 }
 
 fn exercise_room_client(explicit: bool) {
+    use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
+    use unicode_normalization::UnicodeNormalization;
     let home = setup();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let profile = home.path().join(".agent-kakao-relay");
@@ -1402,15 +1571,27 @@ fn exercise_room_client(explicit: bool) {
     }
     let server = std::thread::spawn(move || {
         let mut renamed = false;
-        for expected in [
-            "POST /api/rooms/add",
+        let mut additions = [
+            json!({"name":"Alpha"}),
+            json!({"name":"연습 방","kind":"group","priority":"high"}),
+            json!({"name":"연습 방","kind":"group","priority":"low"}),
+            json!({"name":"--kind","priority":"medium"}),
+            json!({"name":"--help","kind":"direct"}),
+            json!({"name":"--ascii"}),
+            json!({"name":"Conflict","kind":"direct"}),
+            json!({"name":"Ambiguous","kind":"group"}),
+            json!({"name":"Drop","priority":"low"}),
+        ]
+        .into_iter();
+        // The GET after a lost reply catches a retry or an extra fallback POST.
+        for expected in std::iter::repeat_n("POST /api/rooms/add", additions.len()).chain([
             "GET /api/rooms",
             "POST /api/rooms/save",
             "GET /api/rooms",
             "POST /api/rooms/rename",
             "GET /api/rooms",
             "POST /api/rooms/rename",
-        ] {
+        ]) {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut headers = String::new();
@@ -1431,10 +1612,27 @@ fn exercise_room_client(explicit: bool) {
                 .unwrap();
             let mut body = vec![0; size];
             reader.read_exact(&mut body).unwrap();
+            let mut response = None;
             if size > 0 {
                 let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 if expected.ends_with("add") {
-                    assert_eq!(payload["name"], "Alpha");
+                    assert_eq!(payload, additions.next().unwrap());
+                    response = match payload["name"].as_str().unwrap() {
+                        "연습 방" if payload["priority"] == "low" => Some((
+                            "200 OK",
+                            r#"{"registration":{"status":"already_registered"},"rooms":[{"configured":true,"name":"연습 방","managed":false,"send_allowed":true,"priority":"high"}]}"#,
+                        )),
+                        "Conflict" => Some((
+                            "409 Conflict",
+                            r#"{"code":"kind_conflict","message":"The registered room has a different or unknown kind","action":"review_registered_room"}"#,
+                        )),
+                        "Ambiguous" => Some((
+                            "400 Bad Request",
+                            r#"{"code":"ambiguous_room","message":"Exact room validation was refused","detail":"Title is ambiguous","action":"review_exact_name_kind_and_kakao"}"#,
+                        )),
+                        "Drop" => continue,
+                        _ => None,
+                    };
                 } else {
                     assert_eq!(payload["revision"], "version");
                     if expected.ends_with("rename") {
@@ -1445,7 +1643,9 @@ fn exercise_room_client(explicit: bool) {
                     }
                 }
             }
-            let (status, data) = if renamed && expected.ends_with("rename") {
+            let (status, data) = if let Some(reply) = response {
+                reply
+            } else if renamed && expected.ends_with("rename") {
                 (
                     "500 Internal Server Error",
                     r#"{"message":"Collection stopped","detail":"Storage full","committed":true,"action":"restart_relay"}"#,
@@ -1466,9 +1666,47 @@ fn exercise_room_client(explicit: bool) {
             .unwrap();
         }
     });
+    let add = |args: &[&str], code: i32, expected: &str| {
+        let out = cli(home.path(), &["rooms", "add"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let (message, other) = if code == 0 {
+            (out.stdout, out.stderr)
+        } else {
+            (out.stderr, out.stdout)
+        };
+        let text = unwrapped(&String::from_utf8(message).unwrap());
+        assert!(
+            other.is_empty() && !text.contains("synthetic") && text.contains(expected),
+            "{text}"
+        );
+    };
+    let decomposed = "  연습 방  ".nfd().collect::<String>();
+    add(&["Alpha"], 0, "Room registered");
+    add(
+        &[&decomposed, "--kind", "group", "--priority", "high"],
+        0,
+        "Room registered",
+    );
+    add(
+        &["연습 방", "--priority", "low", "--kind", "group"],
+        0,
+        "Collection is off",
+    );
+    add(&["--kind", "--priority", "medium"], 0, "Room registered");
+    add(&["--", "--help", "--kind", "direct"], 0, "Room registered");
+    add(&["--", "--ascii"], 0, "Room registered");
+    add(
+        &["Conflict", "--kind", "direct"],
+        1,
+        "settings are unchanged",
+    );
+    add(&["Ambiguous", "--kind", "group"], 1, "Title is ambiguous");
+    add(&["Drop", "--priority", "low"], 1, "outcome unknown");
     for args in [
-        &["rooms", "add", "Alpha"][..],
-        &["rooms", "disable", "Alpha"],
+        &["rooms", "disable", "Alpha"][..],
         &["rooms", "rename", "Alpha", "Beta"],
     ] {
         let text = run(&mut cli(home.path(), args));

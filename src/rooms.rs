@@ -523,7 +523,7 @@ pub fn publish_joined(
             scan.rooms.len()
         ));
     }
-    let previous = read_rooms_file(sync_root);
+    let previous = read_rooms_file(sync_root)?;
     let file = rooms_file(
         merge(scan, config, previous.as_ref()),
         scan.unnamed_rows,
@@ -538,10 +538,8 @@ pub(crate) fn refresh_activity(
     root: &Path,
     config: &Config,
     scan: &JoinedScan,
+    mut file: RoomsFile,
 ) -> Result<(), String> {
-    let Some(mut file) = read_rooms_file(root) else {
-        return Ok(());
-    };
     let mut changed = false;
     for (row, ambiguous) in by_title(scan, config) {
         if ambiguous {
@@ -592,9 +590,30 @@ pub(crate) fn valid_slug(slug: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-pub fn read_rooms_file(sync_root: &Path) -> Option<RoomsFile> {
-    let raw = std::fs::read_to_string(sync_root.join("rooms/rooms.json")).ok()?;
-    let mut file: RoomsFile = serde_json::from_str(&raw).ok()?;
+/// Only an absent file is a fresh registry. Rename needs the original
+/// assignments so it can refuse unsafe slugs instead of deriving new ones.
+pub(crate) fn read_registry(sync_root: &Path) -> Result<Option<RoomsFile>, String> {
+    let input = match crate::atomic_file::open_regular(&sync_root.join("rooms/rooms.json")) {
+        Ok(input) => input,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Cannot read rooms/rooms.json ({error}). Check access and restore the registry before retrying."
+            ))
+        }
+    };
+    serde_json::from_reader(std::io::BufReader::new(input)).map(Some).map_err(|error| {
+        format!(
+            "Cannot load rooms/rooms.json at line {}, column {}. Check access and restore a valid registry before retrying.",
+            error.line(), error.column()
+        )
+    })
+}
+
+pub fn read_rooms_file(sync_root: &Path) -> Result<Option<RoomsFile>, String> {
+    let Some(mut file) = read_registry(sync_root)? else {
+        return Ok(None);
+    };
     // Reserve all valid published slugs before deriving replacements, so a
     // corrupted earlier entry cannot take a later room's established path.
     let mut taken: HashSet<String> = file
@@ -610,7 +629,7 @@ pub fn read_rooms_file(sync_root: &Path) -> Option<RoomsFile> {
             taken.insert(room.slug.clone());
         }
     }
-    Some(file)
+    Ok(Some(file))
 }
 
 fn warn_invalid_slug_once(name: &str, slug: &str) {
@@ -720,8 +739,8 @@ mod tests {
         write_rooms_file(tmp.path(), &file).unwrap();
         let mut recent = scan_row("Beta", 0, None);
         recent.last_activity = Some(date(2026, 9, 4));
-        refresh_activity(tmp.path(), &cfg, &joined(vec![recent])).unwrap();
-        let saved = read_rooms_file(tmp.path()).unwrap();
+        refresh_activity(tmp.path(), &cfg, &joined(vec![recent]), file).unwrap();
+        let saved = read_rooms_file(tmp.path()).unwrap().unwrap();
         assert_eq!(saved.rooms.len(), 2);
         assert_eq!(saved.rooms[1].last_activity.as_deref(), Some("2026-09-04"));
         assert_eq!(saved.rooms[1].scan_row, Some(1));
@@ -1047,7 +1066,7 @@ chats:
         let raw =
             serde_json::to_vec(&serde_json::json!({"updated_at": "x", "rooms": entries})).unwrap();
         crate::atomic_file::write_atomic(&temp.path().join("rooms/rooms.json"), &raw).unwrap();
-        let file = read_rooms_file(temp.path()).unwrap();
+        let file = read_rooms_file(temp.path()).unwrap().unwrap();
         assert_eq!(file.rooms.last().unwrap().slug, "room-0");
         let mut taken = HashSet::from(["room-0".to_string()]);
         for room in &file.rooms[..invalid.len()] {
@@ -1061,7 +1080,7 @@ chats:
             assert!(path.starts_with(temp.path().join("messages")));
             taken.insert(room.slug.clone());
         }
-        let reread = read_rooms_file(temp.path()).unwrap();
+        let reread = read_rooms_file(temp.path()).unwrap().unwrap();
         assert_eq!(
             file.rooms.iter().map(|r| &r.slug).collect::<Vec<_>>(),
             reread.rooms.iter().map(|r| &r.slug).collect::<Vec<_>>()
@@ -1074,7 +1093,7 @@ chats:
         let legacy = br#"{"updated_at": "2026-08-01T00:00:00+09:00", "rooms": [{"name":"x","slug":"x","managed":true,"send_allowed":false,"priority":"medium"}]}"#;
         crate::atomic_file::write_atomic(&temp.path().join("rooms/rooms.json"), legacy).unwrap();
 
-        let file = read_rooms_file(temp.path()).unwrap();
+        let file = read_rooms_file(temp.path()).unwrap().unwrap();
         assert_eq!(file.rooms.len(), 1);
         assert_eq!(file.rooms[0].last_activity, None);
         assert_eq!(file.rooms[0].scan_row, None);
@@ -1225,7 +1244,7 @@ chats:
         // A file from before the field existed has no mark: nothing is ambiguous.
         let legacy = br#"{"updated_at": "x", "rooms": [{"name":"x","slug":"x","managed":true,"send_allowed":true,"priority":"medium"}]}"#;
         crate::atomic_file::write_atomic(&temp.path().join("rooms/rooms.json"), legacy).unwrap();
-        assert!(!read_rooms_file(temp.path()).unwrap().rooms[0].ambiguous);
+        assert!(!read_rooms_file(temp.path()).unwrap().unwrap().rooms[0].ambiguous);
     }
 
     /// The native scan of a chat list with same-titled rooms publishes,

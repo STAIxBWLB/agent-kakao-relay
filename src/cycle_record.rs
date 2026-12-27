@@ -221,6 +221,10 @@ pub struct Night {
     /// Of the last cycle that attempted a room.
     pub rooms_read: usize,
     pub rooms_failed: usize,
+    /// Highest single-cycle count. Older records and nights without a room
+    /// attempt have no observation, which is distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rooms_truncated: Option<usize>,
     /// Summed over the night's cycles.
     pub new_messages: usize,
     pub files_captured: u32,
@@ -247,7 +251,11 @@ pub fn nights(state_dir: &Path) -> Result<Vec<Night>, String> {
 
 /// Add a scheduled cycle to its night. A night that was retried after a block
 /// stays one entry. A corrupt file is logged and starts empty.
-pub fn record_night(state_dir: &Path, entry: &CycleEntry) -> Result<(), String> {
+pub fn record_night(
+    state_dir: &Path,
+    entry: &CycleEntry,
+    rooms_truncated: usize,
+) -> Result<(), String> {
     let path = history_path(state_dir);
     let mut nights: Vec<Night> = match read_json(&path)? {
         Stored::Missing => Vec::new(),
@@ -261,21 +269,24 @@ pub fn record_night(state_dir: &Path, entry: &CycleEntry) -> Result<(), String> 
         }
     };
     let date = entry.started_at.get(..10).unwrap_or_default().to_string();
+    let attempted = entry.rooms_read > 0 || entry.rooms_failed > 0;
     let mut night = Night {
         date,
         outcome: entry.outcome,
         finished_at: entry.finished_at.clone(),
         rooms_read: entry.rooms_read,
         rooms_failed: entry.rooms_failed,
+        peak_rooms_truncated: attempted.then_some(rooms_truncated),
         new_messages: entry.new_messages,
         files_captured: entry.files_captured,
         duration_seconds: entry.duration_seconds(),
     };
     if let Some(earlier) = nights.pop_if(|last| last.date == night.date) {
-        if entry.rooms_read + entry.rooms_failed == 0 {
+        if !attempted {
             night.rooms_read = earlier.rooms_read;
             night.rooms_failed = earlier.rooms_failed;
         }
+        night.peak_rooms_truncated = night.peak_rooms_truncated.max(earlier.peak_rooms_truncated);
         night.new_messages += earlier.new_messages;
         night.files_captured += earlier.files_captured;
         night.duration_seconds += earlier.duration_seconds;
@@ -376,17 +387,46 @@ mod tests {
         assert_eq!(nights(dir), Ok(Vec::new()));
         // Every call reads the file, so each one is also a restart.
         use CycleOutcome::{Blocked, Completed};
-        record_night(dir, &night("2026-12-22", Completed, (5, 0), 1)).unwrap();
-        record_night(dir, &night("2026-12-23", Blocked, (2, 1), 3)).unwrap();
-        record_night(dir, &night("2026-12-23", Blocked, (0, 0), 0)).unwrap();
+        record_night(dir, &night("2026-12-22", Completed, (5, 0), 1), 0).unwrap();
+        record_night(dir, &night("2026-12-23", Blocked, (2, 1), 3), 1).unwrap();
+        record_night(dir, &night("2026-12-23", Blocked, (0, 0), 0), 0).unwrap();
         let last = nights(dir).unwrap().pop().unwrap();
         assert_eq!((last.rooms_read, last.rooms_failed), (2, 1));
-        record_night(dir, &night("2026-12-23", Completed, (5, 0), 4)).unwrap();
+        assert_eq!(last.peak_rooms_truncated, Some(1));
+        record_night(dir, &night("2026-12-23", Completed, (5, 0), 4), 0).unwrap();
         let kept = nights(dir).unwrap();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[1].outcome, Completed);
         assert_eq!((kept[1].rooms_read, kept[1].rooms_failed), (5, 0));
         assert_eq!((kept[1].new_messages, kept[1].duration_seconds), (7, 180));
+        assert_eq!(kept[1].peak_rooms_truncated, Some(1));
+    }
+
+    #[test]
+    fn night_peaks_distinguish_legacy_and_unattempted_nights_from_zero() {
+        use CycleOutcome::{Blocked, Completed};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let legacy = serde_json::json!({
+            "date": "2026-12-20", "outcome": "completed", "finished_at": "2026-12-20T04:31:00+09:00",
+            "rooms_read": 1, "rooms_failed": 0, "new_messages": 0, "files_captured": 0,
+            "duration_seconds": 60
+        });
+        std::fs::write(history_path(dir), serde_json::json!([legacy]).to_string()).unwrap();
+        record_night(dir, &night("2026-12-21", Blocked, (0, 0), 0), 0).unwrap();
+        record_night(dir, &night("2026-12-22", Completed, (5, 0), 0), 0).unwrap();
+        for count in [1, 1, 0] {
+            record_night(dir, &night("2026-12-23", Completed, (5, 0), 0), count).unwrap();
+        }
+        record_night(dir, &night("2026-12-23", Blocked, (0, 0), 0), 0).unwrap();
+        let kept = nights(dir).unwrap();
+        assert_eq!(serde_json::to_value(&kept[0]).unwrap(), legacy);
+        assert_eq!(kept[1].peak_rooms_truncated, None);
+        assert_eq!(kept[2].peak_rooms_truncated, Some(0));
+        assert_eq!(kept[3].peak_rooms_truncated, Some(1));
+        assert_eq!(kept[3].outcome, Blocked);
+        record_night(dir, &night("2026-12-23", Completed, (5, 0), 0), 3).unwrap();
+        assert_eq!(nights(dir).unwrap()[3].peak_rooms_truncated, Some(3));
     }
 
     #[test]
@@ -396,7 +436,7 @@ mod tests {
         let first = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         for day in 0..63 {
             let date = (first + chrono::Days::new(day)).to_string();
-            record_night(dir, &night(&date, CycleOutcome::Completed, (1, 0), 0)).unwrap();
+            record_night(dir, &night(&date, CycleOutcome::Completed, (1, 0), 0), 0).unwrap();
         }
         let kept = nights(dir).unwrap();
         assert_eq!(kept.len(), 60);
@@ -405,7 +445,7 @@ mod tests {
         std::fs::write(history_path(dir), "{").unwrap();
         assert!(nights(dir).unwrap_err().contains("is not usable"));
         let entry = night("2026-12-23", CycleOutcome::Completed, (1, 0), 0);
-        record_night(dir, &entry).unwrap();
+        record_night(dir, &entry, 0).unwrap();
         assert_eq!(nights(dir).unwrap().len(), 1);
         let log = std::fs::read_to_string(dir.join("relay.log")).unwrap();
         assert!(log.contains("the history starts empty"), "{log}");

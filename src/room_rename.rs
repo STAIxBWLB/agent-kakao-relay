@@ -7,7 +7,7 @@ use std::{collections::HashMap, fs, path::Path, sync::RwLock};
 pub(crate) static SNAPSHOT: RwLock<()> = RwLock::new(());
 pub const BLOCK: &str = "Room rename committed but installation is incomplete. Collection and sending are stopped. Restore storage access and restart the relay to finish the rename. Do not edit config.yaml until the rename is complete.";
 pub const EDIT_STEP: &str = "Move config.yaml aside to a private location and restart the relay. Recovery installs the missing config.yaml. Reapply your edits after the rename completes.";
-const JOURNAL: &str = "room-rename.json";
+pub const JOURNAL: &str = "room-rename.json";
 
 pub fn pending(dir: &Path) -> bool {
     dir.join(JOURNAL).try_exists().unwrap_or(true)

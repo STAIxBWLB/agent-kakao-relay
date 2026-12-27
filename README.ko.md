@@ -133,6 +133,7 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 | `collect.expand_long` | `true` | 긴 메시지를 열어 전체 본문을 읽음 |
 | `files.enabled` | `false` | 파일 저장([파일](#파일) 참고) |
 | `send.enabled` | `false` | 보내기 전체 스위치 |
+| `send.max_age_seconds` | 생략 | 대기 요청 유효시간(초). 양의 정수만 허용 |
 | `kakao.self_chat` | 없음 | 나와의 채팅. 보내기 시험은 이 방에만 보냅니다. |
 | `ui.bind` | `127.0.0.1:8787` | 웹 화면 주소 |
 | `ui.token` | 파일 자동 생성 | 설정에 직접 지정한 값이 있으면 그 값을 사용합니다. 모든 API 요청에 인증 토큰이 필요합니다. |
@@ -170,7 +171,8 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
 | `install` | `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist`를 만들거나 교체하고 다음 단계 안내. 이 명령만으로는 서비스가 시작되지 않음 |
 | `pause`, `resume` | 예약 수집과 보내기를 멈추고 다시 시작합니다. 일시 정지 중에도 웹 화면에서 수동 수집을 실행하면 메시지가 읽음 처리될 수 있습니다. |
 | `status [--json]` | 수집이 되고 있는지 표시 |
-| `rooms add TITLE` | 정확한 제목으로 방 등록 |
+| `status --health` | 저장된 하트비트와 로컬 상태를 JSON 한 건으로 요약 |
+| `rooms add TITLE [--kind KIND] [--priority LEVEL]` | 정확한 제목으로 방 등록 |
 | `rooms disable TITLE` | 방 읽기 중지, 기록은 유지 |
 | `rooms rename OLD NEW` | 이름이 바뀐 방을 이어서 수집, 폴더는 유지 |
 | `doctor` | 권한, 설정, 카카오톡 점검 |
@@ -178,11 +180,21 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
 | `repair-messages`, `repair-senders`, `repair-engines` | 이전 버전이 남긴 중복 기록과 잘못된 기록 찾기 |
 | `help <command>` | 자세한 설명 |
 
+`rooms add "Room A" --kind group --priority high`에서 유형은 `direct` 또는 `group`, 우선순위는 `high`, `medium`, `low` 중에서 고릅니다. 두 옵션은 생략할 수 있습니다. 제목이 옵션과 같으면 `rooms add -- --help`처럼 입력하세요. 제목과 유형으로도 방을 하나로 좁힐 수 없으면 등록하지 않습니다. 등록 확인 중 방이 열려 읽음 처리될 수 있습니다. 이미 등록한 방의 우선순위와 권한은 유지되며 유형이 다르면 거절됩니다. 응답을 받지 못했다면 재요청 전에 방 목록을 확인하세요.
+
+`status --health`는 `--json`과 함께 쓸 수 없습니다. 출력에는 `version`(1), `state`, `heartbeat_age_seconds`(미래 시각이면 음수, 알 수 없으면 null), `reasons`(고정 사유 코드 배열)만 담깁니다. 시각 차이는 양방향 180초까지 허용합니다. 상태 우선순위는 근거 누락·손상 또는 과도한 미래 시각(`indeterminate`), 오래된 기록(`stale`), 이름 변경 보류나 저장 실패 보고(`blocked`), 일시 정지 상태 불일치(`transitioning`), 일시 정지(`paused`), 실행 중(`running`) 순입니다. 실행 중이면 0, 점검이 필요하면 1, 인자 오류면 2로 종료합니다. 앱을 실행하거나 실제 수집 범위와 화면 조작 가능 여부를 검사하지 않습니다.
+
 `config.yaml`을 편집한 뒤 `agent-kakao-relay doctor --config-only`를 실행하면 수집 대상 방 수, 수집 주기 방식, 실제 적용할 읽기 한도를 확인할 수 있습니다. 설정이 유효하면 종료 코드 0, 파일이 없거나 읽을 수 없거나 설정이 잘못됐으면 1, 명령 인자가 잘못됐으면 2를 반환합니다. 권한 요청 창을 띄우거나 방과 포트를 확인하지 않으며, 보류 중인 방 이름 변경도 처리하지 않습니다.
 
 릴레이는 시작할 때 보류 중인 방 이름 변경을 복구한 뒤 설정을 읽거나 새로 만듭니다. 웹 화면용 포트가 이미 사용 중이면 데이터 폴더를 만들거나 수집과 보내기를 시작하기 전에 종료합니다.
 
 `rooms`는 relay가 실행 중이어야 합니다. `repair-*`는 무엇을 할지 보여 주기만 합니다. `--apply --plan <id>`를 붙이면 목록에 나온 파일만 격리 폴더로 옮기며, 아무것도 지우지 않습니다.
+
+## 수집 결과 확인
+
+- 방 목록(`rooms/rooms.json`)이 없으면 최초 생성할 수 있습니다. 읽을 수 없거나 손상되면 방 목록 갱신, 설정 변경과 수집을 중단합니다. 폴더 배정이 바뀔 수 있으므로 파일을 지우지 마세요. 권한을 확인하고 기존 목록을 복구한 뒤 다시 시도하세요.
+- 수동 수집이 접수되면 `POST /api/collect`가 `operation_id`를 반환합니다. `GET /api/status`의 `manual_active`, `last_manual`에서 같은 `id`로 대기, 실행, 시작 실패, 차단, 일부 실패, 완료와 선택·시도·실패 방 수를 확인합니다. 현재 요청과 최근 종료 결과 한 건만 메모리에 둡니다. 재시작이나 응답 유실로 결과를 알 수 없으면 자동 재요청하지 않습니다.
+- 60일치 야간 기록의 `peak_rooms_truncated`는 같은 날(한국 시간) 예약 수집 한 회차에서 일부만 읽은 방 수의 최대치입니다. 이후 재시도로도 경고는 유지됩니다. 이전 기록이나 시도한 방이 없는 날에는 값이 없을 수 있습니다. 0은 시도한 회차에서 부분 읽기 표시가 없었다는 뜻입니다. 긴 메시지 미리보기 잘림과는 별개입니다. 경고가 있으면 해당 날짜의 카카오톡 대화와 저장 기록을 대조하세요.
 
 ## 메시지 형식
 
@@ -224,7 +236,7 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
 
 읽기를 켠 방에서는 사진이 있다는 사실만 기록합니다. 기존 설정에 `media.cache_dirs`가 있어도 해당 폴더를 검색하거나 사진을 내려받지 않습니다. 사진 다운로드 권한은 따로 없습니다.
 
-`files.enabled: true`이고 해당 방에 `enabled: true`와 `files_allowed: true`가 모두 있어야 `Save`를 누릅니다. 업그레이드한 경우에도 `config.yaml`에서 파일을 받을 방마다 `files_allowed: true`를 추가하고 재시작해야 다운로드가 켜집니다. `files.download_dir`를 카카오톡 설정의 Settings > Chats > "Download to:"와 **같은 폴더**로 지정하세요. 새 파일은 그 폴더에서만 찾습니다.
+`files.enabled: true`이고 해당 방에 `enabled: true`와 `files_allowed: true`가 모두 있어야 `Save`를 누릅니다. 새 방의 다운로드 권한은 꺼져 있습니다. 대화방 화면에서 수집 중인 등록 방의 "파일 다운로드 허용"을 개별 선택하고 저장하세요. 방을 하나로 식별할 수 있어야 합니다. 전체 다운로드가 꺼져 있어도 권한 해제는 가능합니다. 저장만으로 파일을 받지는 않습니다. 설정 파일을 직접 편집했다면 재시작하세요. `files.download_dir`를 카카오톡 설정의 Settings > Chats > "Download to:"와 **같은 폴더**로 지정하세요. 새 파일은 그 폴더에서만 찾습니다.
 
 파일을 저장할 때마다 `media/captured.jsonl`에 한 줄(`kakao-file/v1`)이 추가됩니다. 항목은 `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at`이며, 알 수 있으면 `message_id`도 들어갑니다. `adopted: true`는 파일과 메시지의 연결을 추정했다는 뜻입니다. 해석할 수 없는 줄은 건너뛰세요.
 
@@ -253,6 +265,10 @@ sed 's/^/Authorization: Bearer /' "$HOME/.agent-kakao-relay/ui.token" |
 ```
 
 처리가 끝나면 파일을 `outbox/done/<id>.json`으로 옮기고 `"result": {"ok": true, "error": null, "sent_at": "..."}`를 덧붙입니다. 제목은 정확히 한 방과 일치해야 합니다. 첫 시도가 이미 전달됐을 수 있으므로, 실패했거나 확인하지 못한 보내기는 다시 시도하지 않습니다. 새 `id`로 다시 보내기 전에 대화를 직접 확인하세요.
+
+- `send.max_age_seconds`를 생략하면 요청 시각으로 제한하지 않습니다. 설정하면 처음 확인할 때와 발송 직전에 시간대가 있는 RFC 3339 `requested_at`을 검사합니다. 시각 누락, 형식 오류, 미래 시각, 유효시간 이상 경과는 거절합니다. 양쪽 시계를 맞추세요. 파일 수정 시각은 동기화 대기에만 씁니다.
+- 발송 직전에 요청, 완료 기록과 진행 중 표시를 다시 확인합니다. 요청이 삭제되거나 바뀌면 그 시도에서는 보내지 않습니다. 같은 ID의 다른 내용은 확인할 수 있게 남겨 둡니다. 발송 직전 검사 이후에는 파일을 바꿔도 취소가 보장되지 않습니다. 충돌이 있으면 대화와 두 파일을 대조하세요.
+- 전송 목록은 빈 목록, 일부 읽기 실패, 목록 접근 실패를 구분합니다. 검증된 완료 기록만 성공으로 표시합니다. 발송 중단이나 확인 실패 시 원래 오류와 안내를 함께 표시합니다. 전송 여부가 불분명하면 대화방을 직접 확인하세요.
 
 요청은 1 MiB 이하의 일반 JSON 파일로 만드세요. 더 큰 요청은 거부하고 실패 기록에 본문을 복사하지 않습니다. 대기열 잠금은 같은 로컬 상태 폴더를 쓰는 프로세스 사이에서만 작동합니다. 같은 Mac에서도 발신함 하나당 릴레이 하나에서만 보내기를 켜세요.
 

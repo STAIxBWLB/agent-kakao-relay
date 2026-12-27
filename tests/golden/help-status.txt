@@ -1,14 +1,17 @@
  agent-kakao-relay Help: status
 
 ▸ Usage
-  agent-kakao-relay status [--json]
+  agent-kakao-relay status [--json | --health]
 
 ▸ Description
   Shows problems first, then the last cycle and the next run, from the daemon's
   heartbeat.
 
-▸ Flags (4)
+▸ Flags (5)
   --json                     Print the heartbeat file as JSON
+  --health                   Print only a JSON summary of the heartbeat and
+  local flags. No live probes. Exit 0 for running, 1 for attention, 2 for usage
+  errors.
   --color=auto|always|never  When to use color
   --ascii                    Use ASCII markers
   -h, --help                 Show this help and do nothing else

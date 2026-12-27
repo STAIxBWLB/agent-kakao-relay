@@ -21,9 +21,13 @@ pub fn service_id() -> &'static str {
     include_str!("../deploy/service-id").trim()
 }
 
-/// The daemon writes the heartbeat every 60 seconds; three missed ones mean
-/// it is not running.
+/// The daemon writes a heartbeat every 60 seconds. Both status views accept
+/// up to three intervals of age or clock skew.
 const STALE_AFTER_SECS: i64 = 180;
+
+fn fresh(age: i64) -> bool {
+    age.abs() <= STALE_AFTER_SECS
+}
 const OPEN_CHAT_LIST: &str = "Open the KakaoTalk chat list on this Mac";
 const SYNC_ROOT_STEP: &str =
     "Check that this account can write to the sync root and that the disk \
@@ -175,20 +179,26 @@ const SERVICE: &[Topic] = &[
     },
     Topic {
         name: "status",
-        args: "[--json]",
+        args: "[--json | --health]",
         summary: "Show whether collection is working",
         description: "Shows problems first, then the last cycle and the next run, from the \
                       daemon's heartbeat.",
-        flags: &[("--json", "Print the heartbeat file as JSON")],
+        flags: &[
+            ("--json", "Print the heartbeat file as JSON"),
+            ("--health", "Print only a JSON summary of the heartbeat and local flags. No live probes. Exit 0 for running, 1 for attention, 2 for usage errors."),
+        ],
         example: "status --json",
     },
     Topic {
         name: "rooms",
-        args: "add TITLE | disable TITLE | rename OLD NEW",
+        args: "add TITLE [--kind KIND] [--priority LEVEL] | disable TITLE | rename OLD NEW",
         summary: "Manage rooms through the local relay",
-        description: "Quote titles that contain spaces. Add and rename validate the exact title in KakaoTalk. Disable stops collection and retains history. Rename keeps the original slug.",
-        flags: &[],
-        example: "rooms rename \"Old title\" \"New title\"",
+        description: "Quote titles with spaces. Use add -- TITLE for a title like --help. Add and rename validate the exact title in KakaoTalk, which can open the room and mark messages as read. Adding an existing room keeps its settings. Disable stops collection and retains history. Rename keeps the original slug.",
+        flags: &[
+            ("--kind direct|group", "Add only if the kind uniquely identifies the room"),
+            ("--priority high|medium|low", "Set collection priority for a new room"),
+        ],
+        example: "rooms add \"Room A\" --kind group --priority high",
     },
     Topic {
         name: "doctor",
@@ -365,13 +375,93 @@ struct Finding {
     steps: Vec<Step>,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthReason {
+    ConfigMissing,
+    ConfigUnreadable,
+    ConfigInvalid,
+    HeartbeatMissing,
+    HeartbeatUnreadable,
+    HeartbeatInvalid,
+    HeartbeatFuture,
+    FlagsUnreadable,
+    HeartbeatStale,
+    RenamePending,
+    StorageUnwritable,
+    PauseMismatch,
+    Paused,
+}
+
+/// Build the entire wire object from a fixed vocabulary. Never copy errors,
+/// names or other heartbeat fields. Keep every applicable reason in priority
+/// order, even when a higher-priority problem determines the primary state.
+pub fn health(
+    heartbeat: Result<&Value, HealthReason>,
+    paused: Option<bool>,
+    rename_pending: Option<bool>,
+    now: DateTime<FixedOffset>,
+) -> Value {
+    use HealthReason::*;
+    let mut primary = None;
+    let mut reasons = Vec::new();
+    let mut record = |state, reason| {
+        primary.get_or_insert(state);
+        reasons.push(reason);
+    };
+    let data = heartbeat.as_ref().copied().unwrap_or(&Value::Null);
+    let age = time(&data["heartbeat_at"]).map(|at| (now - at).num_seconds());
+    let reported_pause = match data["state"].as_str() {
+        Some("running") => Some(false),
+        Some("paused") => Some(true),
+        _ => None,
+    };
+    let writable = &data["sync_root_writable"];
+    if let Err(reason) = heartbeat {
+        record("indeterminate", reason);
+    } else if age.is_none()
+        || reported_pause.is_none()
+        || !(writable.is_null() || writable.is_boolean())
+    {
+        record("indeterminate", HeartbeatInvalid);
+    }
+    if age.is_some_and(|secs| !fresh(secs) && secs < 0) {
+        record("indeterminate", HeartbeatFuture);
+    }
+    if paused.is_none() || rename_pending.is_none() {
+        record("indeterminate", FlagsUnreadable);
+    }
+    if age.is_some_and(|secs| !fresh(secs) && secs > 0) {
+        record("stale", HeartbeatStale);
+    }
+    if rename_pending == Some(true) {
+        record("blocked", RenamePending);
+    }
+    if writable.as_bool() == Some(false) {
+        record("blocked", StorageUnwritable);
+    }
+    if let (Some(local), Some(reported)) = (paused, reported_pause) {
+        if local != reported {
+            record("transitioning", PauseMismatch);
+        } else if local {
+            record("paused", Paused);
+        }
+    }
+    serde_json::json!({
+        "version": 1,
+        "state": primary.unwrap_or("running"),
+        "heartbeat_age_seconds": age,
+        "reasons": reasons,
+    })
+}
+
 pub fn status(report: &mut Report, view: &StatusView) {
     let doctor = || vec![Step::Run(format!("{TOOL} doctor"))];
     let empty = Value::Null;
     let data = view.heartbeat.unwrap_or(&empty);
     let beat = time(&data["heartbeat_at"]);
     let age = beat.map(|at| (view.now - at).num_seconds());
-    let live = age.is_some_and(|secs| secs.abs() <= STALE_AFTER_SECS);
+    let live = age.is_some_and(fresh);
     // A future or unreadable time says nothing about the daemon.
     let undated = view.heartbeat.is_some() && !live && age.is_none_or(|secs| secs < 0);
     let state = match (live, view.paused, data["state"].as_str()) {

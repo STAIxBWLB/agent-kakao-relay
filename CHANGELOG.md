@@ -20,3 +20,7 @@
 - Check private values across history, escaped JSON strings, Git addresses and symlink text without exposing matching paths in reports.
 - Preserve send refusals across an outbox write failure and reject requests that already contain a result.
 - Keep pending requests for inspection when receipts are incomplete or recovery records exceed 8 MiB.
+- Stop room changes and collection on an unreadable registry to preserve folder assignments.
+- Recheck queued requests and receipts before sending, preserve conflicting copies and optionally limit request age with `send.max_age_seconds`. The outbox marks uncertain delivery and unreadable records.
+- Track each manual collection through completion and keep nightly warnings about partially read rooms across retries.
+- Choose a room kind and priority with `rooms add`, manage file access per room in the dashboard and check saved relay health with `status --health`.

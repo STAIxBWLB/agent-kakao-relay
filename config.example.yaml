@@ -122,6 +122,9 @@ files:
 send:
   # Master switch: NOTHING is ever sent while this is false.
   enabled: false
+  # Optional positive integer. Reject queued requests at or beyond this age.
+  # When set, requested_at must be RFC 3339 with an offset and not in the future.
+  # max_age_seconds: 300
 
 ui:
   bind: 127.0.0.1:8787

@@ -133,6 +133,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `collect.expand_long` | `true` | Open long messages to read their full text |
 | `files.enabled` | `false` | Save files, see [Files](#files) |
 | `send.enabled` | `false` | Master switch for sending |
+| `send.max_age_seconds` | omitted | Optional lifetime for queued sends in whole positive seconds |
 | `kakao.self_chat` | not set | Your chat with yourself, the only target of the send test |
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
 | `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
@@ -170,7 +171,8 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
 | `status [--json]` | Show whether collection works |
-| `rooms add TITLE` | Register a room by its exact title |
+| `status --health` | Summarize the saved heartbeat and local flags as one JSON object |
+| `rooms add TITLE [--kind KIND] [--priority LEVEL]` | Register a room by its exact title |
 | `rooms disable TITLE` | Stop reading a room, keep its history |
 | `rooms rename OLD NEW` | Follow a renamed room, keep its folder |
 | `doctor` | Check permissions, config and KakaoTalk |
@@ -178,11 +180,21 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `repair-messages`, `repair-senders`, `repair-engines` | Find duplicate or wrong records from earlier versions |
 | `help <command>` | Show details |
 
+Use `rooms add "Room A" --kind group --priority high` to specify a kind (`direct` or `group`) and priority (`high`, `medium` or `low`). Both are optional. Use `rooms add -- --help` for a literal option-like title. Registration can open a chat and mark it read. If the title and kind still match several rooms, registration stops. Adding an existing room preserves its settings and rejects a conflicting kind. Check the room list before resubmitting after a lost reply.
+
+Use `status --health` on its own, without `--json`. It returns only `version` (1), `state`, `heartbeat_age_seconds` (negative for future timestamps, null when unknown) and `reasons` (fixed codes). The clock tolerance is 180 seconds in either direction. In precedence order, missing or invalid evidence or excessive future skew gives `indeterminate`, an old heartbeat gives `stale`, a pending rename or reported storage failure gives `blocked`, disagreeing pause flags give `transitioning`, then `paused` or `running`. Exit codes are 0 for running, 1 for attention and 2 for usage errors. This reads saved evidence only. It cannot confirm desktop access or message coverage.
+
 After editing `config.yaml`, run `agent-kakao-relay doctor --config-only`. It shows the number of enabled rooms, schedule mode and effective read limit. It exits 0 if the file loads, 1 if it is missing, unreadable or invalid, and 2 for incorrect arguments. It skips permission prompts, room checks, port checks and pending room renames.
 
 At startup the relay recovers any pending rename and loads or creates the configuration first. If the UI port is occupied, startup stops before creating the data folders or starting collection and sending.
 
 `rooms` needs a running relay. The `repair-*` commands only list what they would do. With `--apply --plan <id>` they move exactly the listed files to a quarantine folder and delete nothing.
+
+## Checking collection results
+
+- A missing `rooms/rooms.json` can be initialized. An unreadable or damaged registry stops discovery, room changes and collection. Check read access and restore the existing file before retrying. Deleting it can reassign folders.
+- `POST /api/collect` returns an `operation_id`. Match it to the `id` in `manual_active` or `last_manual` on `GET /api/status`. The dashboard distinguishes queued, running, failed to start, blocked, partial and completed requests and shows selected, attempted and failed room counts. Memory holds the active request and the latest finished one. A restart or lost reply can leave the outcome unknown. There is no automatic resubmission.
+- The 60-night history keeps `peak_rooms_truncated`, the largest number of partially read rooms in a single scheduled attempt on that KST date. A later retry preserves the warning. Older records and nights with no attempts may lack a value. Zero means an attempt reported no partial reads. This is separate from shortened long-message previews. Compare saved messages with the chat for that date if warned.
 
 ## Message format
 
@@ -224,7 +236,7 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 Reading an enabled room records photo placeholders. The relay does not download the photos or scan `media.cache_dirs`, even if an older config lists directories. There is no separate photo download permission.
 
-The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. On upgrade, downloads stay off until you add `files_allowed: true` to each intended room in `config.yaml` and restart. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
+The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
@@ -253,6 +265,10 @@ Sending requires `send.enabled: true` and both `enabled: true` and `send_allowed
 ```
 
 The relay moves the file to `outbox/done/<id>.json` and adds `"result": {"ok": true, "error": null, "sent_at": "..."}`. The title must match exactly one room. A failed or unverified send is never repeated, because the first try may have arrived. Look at the chat before you send again with a new `id`.
+
+- Omit `send.max_age_seconds` for no age limit. When set, screening and the final check both require an RFC 3339 `requested_at` with an offset. A missing, invalid or future time, or an age at least equal to the limit, causes refusal. Keep producer and relay clocks aligned. File modification time only controls the sync delay.
+- The relay rechecks the pending request, receipt and in-flight marker just before sending. Removing or changing the request stops that attempt. A conflicting copy stays pending for inspection. Withdrawal after the final check is not guaranteed. Compare both files and the chat before handling an ID conflict.
+- The outbox distinguishes empty, partially readable and inaccessible listings. Only a validated receipt can show success. Interrupted and unverified sends show the original error with guidance to check the chat.
 
 Use regular JSON files up to 1 MiB each. The relay rejects larger requests without copying the body to the failure record. The queue lock only coordinates processes that share a local state directory. Enable sending on just one relay per outbox, even on the same Mac.
 

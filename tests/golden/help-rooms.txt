@@ -1,17 +1,21 @@
  agent-kakao-relay Help: rooms
 
 ▸ Usage
-  agent-kakao-relay rooms add TITLE | disable TITLE | rename OLD NEW
+  agent-kakao-relay rooms add TITLE [--kind KIND] [--priority LEVEL] | disable
+  TITLE | rename OLD NEW
 
 ▸ Description
-  Quote titles that contain spaces. Add and rename validate the exact title in
-  KakaoTalk. Disable stops collection and retains history. Rename keeps the
-  original slug.
+  Quote titles with spaces. Use add -- TITLE for a title like --help. Add and
+  rename validate the exact title in KakaoTalk, which can open the room and mark
+  messages as read. Adding an existing room keeps its settings. Disable stops
+  collection and retains history. Rename keeps the original slug.
 
-▸ Flags (3)
-  --color=auto|always|never  When to use color
-  --ascii                    Use ASCII markers
-  -h, --help                 Show this help and do nothing else
+▸ Flags (5)
+  --kind direct|group         Add only if the kind uniquely identifies the room
+  --priority high|medium|low  Set collection priority for a new room
+  --color=auto|always|never   When to use color
+  --ascii                     Use ASCII markers
+  -h, --help                  Show this help and do nothing else
 
 ▸ Example
-  agent-kakao-relay rooms rename "Old title" "New title"
+  agent-kakao-relay rooms add "Room A" --kind group --priority high

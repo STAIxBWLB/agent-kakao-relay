@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     if views::topic(command).is_none() {
         return output::usage(None, &format!("unknown command: {command}"));
     }
-    if output::wants_help(rest) {
+    if output::wants_help(&args) {
         return help(&args[..1]);
     }
     if let ("install" | "pause" | "resume", Some(extra)) = (command, rest.first()) {
@@ -67,6 +67,11 @@ fn main() -> ExitCode {
         "status" => match rest {
             [] => print_status(false),
             [flag] if flag == "--json" => print_status(true),
+            [flag] if flag == "--health" => print_health(),
+            _ if rest.iter().any(|arg| arg.starts_with("--health")) => output::usage(
+                Some(command),
+                "use --health once, without a value or --json",
+            ),
             _ => {
                 let extra = rest.iter().find(|arg| *arg != "--json");
                 let extra = extra.map_or("--json", String::as_str);
@@ -426,6 +431,59 @@ fn is_rename_block(line: &str) -> bool {
         })
 }
 
+const HEARTBEAT_PATH: &str = "status/relay.json";
+
+fn health_heartbeat() -> Result<serde_json::Value, views::HealthReason> {
+    use views::HealthReason::*;
+    let path = config_path();
+    // Avoid waiting on a pipe in place of the saved configuration.
+    if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(ConfigUnreadable);
+    }
+    let config = Config::load(&path).map_err(|err| match err {
+        ConfigError::NotFound(_) => ConfigMissing,
+        ConfigError::Invalid(_) => ConfigInvalid,
+        ConfigError::NotAccessible(_) | ConfigError::NotWritten(_) => ConfigUnreadable,
+    })?;
+    let file =
+        agent_kakao_relay::atomic_file::open_regular(&config.sync_root().join(HEARTBEAT_PATH))
+            .map_err(|err| match err.kind() {
+                ErrorKind::NotFound => HeartbeatMissing,
+                _ => HeartbeatUnreadable,
+            })?;
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| {
+        if err.is_io() {
+            HeartbeatUnreadable
+        } else {
+            HeartbeatInvalid
+        }
+    })
+}
+
+/// No service or desktop probes, recovery, or write test. A flag that cannot
+/// be checked must not be mistaken for an absent flag.
+fn print_health() -> ExitCode {
+    let state_dir = state::default_state_dir();
+    let flag = |path: PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
+        _ => None,
+    };
+    let heartbeat = health_heartbeat();
+    let report = views::health(
+        heartbeat.as_ref().map_err(|reason| *reason),
+        flag(state::paused_flag_path(&state_dir)),
+        flag(state_dir.join(room_rename::JOURNAL)),
+        state::now_kst(),
+    );
+    output::json(&report.to_string());
+    if report["state"] == "running" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn print_status(json: bool) -> ExitCode {
     let config_path = config_path();
     let state_dir = state::default_state_dir();
@@ -450,7 +508,6 @@ fn print_status(json: bool) -> ExitCode {
     } else if rename_pending {
         output::warning(room_rename::BLOCK);
     }
-    const HEARTBEAT_PATH: &str = "status/relay.json";
     let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
     let show = |data: Option<&serde_json::Value>| {
         let pending = files::FileRing::load(&state_dir).awaiting_confirmation();

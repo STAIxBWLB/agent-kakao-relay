@@ -4,7 +4,8 @@
   else root.RoomState = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
-  const fields = ['managed', 'send_allowed', 'priority'];
+  const requiredFields = ['managed', 'send_allowed', 'priority'];
+  const fields = [...requiredFields, 'files_allowed'];
   const key = (name) => name.trim().normalize('NFC');
   class RoomState {
     static pageSelection(rows, indices, selected) {
@@ -36,6 +37,8 @@
     }
     merge(data, submitted) {
       this.registryConsistent = data.registry_consistent !== false;
+      this.filesEnabled = data.files_enabled === true;
+      this.filesDirectory = data.files_download_dir_configured === true;
       const next = new Map((data.rooms || []).map((r) => [key(r.name), { ...r }]));
       for (const [name, draft] of this.drafts) {
         const previous = this.confirmed.get(name), room = next.get(name);
@@ -83,6 +86,17 @@
     }
     acceptStatus(status, generation) { return this.currentStatusRead(generation) ? this.filterStatus(status) : null; }
     blocked() { return !this.registryConsistent || this.recoveryRequired; }
+    fileControl(row) {
+      const room = this.confirmed.get(key(row.name));
+      const saved = room.files_allowed === true;
+      const block = !room.configured ? 'fileRegister' : room.ambiguous ? 'fileAmbiguous' :
+        !this.registryConsistent ? 'fileRepair' : !this.filesEnabled ? 'fileGlobalOff' :
+        !room.managed ? 'fileEnableRoom' : null;
+      const reason = block || (!row.managed && !saved ? 'fileEnableRoom' : null);
+      // Never lock a saved permission or a pending grant that can be unchecked.
+      return { saved, disabled: !saved && !row.files_allowed && !!reason,
+        status: reason || (!this.filesDirectory ? 'fileNoDirectory' : saved ? 'fileAvailable' : 'fileDenied') };
+    }
     rows() {
       return [...this.confirmed].map(([name, room]) => {
         const row = { ...room }; const draft = this.drafts.get(name) || {};
@@ -96,8 +110,13 @@
       const draft = this.drafts.get(name) || {};
       const managed = draft.managed ? draft.managed.value : room.managed;
       if (field === 'send_allowed' && value && !managed) return;
+      if (field === 'files_allowed' && value && this.fileControl({ ...room, managed }).disabled) return;
       if (field === 'managed' && !value && draft.send_allowed?.value === true && !room.send_allowed) {
         delete draft.send_allowed;
+      }
+      if (field === 'managed' && !value && draft.files_allowed?.value && !room.files_allowed) {
+        if (this.local) draft.files_allowed = { value: false, version: ++this.version };
+        else delete draft.files_allowed;
       }
       // Keep the new version even when reverting during an in-flight save.
       if (value === room[field] && !this.local) delete draft[field];
@@ -110,7 +129,9 @@
         const room = this.confirmed.get(name); if (!room) throw new Error('A drafted room disappeared; review or discard drafts.');
         versions[name] = Object.fromEntries(Object.entries(draft).map(([f, d]) => [f, d.version]));
         const row = { name: room.name };
-        for (const field of fields) row[field] = draft[field] ? draft[field].value : room[field];
+        for (const field of requiredFields) row[field] = draft[field] ? draft[field].value : room[field];
+        // File consent is opt-in. Other edits and stopSnapshot never submit it.
+        if (draft.files_allowed) row.files_allowed = draft.files_allowed.value;
         rooms.push(row);
       }
       return { body: { rooms, revision: this.revision }, versions };
@@ -124,7 +145,7 @@
       const draft = (this.drafts.get(name) || {}).managed;
       const versions = draft && draft.value === false ? { [name]: { managed: draft.version } } : {};
       const row = { name: room.name };
-      for (const field of fields) row[field] = field === 'managed' ? false : room[field];
+      for (const field of requiredFields) row[field] = field === 'managed' ? false : room[field];
       return { body: { rooms: [row], revision: this.revision }, versions };
     }
     busy(status) {

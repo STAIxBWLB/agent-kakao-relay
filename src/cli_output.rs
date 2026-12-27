@@ -61,14 +61,32 @@ fn output() -> &'static Output {
 
 const COLOR_USAGE: &str = "expected --color=auto|always|never";
 
-/// A help flag, not counting the value of a repair option.
+/// A title following `rooms add --` and each option value are literal.
+/// `--kind` or `--priority` in the title position still names a room.
+fn takes_room_value(prefix: &[String], arg: &str) -> bool {
+    match prefix {
+        [cmd, action, rest @ ..] if cmd == "rooms" && action == "add" => {
+            if rest.is_empty() {
+                arg == "--"
+            } else {
+                matches!(arg, "--kind" | "--priority")
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A help flag in the full command, excluding literal room titles and values.
 pub fn wants_help(args: &[String]) -> bool {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    let mut iter = args.iter().enumerate();
+    while let Some((i, arg)) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return true,
             "--root" | "--quarantine" | "--plan" => {
-                args.next();
+                iter.next();
+            }
+            _ if takes_room_value(&args[..i], arg) => {
+                iter.next();
             }
             _ => {}
         }
@@ -76,7 +94,7 @@ pub fn wants_help(args: &[String]) -> bool {
     false
 }
 
-/// Strip presentation flags without consuming a repair option's path value.
+/// Strip presentation flags without consuming an option's value.
 pub fn arguments(args: impl Iterator<Item = String>) -> Result<Vec<String>, String> {
     let mut remaining = Vec::new();
     let mut color = None;
@@ -86,6 +104,12 @@ pub fn arguments(args: impl Iterator<Item = String>) -> Result<Vec<String>, Stri
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            _ if takes_room_value(&remaining, &arg) => {
+                remaining.push(arg);
+                if let Some(value) = args.next() {
+                    remaining.push(value);
+                }
+            }
             "--root" | "--quarantine" | "--plan" => {
                 if !matches!(
                     remaining.first().map(String::as_str),
@@ -118,20 +142,22 @@ pub fn arguments(args: impl Iterator<Item = String>) -> Result<Vec<String>, Stri
             _ => remaining.push(arg),
         }
     }
-    if let Some(err) = invalid {
-        let command = remaining.first().and_then(|name| cli_views::topic(name));
-        if command.is_none() || !wants_help(&remaining[1..]) {
-            return Err(err);
-        }
-    }
     if remaining.first().is_some_and(|arg| arg == "status")
-        && remaining.iter().any(|arg| arg == "--json")
+        && remaining
+            .iter()
+            .any(|arg| arg == "--json" || arg.starts_with("--health"))
         && !wants_help(&remaining)
     {
         color = Some("never".into());
     }
     let settings = Output::new(color.as_deref(), ascii)?;
     let _ = OUTPUT.set(settings);
+    if let Some(err) = invalid {
+        let command = remaining.first().and_then(|name| cli_views::topic(name));
+        if command.is_none() || !wants_help(&remaining) {
+            return Err(err);
+        }
+    }
     Ok(remaining)
 }
 

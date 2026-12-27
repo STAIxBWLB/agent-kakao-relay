@@ -185,7 +185,7 @@
     <p class="dim" id="collect-note" role="status"></p>
     <p class="safety-note" data-i18n="safety"></p>
     <table id="rooms-table">
-      <thead><tr><th><input type="checkbox" id="select-all-rooms" data-aria-label="selectPage" data-title="selectAll"> <span data-i18n="room"></span></th><th id="th-last-activity" class="sortable" data-title="sort"><button type="button" data-i18n="activity"></button></th><th data-i18n="managed"></th><th data-i18n="priority"></th><th data-i18n="collectionStatus"></th><th data-i18n="send_allowed"></th><th data-i18n="actions"></th></tr></thead>
+      <thead><tr><th><input type="checkbox" id="select-all-rooms" data-aria-label="selectPage" data-title="selectAll"> <span data-i18n="room"></span></th><th id="th-last-activity" class="sortable" data-title="sort"><button type="button" data-i18n="activity"></button></th><th data-i18n="managed"></th><th data-i18n="priority"></th><th data-i18n="collectionStatus"></th><th data-i18n="send_allowed"></th><th data-i18n="files_allowed"></th><th data-i18n="actions"></th></tr></thead>
       <tbody></tbody>
     </table>
     <p class="dim" id="scan-error" role="status" aria-live="polite"></p>
@@ -202,8 +202,10 @@
 
   <section id="tab-queue" class="panel">
     <h3><span data-i18n="pending"></span> <span id="queue-send-state" class="badge"></span></h3>
+    <p id="pending-state" role="status"></p>
     <table id="pending-table"><thead><tr><th data-i18n="file"></th><th data-i18n="chat"></th><th data-i18n="text"></th></tr></thead><tbody></tbody></table>
     <h3 data-i18n="done"></h3>
+    <p id="done-state" role="status"></p>
     <table id="done-table"><thead><tr><th data-i18n="id"></th><th data-i18n="chat"></th><th data-i18n="success"></th><th data-i18n="error"></th></tr></thead><tbody></tbody></table>
   </section>
 </main>

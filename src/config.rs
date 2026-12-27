@@ -234,6 +234,14 @@ impl Default for CollectConfig {
 pub struct SendConfig {
     /// Master switch: nothing is ever sent while this is false.
     pub enabled: bool,
+    /// When set, queued requests need a timestamp newer than this limit.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "send_age")]
+    pub max_age_seconds: Option<u64>,
+}
+
+// Omission disables the limit. An explicit null must not disable it by mistake.
+fn send_age<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(input).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +441,9 @@ impl Config {
 
     /// Validate user-editable schedule values after normalization.
     pub fn validate(&self) -> Result<(), String> {
+        if self.send.max_age_seconds == Some(0) {
+            return Err("send.max_age_seconds must be a positive integer or omitted".into());
+        }
         let mut reserved = std::collections::HashSet::new();
         for (title, slug) in &self.renamed_slugs {
             // Deleting a chat by hand must not stop the other rooms.
@@ -702,6 +713,24 @@ mod tests {
         assert_eq!(config.sync_root, DEFAULT_SYNC_ROOT);
         assert!(!config.send.enabled);
         assert_eq!(config.ui.bind, DEFAULT_BIND);
+    }
+
+    #[test]
+    fn send_age_is_optional_but_must_be_positive_when_present() {
+        let path = Path::new("config.yaml");
+        let default = Config::parse("send: {}", path).unwrap();
+        assert!(!default.send.enabled);
+        assert_eq!(default.send.max_age_seconds, None);
+        assert!(!serde_yaml::to_string(&default)
+            .unwrap()
+            .contains("max_age_seconds"));
+        for value in ["0", "-1", "null", "true", "1.5", "invalid"] {
+            let yaml = format!("send:\n  max_age_seconds: {value}\n");
+            assert!(Config::parse(&yaml, path).is_err(), "{value}");
+        }
+        let config = Config::parse("send: {max_age_seconds: 30}", path).unwrap();
+        assert_eq!(config.send.max_age_seconds, Some(30));
+        assert!(!config.send.enabled);
     }
 
     #[test]

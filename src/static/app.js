@@ -20,7 +20,7 @@ const roomState = new RoomState();
 let roomsUpdatedAt = null;
 let lastActivitySort = "none"; // none | desc | asc
 const selectedRooms = new Set();
-let collectTotal = 0;
+let collectRequest = null;
 let registrationInputVersion = 0;
 document.getElementById("room-add-name").addEventListener("input", () => { registrationInputVersion++; });
 
@@ -107,6 +107,7 @@ async function api(path, opts) {
     }
     const error = new Error(detail && detail.message || res.status + ' ' + text);
     if (detail) Object.assign(error, detail);
+    if (path === "/api/collect") error.httpStatus = res.status;
     throw error;
   }
   try { return await res.json(); }
@@ -180,7 +181,9 @@ function renderSummary(status) {
   detail.replaceChildren();
   if (shown.missed) detail.append(time(shown.missed.at), K.older);
   detail.append(label(shown.kind), K.finished, time(shown.at));
-  if (shown.truncated) detail.append(K.truncated(shown.truncated));
+  if (shown.truncated != null && (shown.truncated || shown.peakTruncated)) detail.append(K.truncated(shown.truncated));
+  if (shown.peakTruncated != null) detail.append(" · ", K.peakTruncated(shown.peakTruncated));
+  if (shown.truncated || shown.peakTruncated) detail.append(" ", element("strong", K.coverageHelp));
   for (const [code, count] of Object.entries(cycle?.causes || {})) {
     detail.append(" · ", causeText(code), " (" + count + ")");
   }
@@ -192,8 +195,9 @@ function renderSummary(status) {
 function renderNights(status) {
   const strip = DashboardView.nights(status.nights, Date.now());
   const empty = document.getElementById("nights-empty");
-  empty.hidden = strip.length > 0;
-  empty.textContent = DashboardView.nightsEmptyText(status);
+  const warning = strip.some(day => day.peakTruncated > 0);
+  empty.hidden = strip.length > 0 && !warning;
+  empty.textContent = warning ? K.partialLegend + K.coverageHelp : DashboardView.nightsEmptyText(status);
   document.getElementById("nights").replaceChildren(...strip.map((day) => {
     const cell = element("li", undefined, "night " + day.state);
     cell.title = day.date;
@@ -201,6 +205,10 @@ function renderNights(status) {
     cell.append(element("span", day.date.slice(5), "night-date"), element("strong", result));
     if (day.night) {
       cell.append(element("span", K.failedCount(day.night.rooms_failed)), element("span", K.newCount(day.night.new_messages)));
+      if (day.peakTruncated != null) {
+        cell.title += " · " + K.peakTruncated(day.peakTruncated);
+        cell.append(element(day.peakTruncated ? "strong" : "span", K.partialCount(day.peakTruncated)));
+      }
     }
     return cell;
   }));
@@ -341,6 +349,7 @@ async function refreshStatus() {
     const s = roomState.acceptStatus(response, generation);
     if (!s) return;
     statusData = s;
+    if (collectRequest?.id) collectRequest.message = DashboardView.manualNote(collectRequest.id, s);
     document.getElementById("send-test").disabled = !!s.paused;
     document.getElementById("rename-alert").hidden = !s.rename_pending;
     badge(document.getElementById("pause-state"), s.rename_pending ? K.blocked : s.paused ? K.paused : K.running,
@@ -601,6 +610,24 @@ function chooseRename(old) {
   };
   dialog.showModal();
 }
+function renderFilePermission(tr, room, index) {
+  const file = roomState.fileControl(room);
+  const permission = tr.querySelector("[data-k='files_allowed']");
+  const explanation = tr.querySelector(".room-files .dim");
+  permission.checked = !!room.files_allowed;
+  permission.disabled = file.disabled;
+  explanation.id = "file-permission-" + index;
+  const saved = !room.configured ? K.discoveredOnly : file.saved ? K.fileSavedOn : K.fileSavedOff;
+  explanation.textContent = saved + " · " + label(file.status);
+  permission.setAttribute("aria-describedby", explanation.id);
+  if (file.disabled) {
+    // Disabled inputs are skipped by Tab. Keep the reason and room reachable.
+    explanation.tabIndex = 0;
+    explanation.dataset.room = room.name;
+    explanation.dataset.focus = "files-reason";
+    explanation.setAttribute("aria-label", room.name + " " + K.files_allowed + " " + explanation.textContent);
+  }
+}
 function renderRooms() {
   const filter = document.getElementById("room-filter").value.toLowerCase();
   const scope = document.getElementById("room-scope-filter").value;
@@ -640,8 +667,11 @@ function renderRooms() {
       "<td><input type='checkbox' data-i='" + i + "' data-k='send_allowed'" +
         (room.send_allowed ? " checked" : "") + (sendEnabled && room.configured && room.managed ? "" : " disabled") +
         " title='" + K.requiresSend + "'></td>" +
+      "<td class='room-files'><input type='checkbox' data-i='" + i + "' data-k='files_allowed'>" +
+        "<div class='dim' role='note'></div></td>" +
       "<td class='room-actions'></td>";
     tr.querySelector(".room-name").textContent = room.name;
+    renderFilePermission(tr, room, i);
     tr.querySelector(".last-activity").append(room.last_activity ? time(room.last_activity) : "?");
     const status = tr.querySelector(".room-status");
     // Why the room is blocked and what clears it, from rooms-failing.json.
@@ -726,7 +756,7 @@ function renderRooms() {
       } else {
         roomState.edit(cb.dataset.room, cb.dataset.k, cb.checked);
         roomsData = roomState.rows();
-        if (cb.dataset.k === 'managed') renderRooms();
+        if (cb.dataset.k === 'managed' || cb.dataset.k === 'files_allowed') renderRooms();
         else updateRoomActions();
       }
     });
@@ -837,6 +867,7 @@ document.getElementById("scan").addEventListener("click", runScan);
 // Keep the local reservation until a fresh status reports the collection queue.
 async function runCollect(names) {
   if (roomState.busy(statusData) || roomState.blocked()) return;
+  collectRequest = { message: K.queuing };
   roomState.start("collection", null); updateRoomActions();
   const selBtn = document.getElementById("collect-selected");
   const allBtn = document.getElementById("collect-all");
@@ -848,11 +879,11 @@ async function runCollect(names) {
   btn.textContent = K.queuing;
   try {
     const data = await apiPost("/api/collect", { rooms: names });
-    collectTotal = (data.rooms || []).length;
-    note.textContent = K.manualQueued(collectTotal);
+    collectRequest = DashboardView.manualResponse(data);
   } catch (e) {
-    note.textContent = K.collectFailed + errorMessage(e);
+    collectRequest = DashboardView.manualResponse(null, e.httpStatus, errorMessage(e));
   } finally {
+    note.textContent = collectRequest.message;
     btn.textContent = original;
     await refreshStatus();
     roomState.finish(); updateRoomActions();
@@ -865,18 +896,15 @@ function updateCollectUi() {
   const note = document.getElementById("collect-note");
   const busy = !!roomState.busy(statusData);
   allBtn.disabled = busy || roomState.blocked();
-  const wasBusy = note.dataset.busy;
-  note.dataset.busy = String(!!(statusData?.manual_pending || statusData?.schedule?.running));
   selBtn.disabled = busy || roomState.blocked() || selectedRooms.size === 0;
-  if (statusData && statusData.manual_pending) {
-    note.textContent = K.queued;
+  if (collectRequest) {
+    note.textContent = collectRequest.message;
+  } else if (statusData?.manual_active) {
+    note.textContent = DashboardView.manualNote(statusData.manual_active.id, statusData);
   } else if (statusData && statusData.schedule && statusData.schedule.running) {
     const done = (statusData.room_counts || []).length;
-    note.textContent = K.progress(label(statusData.cycle_kind), done, collectTotal || "?");
-  } else if (collectTotal > 0) {
-    note.textContent = K.finishedManual;
-    collectTotal = 0;
-  } else if (wasBusy === "true") {
+    note.textContent = K.progress(label(statusData.cycle_kind), done, "?");
+  } else {
     note.textContent = "";
   }
 }
@@ -962,30 +990,36 @@ document.getElementById("send-test").addEventListener("click", async () => {
 
 // ---- queue ----
 async function loadQueue() {
+  for (const name of ["pending", "done"]) {
+    document.querySelector("#" + name + "-table tbody").replaceChildren();
+    document.getElementById(name + "-state").textContent = "";
+  }
   const data = await api("/api/outbox");
+  // A malformed request must not prevent later rows from rendering.
+  const field = value => typeof value === "string" ? value : "";
+  document.getElementById("pending-state").textContent = DashboardView.queueNotice(data.pending_state);
+  document.getElementById("done-state").textContent = DashboardView.queueNotice(data.done_state);
   badge(document.getElementById("queue-send-state"),
     data.send_enabled ? K.sendOn : K.sendOff,
     data.send_enabled ? "ok" : "paused");
   const ptbody = document.querySelector("#pending-table tbody");
-  ptbody.innerHTML = "";
   (data.pending || []).forEach((p) => {
     const tr = document.createElement("tr");
     tr.innerHTML = "<td></td><td></td><td></td>";
     tr.cells[0].textContent = p.file || "";
-    tr.cells[1].textContent = (p.request && p.request.chat) || "";
-    tr.cells[2].textContent = ((p.request && p.request.text) || "").slice(0, 60);
+    tr.cells[1].textContent = field(p.request?.chat);
+    tr.cells[2].textContent = p.unreadable ? K.queueUnreadable : field(p.request?.text).slice(0, 60);
     ptbody.appendChild(tr);
   });
   const dtbody = document.querySelector("#done-table tbody");
-  dtbody.innerHTML = "";
   (data.done || []).forEach((d) => {
     const tr = document.createElement("tr");
     tr.innerHTML = "<td></td><td></td><td></td><td></td>";
-    tr.cells[0].textContent = d.id || "";
-    tr.cells[1].textContent = d.chat || "";
-    const res = d.result || {};
-    tr.cells[2].textContent = res.ok === undefined ? "" : res.ok ? K.successful : K.failed;
-    tr.cells[3].textContent = res.error ? diagnostic(res.error) : "";
+    tr.cells[0].textContent = field(d?.id) || field(d?.file);
+    tr.cells[1].textContent = field(d?.chat);
+    const receipt = DashboardView.receipt(d);
+    tr.cells[2].textContent = receipt.label;
+    tr.cells[3].textContent = receipt.detail;
     dtbody.appendChild(tr);
   });
   labelCells(ptbody);

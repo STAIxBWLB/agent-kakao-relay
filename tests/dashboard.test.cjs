@@ -48,6 +48,38 @@ test('the summary falls back to the last night after a restart', () => {
   assert.deepEqual([shown.read, shown.messages, shown.files, shown.bad], [3, 4, 2, false]);
 });
 
+test('the nightly peak survives a clean retry, a block and a restart, separate from the live count', () => {
+  const recorded = night('2026-12-23', { outcome: 'blocked', peak_rooms_truncated: 1 });
+  const cycle = { ...night(recorded.date), kind: 'scheduled', rooms_truncated: 0, finished_at: '2026-12-23T04:25:00+09:00' };
+  for (const mode of ['daily', 'legacy_interval']) {
+    const summary = last_cycle_summary => View.summary({ schedule: { mode }, nights: [recorded], last_cycle_summary });
+    const live = summary(cycle);
+    assert.deepEqual([live.truncated, live.peakTruncated, live.missed.outcome], [0, 1, 'blocked']);
+    const restarted = summary(null);
+    assert.deepEqual([restarted.truncated, restarted.peakTruncated, restarted.result], [null, 1, 'blocked']);
+    const manual = summary({ ...cycle, kind: 'manual', rooms_truncated: 2 });
+    assert.deepEqual([manual.truncated, manual.peakTruncated], [2, null]);
+    assert.equal(summary({ ...cycle, finished_at: '2026-12-23T05:00:00+09:00' }).peakTruncated, null);
+  }
+  assert.match(View.ko.peakTruncated(1), /일부만 읽은 방.*회차당 최대 1개/);
+  assert.match(View.ko.coverageHelp, /이전 메시지.*누락.*카카오톡.*비교/);
+});
+
+test('old and unattempted nights have no peak and a measured zero stays visible', () => {
+  const recorded = [
+    night('2026-12-20'),
+    night('2026-12-21', { outcome: 'blocked', rooms_read: 0 }),
+    night('2026-12-22', { peak_rooms_truncated: 0 }),
+    night('2026-12-23', { outcome: 'paused', peak_rooms_truncated: 2 }),
+  ];
+  const strip = View.nights(recorded, Date.parse(recorded.at(-1).finished_at));
+  assert.deepEqual(strip.map(day => day.peakTruncated), [null, null, 0, 2]);
+  assert.deepEqual(recorded.map(entry => View.summary({ nights: [entry] }).peakTruncated), [null, null, 0, 2]);
+  assert.equal(strip.at(-1).state, 'paused');
+  assert.equal(View.ko.partialCount(2), '일부 2');
+  assert.match(View.ko.partialLegend, /회차.*방 수.*최댓값/);
+});
+
 test('the strip shows 14 KST dates, a missed night as a gap, and not a night that is still ahead', () => {
   const all = Array.from({ length: 15 }, (_, i) => night('2025-12-' + String(9 + i).padStart(2, '0')));
   // 01:00 KST on the 24th is still the 23rd in UTC.
@@ -283,6 +315,79 @@ test('completed collection distinguishes no successful read from partial failure
   assert.equal(View.resultLabel('blocked', 3, 0), '차단됨');
 });
 
+test('manual feedback follows the acknowledged operation through all outcomes', () => {
+  const base = { id: 'op', selected: 2, attempted: 0, failed: 0 };
+  const active = state => View.manualNote('op', { manual_active: { ...base, state } });
+  assert.match(active('queued'), /대기 중.*선택 2개/);
+  assert.match(active('running'), /수집 중.*시도 0개/);
+  const result = data => View.manualNote('op', {
+    last_manual: { ...base, cycle_id: 'run', ...data },
+    schedule: { running: true }, cycle_kind: 'scheduled', errors: ['unrelated'],
+    last_cycle_summary: { outcome: 'completed' },
+  });
+  const failed = result({ state: 'failed_to_start', cycle_id: null, error: 'synthetic failure' });
+  assert.match(failed, /시작 실패.*시도 0개.*\n.*확인.*\nsynthetic failure$/);
+  assert.match(result({ state: 'blocked' }), /차단됨.*시도 0개/);
+  assert.match(result({ state: 'partial', attempted: 2, failed: 1 }), /일부 실패.*시도 2개.*실패 1개/);
+  assert.match(result({ state: 'completed', attempted: 2 }), /수동 수집 완료/);
+  assert.equal(result({ state: 'completed', attempted: 2, id: 'other' }), View.ko.manualUnavailable);
+  assert.equal(result({ state: 'completed', attempted: 0 }), View.ko.manualUnavailable);
+  assert.equal(View.manualResponse({ queued: true, rooms: ['A'] }).message, View.ko.manualUnknown);
+});
+
+test('manual collection ignores late status and never resubmits after lost evidence', async () => {
+  const vm = require('node:vm');
+  const source = require('node:fs').readFileSync(require.resolve('../src/static/app.js'), 'utf8');
+  const note = {};
+  const node = { addEventListener() {}, setAttribute() {}, replaceChildren() {}, classList: { contains: () => false } };
+  const page = vm.createContext({
+    RoomState: require('../src/static/room-state.js'), DashboardView: View, URL,
+    document: { querySelectorAll: () => [], getElementById: id => id === 'collect-note' ? note : node },
+    window: { location: new URL('http://127.0.0.1/'), addEventListener() {} },
+  });
+  vm.runInContext(source.slice(0, source.indexOf('\n// ---- token ----')), page);
+  vm.runInContext("authToken = 'synthetic-token'", page);
+  page.tickCountdown = page.updateTccAlert = page.renderSummary = page.renderNights =
+    page.renderRoomCounts = page.refreshFiles = page.renderEscalated = () => {};
+  page.updateRoomActions = page.updateCollectUi;
+  let posts = 0;
+  const idle = { kakao: {}, schedule: { running: false } };
+  const queued = { ...idle, manual_pending: true, manual_active: { id: 'op', state: 'queued', selected: 1 } };
+  let status = queued;
+  page.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      posts++;
+      if (posts === 2) throw new TypeError('lost response');
+      if (posts === 3) return { ok: false, status: 409, text: async () => 'automation is busy' };
+      return { ok: true, json: async () => ({ queued: true, rooms: ['A'], operation_id: 'op' }) };
+    }
+    const reply = status;
+    return { ok: true, json: () => reply };
+  };
+  await page.runCollect(['A']);
+  assert.match(note.textContent, /수동 수집 대기/);
+  let release;
+  status = new Promise(resolve => { release = resolve; });
+  const late = page.refreshStatus();
+  status = { ...idle, last_manual: { id: 'op', state: 'failed_to_start', selected: 1, attempted: 0, failed: 0 } };
+  await page.refreshStatus();
+  release(queued);
+  await late;
+  assert.match(note.textContent, /시작 실패.*시도 0개/);
+  status = idle;
+  await page.refreshStatus();
+  assert.equal(note.textContent, View.ko.manualUnavailable);
+  assert.equal(posts, 1);
+  status = { ...idle, last_manual: { id: 'op', state: 'completed', selected: 1, attempted: 1, failed: 0, cycle_id: 'c' } };
+  await page.runCollect(['A']);
+  await page.refreshStatus();
+  assert.match(note.textContent, /접수 여부를 확인할 수 없습니다/);
+  assert.equal(posts, 2);
+  await page.runCollect(['A']);
+  assert.match(note.textContent, /거절됐습니다/);
+  assert.equal(posts, 3);
+});
+
 test('last activity keeps the year outside the current KST year', () => {
   const midnight = Date.parse('2026-12-31T15:00:00Z');
   assert.equal(View.shortTime('2026-12-20', midnight - 1), '12-20');
@@ -300,4 +405,57 @@ test('the READMEs use no retired room labels', () => {
   for (const [, label] of readme.matchAll(/\*\*([^*\n]*[가-힣][^*\n]*)\*\*/g)) {
     assert.ok(Object.values(View.ko).includes(label), label);
   }
+});
+
+test('only a validated receipt can show success and uncertain delivery keeps the raw reason', () => {
+  const sent_at = '2026-05-01T09:00:00+09:00';
+  const success = { ok: true, error: null, sent_at };
+  const row = (receipt_state, result) => View.receipt({ receipt_state, result });
+  assert.equal(row('success', success).label, View.ko.successful);
+  for (const result of [
+    { ok: 'false' }, { ok: true }, { ...success, ok: 'true' }, { ok: true, sent_at },
+    { ...success, sent_at: 'invalid' }, { ...success, error: 'contradiction' }, null,
+  ]) assert.equal(row('success', result).label, '결과 확인 불가');
+  for (const state of ['unavailable', undefined]) assert.notEqual(row(state, success).label, View.ko.successful);
+  assert.equal(row('failure', { ok: false, error: 'refused', sent_at }).label, View.ko.failed);
+  for (const error of ['[SEND_UNVERIFIED] sample', 'the relay stopped in the middle of this send: sample']) {
+    const view = row('unverified', { ok: false, error, sent_at });
+    assert.equal(view.label, '전송 여부 불명');
+    assert.match(view.detail, /대화방을 확인/);
+    assert.ok(view.detail.endsWith(error));
+  }
+  assert.equal(new Set(['empty', 'ok', 'partial', 'unavailable'].map(View.queueNotice)).size, 4);
+  assert.match(View.diagnostic('Cannot read rooms/rooms.json (test).'), /복구/);
+});
+
+test('the outbox table keeps good rows alongside damaged entries and clears stale success', async () => {
+  const source = require('node:fs').readFileSync(require.resolve('../src/static/app.js'), 'utf8');
+  const table = () => ({ rows: [], replaceChildren() { this.rows = []; }, appendChild(row) { this.rows.push(row.cells); } });
+  const done = table(), pending = table(), notices = {};
+  const page = {
+    DashboardView: View, K: View.ko, badge() {}, labelCells() {},
+    document: {
+      querySelector: selector => selector.startsWith('#done') ? done : pending,
+      getElementById: id => notices[id] ??= {},
+      createElement: () => ({ cells: [{}, {}, {}, {}] }),
+    },
+    api: async () => ({
+      pending_state: 'partial', done_state: 'partial',
+      pending: [{ request: { text: { toString: 1 } } }, { request: { text: 'ready' } }],
+      done: [
+        { result: { ok: 'false' } }, { result: { ok: true } }, { receipt_state: 'unavailable' },
+        { receipt_state: 'success', result: { ok: true, error: null, sent_at: '2026-05-01T00:00:00Z' } },
+      ],
+    }),
+  };
+  require('node:vm').runInNewContext(source.slice(source.indexOf('async function loadQueue'), source.indexOf('// ---- token ----')), page);
+  await page.loadQueue();
+  assert.equal(pending.rows[1][2].textContent, 'ready');
+  assert.deepEqual(done.rows.map(row => row[2].textContent), ['결과 확인 불가', '결과 확인 불가', '결과 확인 불가', View.ko.successful]);
+  assert.match(notices['done-state'].textContent, /일부/);
+  page.api = async () => ({ pending_state: 'empty', done_state: 'unavailable' });
+  await page.loadQueue();
+  assert.equal(done.rows.length, 0);
+  assert.match(notices['done-state'].textContent, /확인할 수 없/);
+  assert.match(notices['pending-state'].textContent, /비어/);
 });

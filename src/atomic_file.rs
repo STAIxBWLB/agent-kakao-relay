@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 
 /// Check the opened handle, not an earlier path lookup. A FIFO on the
 /// shared bus must not hang the worker and a symlink must not redirect it.
-pub(crate) fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+pub fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags};
     let file = fs::File::from(rustix::fs::open(
         path,
