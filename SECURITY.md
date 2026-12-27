@@ -28,3 +28,9 @@ These are known and tracked. A new way to exploit them is still worth a private 
 - Collected messages are plain files. Anyone who can read the data folder, or a synced copy of it, can read the messages.
 - Whoever can write to `outbox/pending/` in the data folder can ask the relay to send, when `send.enabled` is true, to enabled rooms that have `send_allowed: true`.
 - The Accessibility permission lets the relay and the driver control other apps on the Mac. Grant it only to binaries that you built or trust.
+
+## Private reporting check
+
+On 2026-12-27 the repository's read-only GitHub private vulnerability reporting setting returned `enabled: true`. This confirms the setting only. Receipt by a maintainer remains unverified.
+
+Before publication, arrange a private check with a maintainer. With their approval, have a signed-in non-maintainer open the link above and submit a clearly labeled synthetic test through the private form. Have the maintainer confirm private receipt and the reporter confirm the reply. Close the test privately. If any step fails, keep publication on hold and repair the private route. Never fall back to a public issue.

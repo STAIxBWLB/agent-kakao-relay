@@ -1,0 +1,28 @@
+{
+  "state": {
+    "dedupe.json": {
+      "rings": {
+        "Sample Buddy": [
+          "5e2113459ec06a50d89100768befca2202b190a85731f62e11d62564f82fd854",
+          "4acb0757ec949a1194e9f1a2a38a28083fa70a833ce863381f2a3e27069acde2",
+          "71dbc7156d3e91815b07e5e1b09639ade51fc45b60244ce9fc262e364c6111e1",
+          "7e19d02692d5b70e5e72da86aef87b33ffc4c2d0b162e8f28fd062c8f60ea8aa"
+        ]
+      },
+      "high_water": {"Sample Buddy": "2026-09-10T16:15:00+09:00"}
+    },
+    "last-read.json": {"rooms": {"sample-buddy": {"name": "Sample Buddy", "date": "2026-09-10"}}},
+    "files.json": {"rings": {"Sample Buddy": ["known-file"]}},
+    "rooms-failing.json": {"rooms": {"sample-buddy": {"count": 1, "cycle": "2026-09-10"}}},
+    "daily-claimed-kst-date": "2026-09-09",
+    "daily-claimed-2026-09-10": "2026-09-10"
+  },
+  "settled": {
+    "schema": "kakao-send/v1", "id": "settled", "chat": "Sample Buddy", "text": "Synthetic request",
+    "result": {"ok": true, "error": null, "sent_at": "2026-09-10T17:00:00+09:00"}
+  },
+  "interrupted": {
+    "schema": "kakao-send/v1", "id": "interrupted", "chat": "Sample Buddy", "text": "Uncertain request"
+  },
+  "new_message_id": "sha256:ab3456b07d9aa20e649851e0f3a831816107641e68430a1707651042d1dae773"
+}

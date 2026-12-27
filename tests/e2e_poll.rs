@@ -814,3 +814,6 @@ fn check_offline_recovery(origin: Option<&str>, engine: &str) {
     assert_eq!(report.new_messages, 0);
     assert_eq!(envelope_files(&rig.sync_root).len(), 3);
 }
+
+#[path = "e2e_poll/migration.rs"]
+mod migration;
