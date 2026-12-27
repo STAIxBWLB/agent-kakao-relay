@@ -134,45 +134,12 @@ impl DedupeStore {
     }
 
     pub fn load(state_dir: &Path) -> Result<Self, String> {
-        use std::io::Read;
-
-        let path = state_dir.join("dedupe.json");
-        let read_error = |action: &str, err: std::io::Error| {
-            format!("cannot {action} dedupe.json: {err}. Check that it is a regular file and restore read access, then retry collection from the saved marks.")
-        };
-        let mut input = match crate::atomic_file::open_regular(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(read_error("open", err)),
-        };
-        let mut raw = Vec::new();
-        input
-            .read_to_end(&mut raw)
-            .map_err(|err| read_error("read", err))?;
-        let Ok(file) = serde_json::from_slice::<DedupeFile>(&raw) else {
-            // Only a complete read can diagnose corruption. Preserve the
-            // original without replacing an earlier backup, even on retry.
-            use rustix::fs::{renameat_with, RenameFlags, CWD};
-            let stamp = state::now_kst_string().replace(':', "");
-            let mut n = 0;
-            let backup = loop {
-                let name = format!("dedupe.json.corrupt-{stamp}-{n}");
-                match renameat_with(
-                    CWD,
-                    &path,
-                    CWD,
-                    state_dir.join(&name),
-                    RenameFlags::NOREPLACE,
-                ) {
-                    Ok(()) => break name,
-                    Err(rustix::io::Errno::EXIST) => n += 1,
-                    Err(err) => return Err(format!("cannot preserve corrupt dedupe.json: {err}. Check write access and free space in the state folder, then retry collection.")),
-                }
-            };
-            state::log_line(
-                state_dir,
-                &format!("dedupe.json is corrupt, kept as {backup}. Checking existing messages before filing"),
-            );
+        let Some(file) = crate::atomic_file::load_snapshot::<DedupeFile>(
+            state_dir,
+            "dedupe.json",
+            "Checking existing messages before filing",
+        )?
+        else {
             return Ok(Self::default());
         };
         // Preserve historical retry evidence moved by a rename. Live retry
@@ -534,7 +501,8 @@ fn poll_once_with_guard(
     };
     runtime.collection_error = None;
     let files_enabled = config.files.enabled && rooms.iter().any(|c| c.enabled && c.files_allowed);
-    let files_requested = files_enabled && config.files_download_dir().is_some() && !ui_disabled();
+    let mut files_requested =
+        files_enabled && config.files_download_dir().is_some() && !ui_disabled();
 
     // Do not touch the chat UI while the folder assignments are unknown.
     let published = match crate::rooms::read_rooms_file(&sync_root) {
@@ -604,6 +572,22 @@ fn poll_once_with_guard(
     // Before the first guard: an awaiting Save confirmation turns off its
     // stray-window close.
     let mut file_ring = files::FileRing::load(state_dir);
+    // Check shared storage once per cycle, before reconciling or pressing
+    // anything. A file outage must not interrupt the message pass.
+    let unavailable = file_ring.read_error.clone().or_else(|| {
+        config
+            .files_download_dir()
+            .filter(|_| files_requested)
+            .and_then(|dir| files::dir_snapshot(&dir).err())
+    });
+    if let Some(reason) = unavailable {
+        let error = format!("files: no file saved: {reason}");
+        state::log_line(state_dir, &error);
+        runtime.push_error(error);
+        report.files_deferred = Some(reason);
+        files_on = false;
+        files_requested = false;
+    }
     // An unavailable main window is a blocked collection, not 49 unrelated
     // room failures. Do not consume the daily run while recovery is needed.
     let quiet = runtime.block_logged.is_some();
@@ -856,7 +840,9 @@ fn poll_once_with_guard(
             break;
         }
         // A protected Save owner must stay open even if its file backend is disabled.
-        let keep_window = windows_kept || !file_ring.awaiting_in(&chat.name).is_empty();
+        let keep_window = windows_kept
+            || file_ring.read_error.is_some()
+            || !file_ring.awaiting_in(&chat.name).is_empty();
         let mut structure = serde_json::Value::Null;
         let mut read_room = || {
             client.read_native_with_structure(
@@ -1230,13 +1216,11 @@ fn poll_once_with_guard(
                     count.files_awaiting = file_report.awaiting;
                     count.files_confirmed = file_report.confirmed;
                     report.paused |= file_report.stopped;
-                    // Every room of the cycle meets the same manifest: one
-                    // error for all of them.
+                    // All rooms share the same manifest and download root.
                     if let Some(reason) = file_report.deferred.take() {
+                        files_on = false;
                         if report.files_deferred.is_none() {
-                            runtime.push_error(format!(
-                                "files: no file saved, the capture manifest could not be read: {reason}"
-                            ));
+                            runtime.push_error(format!("files: no file saved: {reason}"));
                             report.files_deferred = Some(reason);
                         }
                     }
@@ -1324,7 +1308,7 @@ fn poll_once_with_guard(
                 // A room awaiting a Save confirmation keeps its window on
                 // every outcome: the driver's close sees only a sheet
                 // on that window, not a dialog that is its own window.
-                if !file_ring.awaiting_in(title).is_empty() {
+                if file_ring.read_error.is_some() || !file_ring.awaiting_in(title).is_empty() {
                     state::log_line(
                         state_dir,
                         &format!(
@@ -1450,7 +1434,9 @@ fn poll_once_with_guard(
     runtime.files_dialog_refusals_last_cycle = report.files_dialog_refusals;
     runtime.files_confirmed_last_cycle = report.rooms.iter().map(|room| room.files_confirmed).sum();
     runtime.truncated_last_cycle = report.rooms.iter().filter(|room| room.truncated).count() as u32;
-    runtime.files_awaiting_confirmation = file_ring.awaiting_confirmation();
+    if file_ring.read_error.is_none() {
+        runtime.files_awaiting_confirmation = file_ring.awaiting_confirmation();
+    }
     runtime.last_cycle_finished = Some(state::now_kst_string());
     if !report.collection_blocked {
         note_unblocked(state_dir, runtime);
@@ -2164,8 +2150,9 @@ pub fn run_loop(
         ),
     }
     // Listed before the first cycle reaches the ring.
-    runtime.write().unwrap().files_awaiting_confirmation =
-        files::FileRing::load(&state_dir).awaiting_confirmation();
+    if let Ok(pending) = files::pending_confirmations(&state_dir) {
+        runtime.write().unwrap().files_awaiting_confirmation = pending;
+    }
     {
         let heartbeat_config = config_path.clone();
         let heartbeat_state = state_dir.clone();
@@ -2930,6 +2917,7 @@ pub(crate) mod tests {
         fn list_rows(&self, _room: &str) -> Result<Vec<files::RowSnapshot>, String> {
             Ok(vec![files::RowSnapshot {
                 index: 0,
+                native_sender: None,
                 texts: ["박마루", "회의자료_초안.pdf", "Size: 1.0KB", "오후 3:13"]
                     .map(String::from)
                     .to_vec(),
@@ -6063,6 +6051,7 @@ esac
             self.calls.borrow_mut().push("list".to_string());
             Ok(vec![files::RowSnapshot {
                 index: 0,
+                native_sender: None,
                 texts: ["Hana Seo", "agenda.pdf", "Size: 1.0KB"]
                     .map(String::from)
                     .to_vec(),
@@ -6157,6 +6146,64 @@ esac
         // The second room still gets its file pass.
         assert_eq!(calls.iter().filter(|s| s.as_str() == "save").count(), 1);
         assert_eq!(runtime.files_awaiting_confirmation[0].room, "Quiet");
+    }
+
+    #[test]
+    fn unavailable_download_folder_defers_once_without_losing_messages() {
+        use std::os::unix::fs::PermissionsExt;
+        for missing in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &[BUDDY, PAL]);
+            if missing {
+                std::fs::remove_dir(&downloads).unwrap();
+            } else {
+                std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
+            if !missing {
+                std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            assert!(room.read > 0 && runtime.room_counts.len() == 2);
+            assert!(!calls.iter().any(|call| call == "save"));
+            let needle = format!("cannot read download folder {}", downloads.display());
+            assert_eq!(
+                runtime
+                    .errors
+                    .iter()
+                    .filter(|e| e.contains(&needle))
+                    .count(),
+                1
+            );
+            assert_eq!(log_count(dir, &needle), 1);
+        }
+    }
+
+    #[test]
+    fn unreadable_file_ring_blocks_every_press_and_preserves_the_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, _) = dialog_rig(dir, &[BUDDY, PAL]);
+        let path = dir.join("files.json");
+        let original = br#"{"rings":{"Room":["original"]}}"#;
+        std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (calls, room, runtime) = dialog_cycle(dir, &config, &client, None, None);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(room.read > 0);
+        assert!(!calls.iter().any(|call| call == "save"));
+        assert_eq!(
+            runtime
+                .errors
+                .iter()
+                .filter(|e| e.contains("files.json"))
+                .count(),
+            1
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     /// A press whose dialog is its own window marks the file awaiting
@@ -8803,6 +8850,7 @@ esac
             Ok((0..self.files)
                 .map(|index| files::RowSnapshot {
                     index,
+                    native_sender: None,
                     texts: vec![
                         "Hana Seo".to_string(),
                         format!("notes-{index}.pdf"),
@@ -9095,9 +9143,17 @@ esac
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (config, client, downloads) = dialog_rig(dir, &["Quiet"]);
-        // A directory where files.json goes: every save of the ring fails.
-        std::fs::create_dir_all(dir.join("files.json")).unwrap();
-        let room = files_shadow_cycle(dir, &config, &client, clock_ui(downloads, 0), false);
+        // Fail the write after the initial read. An unreadable store at
+        // startup would prevent the file pass from running at all.
+        let ring = dir.join("files.json");
+        let mut ui = clock_ui(downloads, 0);
+        ui.on_scroll = Box::new(move || {
+            if ring.is_file() {
+                std::fs::remove_file(&ring).unwrap();
+            }
+            std::fs::create_dir_all(&ring).unwrap();
+        });
+        let room = files_shadow_cycle(dir, &config, &client, ui, false);
         assert!(room.read > 0 && room.error.is_none(), "{room:?}");
         assert_eq!(log_count(dir, "cannot persist file ring after Quiet"), 1);
         assert_eq!(state::LastRead::load(dir).date_of("quiet", "Quiet"), None);

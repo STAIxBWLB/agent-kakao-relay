@@ -81,6 +81,8 @@ The sender is then:
 - otherwise `(me)`, **only** for a row on the own side
 - otherwise `(unknown)`
 
+The file pass uses the author resolved at the native message row index, including text and date rows between files. The manifest stores an unknown author as `null`. Older drivers without the row geometry can carry a name across consecutive files, but an intervening conversation row breaks the chain. The file parser accepts only a complete expiry label, so a filename can contain an expiry word or a date range.
+
 A wrong `(me)` is worse than `(unknown)`. Never guess the user.
 
 These labels are never a sender: times, dates, unread counts, `Edited` and `수정됨`, and the size and expiry labels of a file. On a file row, the file name is not one either.

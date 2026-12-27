@@ -279,6 +279,12 @@ The relay presses `Save` only when `files.enabled: true` and the room has both `
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
+File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
+
+For same-name pending downloads within the 5% size tolerance, the closest size wins. Ties use the earliest Save request, then its key. A replacement at a previously used path is eligible. The local `files.json` stores a fingerprint of each file's device, inode, size and modification time. In either folder layout the relay checks for an existing manifest line before appending. The RFC 3339 `captured_at` includes fractional seconds so a newer download at the same path can be distinguished from a retry. Existing path-only claims cover the files in place at upgrade.
+
+If the download folder or `state/files.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore the folder and read permissions before retrying. Malformed state is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
+
 - Files above `files.max_mb` (50) are skipped. At most `files.per_cycle_limit` (30) are saved per room and cycle.
 - KakaoTalk warns before it saves a file from someone who is not on your friends list. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself.
 - Every other dialog is left open for you.

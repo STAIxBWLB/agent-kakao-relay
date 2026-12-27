@@ -614,9 +614,8 @@ fn is_metadata_label(text: &str) -> bool {
     let lower = trimmed.to_lowercase();
     trimmed == "·"
         || trimmed == "•"
-        || lower.contains("expiry")
+        || crate::files::is_expiry_text(trimmed)
         || lower.contains("size:")
-        || trimmed.contains("만료")
         || trimmed.contains("용량")
 }
 
@@ -937,8 +936,13 @@ fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput {
     extract_with_row_times(dump, limit, today, None).0
 }
 
-/// File capture uses the same time rule on its own flattened row snapshot.
-pub(crate) fn file_row_times(dump: &ReadDump) -> std::collections::HashMap<usize, String> {
+/// File capture uses the same sender and time rules on its flattened snapshot.
+pub(crate) struct FileContext {
+    pub author: String,
+    pub time_raw: String,
+}
+
+pub(crate) fn file_row_context(dump: &ReadDump) -> std::collections::HashMap<usize, FileContext> {
     extract_with_row_times(dump, u32::MAX, jiff::ZonedDateTime::now().date(), None).1
 }
 
@@ -1012,7 +1016,7 @@ fn extract_with_row_times(
     limit: u32,
     today: Date,
     mut trace: Option<&mut serde_json::Value>,
-) -> (ReadOutput, std::collections::HashMap<usize, String>) {
+) -> (ReadOutput, std::collections::HashMap<usize, FileContext>) {
     let transcript = dump.transcript.as_ref();
     let mut skipped_notices = 0;
     let mut messages: Vec<RawMessage> = Vec::new();
@@ -1416,13 +1420,19 @@ fn extract_with_row_times(
         }
     }
 
-    let file_times = metas
+    let file_context = metas
         .iter()
         .filter_map(|meta| {
             let message = &messages[meta.message_index?];
-            message
-                .has_attachment
-                .then(|| (meta.row_index, message.time_raw.clone()))
+            message.has_attachment.then(|| {
+                (
+                    meta.row_index,
+                    FileContext {
+                        author: message.author.clone(),
+                        time_raw: message.time_raw.clone(),
+                    },
+                )
+            })
         })
         .collect();
     // Keep photos as context until both time passes and all indexed lookups
@@ -1451,7 +1461,7 @@ fn extract_with_row_times(
             open_activation_ms: None,
             rows_sha256: dump.rows_sha256.clone(),
         },
-        file_times,
+        file_context,
     )
 }
 
