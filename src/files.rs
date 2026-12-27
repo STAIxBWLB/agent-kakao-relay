@@ -3246,6 +3246,8 @@ fn reconcile_room(
             for dir in std::iter::once(downloads.root).chain(folder.as_deref()) {
                 let scope = (dir != downloads.root).then_some(entry.slug.as_str());
                 let best = |name: &str, size, modified| {
+                    // A changed identity proves path reuse. A file modified
+                    // before this Save could still belong to another message.
                     modified >= cutoff
                         && pending_owner(ring, scope, name, size, modified)
                             == Some((room, entry.key.as_str()))
@@ -7201,6 +7203,45 @@ pub(crate) mod tests {
         fs::write(&suffix, [1; 1024]).unwrap();
         assert_eq!(run(&mut ring).promoted, 1);
         assert!(ring.path_claimed(&suffix) && !ring.path_claimed(&exact));
+    }
+
+    #[test]
+    fn a_replacement_at_a_claimed_path_must_reach_the_pending_press_time() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let path = downloads.path().join("garden.pdf");
+        fs::write(&path, [0; 1024]).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        ring.claim_path(&path);
+        assert!(ring.path_claimed(&path));
+        let pressed = now_kst_string();
+        let cutoff = SystemTime::try_from(state::parse_rfc3339(&pressed).unwrap()).unwrap();
+        ring.add_pending(
+            "Garden",
+            pending_entry("next", "garden.pdf", 1024, &pressed),
+        );
+        ring.persist().unwrap();
+
+        older_replacement(&path);
+        let file = fs::File::open(&path).unwrap();
+        file.set_modified(cutoff - Duration::from_secs(1)).unwrap();
+        let mut ring = FileRing::load(state_dir.path());
+        let run =
+            |ring: &mut FileRing| reconcile_pending(ring, downloads.path(), sync.path(), today());
+        let before = run(&mut ring);
+        assert_eq!((before.promoted, before.still_pending), (0, 1));
+        assert_eq!(ring.pending_for("Garden")[0].key, "next");
+        assert!(!ring.path_claimed(&path));
+        assert!(manifest_lines(sync.path()).is_empty());
+
+        file.set_modified(cutoff).unwrap();
+        let at_press = run(&mut ring);
+        assert_eq!((at_press.promoted, at_press.still_pending), (1, 0));
+        assert!(ring.pending_for("Garden").is_empty());
+        assert!(ring.path_claimed(&path));
+        assert_eq!(run(&mut FileRing::load(state_dir.path())).promoted, 0);
+        assert_eq!(manifest_lines(sync.path()).len(), 1);
     }
 
     #[test]
