@@ -81,6 +81,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
     fs::create_dir_all(&state_dir).unwrap();
 
     let config = Config {
+        timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
         sync_root: sync_root.display().to_string(),
         chats: vec![
             agent_kakao_relay::config::ChatConfig {
@@ -493,7 +494,7 @@ fn manual_cycle_ignores_pause_never_claims_and_reports_selected_rooms() {
     // The daily schedule is untouched, and the relay is still paused.
     assert!(!state::is_daily_claimed(
         &rig.state_dir,
-        state::now_kst().date()
+        rig.config.now().date()
     ));
     assert!(state::is_paused(&rig.state_dir));
 }
@@ -675,7 +676,7 @@ fn mixed_native_history_survives_a_write_failure_and_restart() {
             &dump.chat,
             "sample-buddy",
             raw,
-            &state::now_kst(),
+            &rig.config.now(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -712,7 +713,7 @@ fn mixed_native_history_survives_a_write_failure_and_restart() {
             &dump.chat,
             "sample-buddy",
             raw,
-            &state::now_kst(),
+            &rig.config.now(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -755,7 +756,7 @@ fn check_offline_recovery(origin: Option<&str>, engine: &str) {
             origin.unwrap_or(chat),
             "sample-buddy",
             &read.messages[i],
-            &state::now_kst(),
+            &rig.config.now(),
             1,
             kakao::ENGINE_NATIVE,
         )
@@ -788,10 +789,16 @@ fn check_offline_recovery(origin: Option<&str>, engine: &str) {
     let snapshot = || paths.each_ref().map(|p| fs::read(p).unwrap());
     let before = snapshot();
     let run = |apply| {
-        recover::run(dumps.path(), &rig.sync_root, &rig.state_dir, apply)
-            .unwrap()
-            .remove(0)
-            .1
+        recover::run(
+            dumps.path(),
+            &rig.sync_root,
+            &rig.state_dir,
+            apply,
+            &rig.config.now(),
+        )
+        .unwrap()
+        .remove(0)
+        .1
     };
     assert_eq!(run(false).missing, 1);
     assert_eq!(envelope_files(&rig.sync_root).len(), 2);

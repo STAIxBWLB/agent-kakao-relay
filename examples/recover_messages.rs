@@ -51,6 +51,7 @@ fn run() -> Result<(), String> {
         &config.sync_root(),
         &state::default_state_dir(),
         apply,
+        &config.now(),
     )?;
     let mut total = Report::default();
     for (slug, r) in reports {

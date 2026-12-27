@@ -20,7 +20,7 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{Config, RoomKind};
-use crate::state::{fmt_kst, now_kst};
+use crate::state::fmt_time;
 
 // 200 rows left managed rooms outside the scan; 500 rows took about 18 s,
 // inside the existing 60 s read bound.
@@ -699,7 +699,14 @@ pub fn derive_sent_at(time_raw: &str, reference: &ZonedDateTime) -> ZonedDateTim
         return reference.clone();
     };
     if candidate > *reference {
-        candidate.yesterday().unwrap_or_else(|_| reference.clone())
+        // Rebuild the displayed time on the previous date. Shifting a
+        // candidate already adjusted through a DST gap would change it.
+        reference
+            .date()
+            .yesterday()
+            .ok()
+            .and_then(|date| on_date(date, time_raw, reference))
+            .unwrap_or_else(|| reference.clone())
     } else {
         candidate
     }
@@ -923,8 +930,9 @@ pub fn build_envelope(
 ) -> Envelope {
     let dated = dated_time(raw.date.as_deref(), &raw.time_raw, reference);
     let sent_at_estimated = dated.is_none();
-    let sent_at = fmt_kst(&dated.unwrap_or_else(|| derive_sent_at(&raw.time_raw, reference)));
-    let captured_at = fmt_kst(&now_kst());
+    let sent_at = fmt_time(&dated.unwrap_or_else(|| derive_sent_at(&raw.time_raw, reference)));
+    let captured_at =
+        fmt_time(&jiff::Timestamp::now().to_zoned_datetime(reference.time_zone().clone()));
     let time_key = identity_time_key(raw, (!sent_at_estimated).then_some(&sent_at));
     let hash = identity_hash(chat, raw, time_key, occurrence);
     Envelope {
@@ -967,6 +975,7 @@ pub struct KakaoClient {
     /// The native driver. Required: there is no other
     /// reader, so `resolve` fails without one.
     driver: PathBuf,
+    timezone: jiff::tz::TimeZone,
     /// Delay before the stale-dump retry re-`open`s the room: long enough
     /// for KakaoTalk to re-render its virtualized table, short enough to
     /// stay well inside the per-room budget. The poller's tests zero it.
@@ -989,6 +998,7 @@ impl KakaoClient {
     pub fn new(driver: PathBuf) -> Self {
         Self {
             driver,
+            timezone: jiff::tz::TimeZone::system(),
             stale_retry_delay: STALE_RETRY_DELAY,
             open_timeout: DRIVER_OPEN_TIMEOUT,
             read_scan_ms: AtomicU64::new(0),
@@ -1033,9 +1043,12 @@ impl KakaoClient {
 
     /// The installed driver, or the error that blocks the cycle (without
     /// consuming the daily run) until one is installed.
-    pub fn resolve(_config: &Config) -> Result<Self, KakaoError> {
+    pub fn resolve(config: &Config) -> Result<Self, KakaoError> {
         crate::files::driver_path()
-            .map(Self::new)
+            .map(|driver| Self {
+                timezone: config.time_zone(),
+                ..Self::new(driver)
+            })
             .ok_or_else(|| KakaoError::MissingBinary(format!("{ENGINE_NATIVE} not installed")))
     }
 
@@ -1048,6 +1061,14 @@ impl KakaoClient {
     /// included. One snapshot needs no cross-pass
     /// alignment work. Also the cycle-start pass that marks ambiguous rooms.
     pub fn chats_native(&self) -> Result<crate::rooms::JoinedScan, String> {
+        self.chats_native_at(
+            jiff::Timestamp::now()
+                .to_zoned_datetime(self.timezone.clone())
+                .date(),
+        )
+    }
+
+    pub(crate) fn chats_native_at(&self, today: Date) -> Result<crate::rooms::JoinedScan, String> {
         let limit = CHATS_LIMIT.to_string();
         let raw = crate::files::run_driver(
             &self.driver,
@@ -1055,7 +1076,7 @@ impl KakaoClient {
             DRIVER_READ_TIMEOUT,
         )?;
         let dump = crate::native::parse_chats_dump(&raw).map_err(|error| error.to_string())?;
-        crate::native::extract_chats(&dump, crate::rooms::today_kst())
+        crate::native::extract_chats(&dump, today)
     }
 
     /// Read a room: `agent-kakao-driver open <chat>` to bring the room's
@@ -1077,7 +1098,16 @@ impl KakaoClient {
         keep_window: bool,
         kind: Option<RoomKind>,
     ) -> Result<ReadOutput, KakaoError> {
-        self.read_native_with_structure(chat, limit, keep_window, kind, None)
+        self.read_native_with_structure(
+            chat,
+            limit,
+            keep_window,
+            kind,
+            None,
+            jiff::Timestamp::now()
+                .to_zoned_datetime(self.timezone.clone())
+                .date(),
+        )
     }
 
     pub(crate) fn read_native_with_structure(
@@ -1087,6 +1117,7 @@ impl KakaoClient {
         keep_window: bool,
         kind: Option<RoomKind>,
         structure: Option<&mut serde_json::Value>,
+        today: Date,
     ) -> Result<ReadOutput, KakaoError> {
         // Every open below adds its scan time (`read_scan_ms`), every
         // dump its wait (`read_waits`).
@@ -1204,8 +1235,8 @@ impl KakaoClient {
         // Dated rows above the window are eligible for filing too.
         let output_limit = crate::config::MAX_READ_LIMIT + 1;
         let mut output = match structure {
-            Some(copy) => crate::native::extract_traced(&dump, output_limit, copy),
-            None => crate::native::extract_messages(&dump, output_limit),
+            Some(copy) => crate::native::extract_traced_at(&dump, output_limit, today, copy),
+            None => crate::native::extract_at(&dump, output_limit, today),
         };
         output.stale_retry = stale_retry;
         output.open_strategy = opened.strategy;
@@ -2242,7 +2273,14 @@ esac
 
         let mut structure = serde_json::Value::Null;
         let out = client
-            .read_native_with_structure("Sample Buddy", 30, false, None, Some(&mut structure))
+            .read_native_with_structure(
+                "Sample Buddy",
+                30,
+                false,
+                None,
+                Some(&mut structure),
+                crate::rooms::today_local(),
+            )
             .unwrap();
         assert_eq!(structure["stale"], false);
         assert_eq!(client.take_stale_dumps()[0]["stale"], true);

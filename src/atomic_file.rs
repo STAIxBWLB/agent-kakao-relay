@@ -58,7 +58,7 @@ pub(crate) fn load_snapshot<T: serde::de::DeserializeOwned>(
         // Only a complete read can diagnose corruption. Preserve the
         // original without replacing an earlier backup, even on retry.
         use rustix::fs::{renameat_with, RenameFlags, CWD};
-        let stamp = state::now_kst_string().replace(':', "");
+        let stamp = state::now_local_string().replace(':', "");
         let mut n = 0;
         let backup = loop {
             let backup_name = format!("{name}.corrupt-{stamp}-{n}");

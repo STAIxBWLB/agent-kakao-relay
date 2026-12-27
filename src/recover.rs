@@ -272,14 +272,15 @@ fn publish(bus: &Path, envelope: &Envelope) -> Result<bool, String> {
     }
 }
 
-fn plan_room(
+fn plan_room_at(
     dump: native::ReadDump,
     slug: &str,
     bus: &Path,
     mark: Option<&Timestamp>,
     origin: Option<&str>,
+    reference: &jiff::ZonedDateTime,
 ) -> Result<(Report, Vec<Envelope>), String> {
-    let output = native::extract_messages(&dump, u32::MAX);
+    let output = native::extract_at(&dump, u32::MAX, reference.date());
     let mut report = Report {
         notices: output.skipped_notices,
         read: output.messages.len(),
@@ -301,7 +302,7 @@ fn plan_room(
         crate::config::MAX_READ_LIMIT as usize,
         &dump.chat,
         slug,
-        &state::now_kst(),
+        reference,
         kakao::ENGINE_NATIVE,
         &mut poller::DedupeStore::for_recovery(&dump.chat, origin),
     );
@@ -361,6 +362,7 @@ pub fn run(
     bus: &Path,
     state: &Path,
     apply: bool,
+    reference: &jiff::ZonedDateTime,
 ) -> Result<Vec<(String, Report)>, String> {
     let marks: Marks = load_json(&state.join("dedupe.json"), "dedupe.json")?;
     let registry: rooms::RoomsFile = load_json(&bus.join("rooms/rooms.json"), "room registry")?;
@@ -411,7 +413,7 @@ pub fn run(
         }
         let mark = marks.high_water.get(&dump.chat);
         let origin = marks.origins.get(&dump.chat).map(String::as_str);
-        let (report, missing) = plan_room(dump, &room.slug, bus, mark, origin)
+        let (report, missing) = plan_room_at(dump, &room.slug, bus, mark, origin, reference)
             .map_err(|e| format!("Room {}. {e}", room.slug))?;
         plans.push((room.slug.clone(), report, missing));
     }
@@ -458,6 +460,20 @@ fn publish_plans(
 mod tests {
     use super::*;
 
+    fn reference() -> jiff::ZonedDateTime {
+        stamp("2026-09-13T12:00:00+09:00").to_zoned_datetime(state::kst())
+    }
+
+    fn plan_room(
+        dump: native::ReadDump,
+        slug: &str,
+        bus: &Path,
+        mark: Option<&Timestamp>,
+        origin: Option<&str>,
+    ) -> Result<(Report, Vec<Envelope>), String> {
+        plan_room_at(dump, slug, bus, mark, origin, &reference())
+    }
+
     fn sample() -> native::ReadDump {
         native::parse_dump(include_str!("../tests/fixtures/button-separator.json")).unwrap()
     }
@@ -478,7 +494,7 @@ mod tests {
                 time_raw: "10:00".into(),
                 ..Default::default()
             },
-            &state::now_kst(),
+            &reference(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -500,7 +516,7 @@ mod tests {
             &dump.chat,
             "sample",
             &raw,
-            &state::now_kst(),
+            &reference(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -545,7 +561,7 @@ mod tests {
                 &dump.chat,
                 "sample",
                 &raw,
-                &state::now_kst(),
+                &reference(),
                 n,
                 kakao::ENGINE_NATIVE,
             );
@@ -705,7 +721,7 @@ mod tests {
             &dump.chat,
             "sample",
             &read.messages[2],
-            &state::now_kst(),
+            &reference(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -768,7 +784,7 @@ mod tests {
             &dump.chat,
             "sample",
             first,
-            &state::now_kst(),
+            &reference(),
             1,
             kakao::ENGINE_NATIVE,
         );
@@ -799,7 +815,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dedupe.json");
         fs::write(&path, r#"{"high_water":{"Private":"Sensitive"}}"#).unwrap();
-        let error = run(dir.path(), dir.path(), dir.path(), false)
+        let error = run(dir.path(), dir.path(), dir.path(), false, &reference())
             .err()
             .unwrap();
         assert!(

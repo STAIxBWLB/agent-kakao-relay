@@ -9,7 +9,7 @@ for (const attr of ["aria-label", "placeholder", "title"]) {
 }
 
 function time(value) {
-  const node = element("time", shortTime(value));
+  const node = element("time", shortTime(value, Date.now(), statusData?.schedule?.timezone));
   node.title = value || "";
   return node;
 }
@@ -166,6 +166,7 @@ function labelCells(body) {
 
 function renderSummary(status) {
   const shown = DashboardView.summary(status);
+  document.getElementById("last-cycle-title").textContent = K.lastCycle + " (" + (status.schedule?.timezone || "Asia/Seoul") + ")";
   const state = document.getElementById("cycle-result");
   const text = document.getElementById("cycle-summary");
   const detail = document.getElementById("cycle-summary-detail");
@@ -193,7 +194,7 @@ function renderSummary(status) {
 }
 
 function renderNights(status) {
-  const strip = DashboardView.nights(status.nights, Date.now());
+  const strip = DashboardView.nights(status.nights, Date.now(), status.schedule?.timezone);
   const empty = document.getElementById("nights-empty");
   const warning = strip.some(day => day.peakTruncated > 0);
   empty.hidden = strip.length > 0 && !warning;
@@ -252,7 +253,7 @@ function renderRoomCounts(status) {
 let filesKey = null;
 let filesRead = 0;
 async function refreshFiles(status) {
-  const key = JSON.stringify([status.sync_root, status.last_cycle_finished, status.files_captured_last_cycle, status.files_awaiting_confirmation]);
+  const key = JSON.stringify([status.schedule?.timezone, status.sync_root, status.last_cycle_finished, status.files_captured_last_cycle, status.files_awaiting_confirmation]);
   if (key === filesKey) return;
   filesKey = key;
   const read = ++filesRead;

@@ -239,7 +239,11 @@ fn recorded_result(result: &serde_json::Value, path: &Path) -> Result<Settled, S
     Ok(Settled::Recorded { ok, error })
 }
 
-fn recover_marker(marker: &Path, id: &str) -> Result<(serde_json::Value, Settled), String> {
+fn recover_marker(
+    config: &Config,
+    marker: &Path,
+    id: &str,
+) -> Result<(serde_json::Value, Settled), String> {
     let mut record = read_record(marker)?;
     let outcome = if let Some(result) = record.get("result") {
         recorded_result(result, marker)?
@@ -253,7 +257,7 @@ fn recover_marker(marker: &Path, id: &str) -> Result<(serde_json::Value, Settled
         record["result"] = serde_json::json!(SendResult {
             ok: false,
             error: Some(STOPPED_MID_SEND.to_string()),
-            sent_at: state::now_kst_string(),
+            sent_at: config.now_string(),
         });
         Settled::Stopped
     };
@@ -265,7 +269,7 @@ fn recover_marker(marker: &Path, id: &str) -> Result<(serde_json::Value, Settled
 /// `done/` record, or, when none was recorded, a failed one saying the
 /// relay stopped mid-send (unless a final record is there already); the
 /// pending copy is archived and the marker removed. Never sends.
-fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String> {
+fn settle_interrupted(config: &Config, sync_root: &Path, marker: &Path) -> Result<Settled, String> {
     let id = marker
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -277,7 +281,7 @@ fn settle_interrupted(sync_root: &Path, marker: &Path) -> Result<Settled, String
         let uncertain = |err: String| {
             format!("{err}. Delivery is uncertain. Check the chat before submitting again")
         };
-        let (record, outcome) = recover_marker(marker, &id).map_err(uncertain)?;
+        let (record, outcome) = recover_marker(config, marker, &id).map_err(uncertain)?;
         let json = serde_json::to_vec(&record).map_err(|err| err.to_string())?;
         crate::atomic_file::write_atomic(&done_path, &json).map_err(|err| match outcome {
             Settled::Recorded { ok: false, .. } => {
@@ -304,10 +308,10 @@ pub fn settle_interrupted_sends(sync_root: &Path, state_dir: &Path) {
     let Some(_lock) = queue_lock_or_log(state_dir) else {
         return;
     };
-    settle_interrupted_sends_locked(sync_root, state_dir);
+    settle_interrupted_sends_locked(&Config::default(), sync_root, state_dir);
 }
 
-fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
+fn settle_interrupted_sends_locked(config: &Config, sync_root: &Path, state_dir: &Path) {
     let Ok(entries) = fs::read_dir(state_dir.join("send-inflight")) else {
         return;
     };
@@ -317,7 +321,7 @@ fn settle_interrupted_sends_locked(sync_root: &Path, state_dir: &Path) {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
     {
         let name = display_name(&marker);
-        let line = match settle_interrupted(sync_root, &marker) {
+        let line = match settle_interrupted(config, sync_root, &marker) {
             Ok(Settled::Stopped) => format!(
                 "send queue: {name} was cut off by a relay stop mid-send; archived as failed, not resent"
             ),
@@ -403,7 +407,7 @@ fn run_queue_with_current_config(
         return;
     }
     let sync_root = config.sync_root();
-    settle_interrupted_sends_locked(&sync_root, state_dir);
+    settle_interrupted_sends_locked(config, &sync_root, state_dir);
     let mut ready = Vec::new();
     for path in pending_files(&sync_root) {
         match screen_one(config, &sync_root, &path, state_dir, now()) {
@@ -642,7 +646,7 @@ fn screen_one(
     let done_path = sync_root.join("outbox/done").join(format!("{stem}.json"));
     let marker = marker_path(state_dir, &stem);
 
-    check_existing(sync_root, pending_path, &done_path, &marker)?;
+    check_existing(config, sync_root, pending_path, &done_path, &marker)?;
 
     // Skip files that are probably still syncing.
     if let Ok(mtime) = fs::metadata(pending_path).and_then(|m| m.modified()) {
@@ -653,6 +657,7 @@ fn screen_one(
 
     let fail = |request: serde_json::Value, reason: String| {
         fail_and_archive(
+            config,
             state_dir,
             pending_path,
             &done_path,
@@ -740,6 +745,7 @@ fn screen_one(
 }
 
 fn check_existing(
+    config: &Config,
     sync_root: &Path,
     pending_path: &Path,
     done_path: &Path,
@@ -751,7 +757,7 @@ fn check_existing(
         return Err(QueueOutcome::AlreadyDone);
     }
     if record_exists(marker).map_err(QueueOutcome::Deferred)? {
-        return Err(match settle_interrupted(sync_root, marker) {
+        return Err(match settle_interrupted(config, sync_root, marker) {
             Ok(Settled::AlreadyFinal) => QueueOutcome::AlreadyDone,
             Ok(Settled::Recorded { ok: true, .. }) => QueueOutcome::Sent,
             Ok(Settled::Recorded { error, .. }) => QueueOutcome::Failed(error.unwrap_or_default()),
@@ -840,7 +846,13 @@ fn send_one(
 
     // The guard, scan and earlier sends may all have blocked. Recheck the
     // evidence and the exact request before acting on this snapshot.
-    if let Err(outcome) = check_existing(&config.sync_root(), pending_path, &done_path, &marker) {
+    if let Err(outcome) = check_existing(
+        config,
+        &config.sync_root(),
+        pending_path,
+        &done_path,
+        &marker,
+    ) {
         return outcome;
     }
     let current =
@@ -853,6 +865,7 @@ fn send_one(
         };
     if current.as_ref() != Some(&request) {
         return fail_and_archive(
+            config,
             state_dir,
             pending_path,
             &done_path,
@@ -870,6 +883,7 @@ fn send_one(
         .is_some_and(|room| room.enabled && room.send_allowed && room.kind == kind)
     {
         return fail_and_archive(
+            config,
             state_dir,
             pending_path,
             &done_path,
@@ -898,6 +912,7 @@ fn send_one(
     };
     if let Err(reason) = resolved.and_then(|()| check_request_age(config, &request, now())) {
         return fail_and_archive(
+            config,
             state_dir,
             pending_path,
             &done_path,
@@ -927,12 +942,12 @@ fn send_one(
         Ok(()) => SendResult {
             ok: true,
             error: None,
-            sent_at: state::now_kst_string(),
+            sent_at: config.now_string(),
         },
         Err(err) => SendResult {
             ok: false,
             error: Some(format!("send failed: {err}")),
-            sent_at: state::now_kst_string(),
+            sent_at: config.now_string(),
         },
     };
     archive(
@@ -1020,6 +1035,7 @@ fn archive(
 }
 
 fn fail_and_archive(
+    config: &Config,
     state_dir: &Path,
     pending_path: &Path,
     done_path: &Path,
@@ -1036,7 +1052,7 @@ fn fail_and_archive(
         SendResult {
             ok: false,
             error: Some(reason),
-            sent_at: state::now_kst_string(),
+            sent_at: config.now_string(),
         },
     )
 }

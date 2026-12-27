@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use jiff::{tz::TimeZone, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SYNC_ROOT: &str = "~/kakao-relay-data";
@@ -47,6 +48,14 @@ ui:
 #[serde(default)]
 pub struct Config {
     pub kakao: KakaoConfig,
+    /// Omitted for the Mac's current time zone, including on config saves.
+    /// This applies to legacy interval runs and manual reads too.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_zone",
+        serialize_with = "write_zone"
+    )]
+    pub timezone: Option<TimeZone>,
     /// `None` preserves legacy interval polling for existing configs. The
     /// seeded config includes a schedule block and therefore uses daily mode.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,8 +92,25 @@ pub struct Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleConfig {
-    /// Daily collection target in strict 24-hour HH:MM KST.
+    /// Daily collection target in strict 24-hour local HH:MM.
     pub time: String,
+}
+
+fn read_zone<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<TimeZone>, D::Error> {
+    let name = String::deserialize(input)?;
+    TimeZone::get(&name)
+        .ok()
+        .filter(|zone| zone.iana_name().is_some())
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("timezone must be an IANA name such as Asia/Seoul, or omitted for the Mac time zone"))
+}
+
+fn write_zone<S: serde::Serializer>(zone: &Option<TimeZone>, output: S) -> Result<S::Ok, S::Error> {
+    let name = zone
+        .as_ref()
+        .and_then(TimeZone::iana_name)
+        .ok_or_else(|| serde::ser::Error::custom("timezone requires an IANA name"))?;
+    output.serialize_str(name)
 }
 
 impl Default for ScheduleConfig {
@@ -259,6 +285,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             kakao: KakaoConfig::default(),
+            timezone: None,
             schedule: None,
             poll_interval_seconds: DEFAULT_POLL_INTERVAL_SECONDS,
             read_limit: DEFAULT_READ_LIMIT,
@@ -454,6 +481,9 @@ impl Config {
 
     /// Validate user-editable schedule values after normalization.
     pub fn validate(&self) -> Result<(), String> {
+        if self.time_zone().iana_name().is_none() {
+            return Err("Cannot determine the Mac time zone. Set timezone to an IANA name such as Asia/Seoul in config.yaml.".into());
+        }
         if self.send.max_age_seconds == Some(0) {
             return Err("send.max_age_seconds must be a positive integer or omitted".into());
         }
@@ -479,6 +509,18 @@ impl Config {
                 schedule.time
             )
         })
+    }
+
+    pub fn time_zone(&self) -> TimeZone {
+        self.timezone.clone().unwrap_or_else(TimeZone::system)
+    }
+
+    pub fn now(&self) -> ZonedDateTime {
+        Timestamp::now().to_zoned_datetime(self.time_zone())
+    }
+
+    pub fn now_string(&self) -> String {
+        crate::state::fmt_time(&self.now())
     }
 
     pub fn schedule_minutes(&self) -> Option<u32> {

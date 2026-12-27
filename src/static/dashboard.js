@@ -17,7 +17,7 @@
     automation: "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 agent-kakao-relay의 System Events 제어를 허용하세요.",
     signing: "설치 스크립트는 두 실행 파일에 같은 로컬 인증서를 사용합니다. 소스에서 직접 실행한다면 릴레이 옆의 agent-kakao-driver에 손쉬운 사용 권한을 허용하세요. 다시 빌드한 뒤에는 권한을 다시 허용해야 할 수 있습니다.",
     repeated: "계속 실패하는 대화방",
-    lastCycle: "최근 수집 결과 (한국 시간)",
+    lastCycle: "최근 수집 결과",
     room: "대화방",
     read: "읽음",
     news: "새 메시지",
@@ -393,14 +393,34 @@
     return { label: '결과 확인 불가', detail: '전송 기록을 확인할 수 없습니다. 카카오톡 대화방을 직접 확인하세요.' };
   }
 
-  function shortTime(value, now = Date.now()) {
+  // Older relays had no configurable zone and always ran in Korea.
+  let clock;
+  let clockZone;
+  function localDateTime(ms, zone = 'Asia/Seoul') {
+    if (clockZone !== zone) {
+      try {
+        clock = new Intl.DateTimeFormat('en-US', {
+          timeZone: zone, hourCycle: 'h23',
+          year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+        });
+      } catch (_) {
+        // A browser with an older zone database cannot infer these dates.
+        return null;
+      }
+      clockZone = zone;
+    }
+    const fields = Object.fromEntries(clock.formatToParts(ms).map(part => [part.type, part.value]));
+    return fields.year + '-' + fields.month + '-' + fields.day + ' ' + fields.hour + ':' + fields.minute;
+  }
+
+  function shortTime(value, now = Date.now(), zone) {
     if (!value) return '';
     if (/^\d{4}-\d\d-\d\d$/.test(value)) {
-      const year = new Date(now + 9 * 3600e3).getUTCFullYear();
-      return Number(value.slice(0, 4)) === year ? value.slice(5) : value;
+      const year = localDateTime(now, zone)?.slice(0, 4);
+      return value.slice(0, 4) === year ? value.slice(5) : value;
     }
     const ts = Date.parse(value);
-    return Number.isFinite(ts) ? new Date(ts + 9 * 3600e3).toISOString().slice(5, 16).replace('T', ' ') : value;
+    return Number.isFinite(ts) ? (localDateTime(ts, zone)?.slice(5) ?? value) : value;
   }
 
   // Rooms to act on first, then rooms with news, then the rest. A blocked
@@ -450,14 +470,14 @@
     const night = status.nights?.at(-1);
     const daily = status.schedule?.mode === 'daily';
     if (cycle) {
-      // The summary carries no start time. Reconstruct the KST start date
+      // The summary carries no start time. Reconstruct the local start date
       // used by record_night, including cycles that finish after midnight.
       const end = Date.parse(cycle.finished_at);
       const start = end - cycle.duration_seconds * 1000;
       // A later blocked night changes the warning, not the collecting run's totals.
       let matchingNight;
       if (cycle.kind === 'scheduled' && Number.isFinite(start)) {
-        const date = new Date(start + 9 * 3600e3).toISOString().slice(0, 10);
+        const date = localDateTime(start, status.schedule?.timezone)?.slice(0, 10);
         matchingNight = status.nights?.find(entry => entry.date === date && Date.parse(entry.finished_at) >= end);
       }
       const totals = daily ? matchingNight : null;
@@ -483,14 +503,17 @@
     } : null;
   }
 
-  // The last 14 KST dates up to today, from the first recorded night on. A
+  // The last 14 local dates up to today, from the first recorded night on. A
   // date without a cycle is a gap worth seeing, except today: it may be ahead.
-  function nights(recorded, now) {
+  function nights(recorded, now, zone) {
+    // Step through calendar labels. Local days can be 23 or 25 hours.
+    const today = Date.parse(localDateTime(now, zone)?.slice(0, 10));
+    if (!Number.isFinite(today)) return [];
     const byDate = new Map((recorded || []).map((night) => [night.date, night]));
     const first = recorded && recorded.length ? recorded[0].date : null;
     const days = [];
     for (let back = 0; first && days.length < 14 && back < 15; back++) {
-      const date = new Date(now + 9 * 3600e3 - back * 86400e3).toISOString().slice(0, 10);
+      const date = new Date(today - back * 86400e3).toISOString().slice(0, 10);
       if (date < first) break;
       const night = byDate.get(date);
       if (!night && back === 0) continue;

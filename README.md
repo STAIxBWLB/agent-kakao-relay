@@ -128,7 +128,7 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
 3. Run `akakao setup --lang en`. Press Enter for `~/Documents/agent-kakao-relay` or type a new absolute path or `~/...` under an existing private folder. Check whether Documents syncs elsewhere. Enter one exact, unique room title with a visible message. Check the printed destination and title. A blank title or any answer other than `yes` or `예` at the confirmation stops the read. macOS may ask for folder access during setup.
 
-4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves its last visible message under the printed `messages/` folder. Opening can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 KST schedule for this one room and preserves any existing configuration on repeat.
+4. Confirming brings KakaoTalk forward. Setup checks the macOS major version, running app version and Chats label, reads the selected room and saves its last visible message under the printed `messages/` folder. Opening can mark messages as read. An ambiguous title, unavailable transcript or failed permission check stops setup. Sending and downloads stay off. Setup writes a daily 03:00 local schedule for this one room and preserves any existing configuration on repeat.
 
 5. Answer the **separate** startup question. Enter skips automatic startup. Confirming writes a LaunchAgent for the next login. To run now, start `akakao` in the foreground. Stop it with Ctrl+C. After about a minute use `akakao status --lang en` in another terminal. For the local page, follow [Local access](#local-access). Review the service's own status after logging in.
 
@@ -162,7 +162,8 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `chats[].files_allowed` | `false` | Allow downloads from this room |
 | `chats[].priority` | `medium` | `high`, `medium` or `low` |
 | `chats[].kind` | not set | `direct` or `group`, to tell apart two rooms with the same title |
-| `schedule.time` | not set (example: `"03:00"`) | Daily run, `HH:MM` in Korean time ([#5](https://github.com/STAIxBWLB/agent-kakao-relay/issues/5)). If the Mac was asleep, it runs once later the same day. |
+| `timezone` | Mac time zone | IANA name such as `Asia/Seoul` or `America/New_York`. Applies to the schedule, message dates and dashboard. |
+| `schedule.time` | not set (example: `"03:00"`) | Daily run at local time `HH:MM`. If the Mac was asleep, it runs once later the same day. |
 | `poll_interval_seconds` | `300` | Used only without `schedule`. Minimum 60. |
 | `read_limit` | `30` | Messages per room and cycle. Maximum 100. |
 | `collect.expand_long` | `true` | Open long messages to read their full text |
@@ -174,6 +175,10 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
 
 These [defaults](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/src/config.rs) apply to omitted keys. When the daemon starts without guided setup and the file is missing, `Config::load_or_create` writes a daily schedule at 03:00 with no rooms, no media cache directories, file downloads off and sending off. Source and bundled installs use the same starter.
+
+To keep Korean dates while travelling, set `timezone: Asia/Seoul` at the top level. An unknown zone or a numeric offset fails config validation. Check the setting with `doctor --config-only`. The relay leaves archived messages and existing Korean identifiers intact. The status field `last_claimed_kst_date` keeps its original name and reports a date in `schedule.timezone`.
+
+When clocks advance, the daily run moves forward by the size of the gap (02:30 becomes 03:30 for a one-hour gap). When clocks go back, the first occurrence is due. The date remains claimed after a restart. For repeated message times, the relay uses the first occurrence unless the order of messages shows the clock has gone back.
 
 ## Local access
 
@@ -233,7 +238,7 @@ At startup the relay recovers any pending rename and loads or creates the config
 
 - A missing `rooms/rooms.json` can be initialized. An unreadable or damaged registry stops discovery, room changes and collection. Check read access and restore the existing file before retrying. Deleting it can reassign folders.
 - `POST /api/collect` returns an `operation_id`. Match it to the `id` in `manual_active` or `last_manual` on `GET /api/status`. The dashboard distinguishes queued, running, failed to start, blocked, partial and completed requests and shows selected, attempted and failed room counts. Memory holds the active request and the latest finished one. A restart or lost reply can leave the outcome unknown. There is no automatic resubmission.
-- The 60-night history keeps `peak_rooms_truncated`, the largest number of partially read rooms in a single scheduled attempt on that KST date. A later retry preserves the warning. Older records and nights with no attempts may lack a value. Zero means an attempt reported no partial reads. This is separate from shortened long-message previews. Compare saved messages with the chat for that date if warned.
+- The 60-night history keeps `peak_rooms_truncated`, the largest number of partially read rooms in a single scheduled attempt on that local date. A later retry preserves the warning. Older records and nights with no attempts may lack a value. Zero means an attempt reported no partial reads. This is separate from shortened long-message previews. Compare saved messages with the chat for that date if warned.
 
 ## Message format
 

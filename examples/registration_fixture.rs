@@ -103,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = root.join("config.yaml");
     config.save(&config_path)?;
     let mut runtime = state::RuntimeInfo {
-        started_at: Some(state::now_kst_string()),
+        started_at: Some(config.now_string()),
         ..Default::default()
     };
     if native {

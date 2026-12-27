@@ -1,7 +1,8 @@
 //! Decide what to file in transcript order.
 use super::{occurrence_counts, read_window, DedupeStore, RawMessage};
 use crate::kakao;
-use jiff::{Timestamp, ZonedDateTime};
+use crate::state::time_order;
+use jiff::ZonedDateTime;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader};
@@ -64,7 +65,7 @@ struct Capture {
 #[derive(serde::Deserialize)]
 struct CapturedMessage {
     id: String,
-    sent_at: Timestamp,
+    sent_at: String,
     sender: String,
     text: String,
 }
@@ -74,12 +75,6 @@ pub(super) struct Published {
     sent_at: String,
 }
 
-impl CapturedMessage {
-    fn timestamp(&self) -> String {
-        crate::state::fmt_kst(&self.sent_at.to_zoned_datetime(crate::state::kst()))
-    }
-}
-
 fn capture(path: &Path) -> io::Result<CapturedMessage> {
     let file = crate::atomic_file::open_regular(path)?;
     // A parser diagnostic can quote private data from a corrupt envelope.
@@ -87,6 +82,9 @@ fn capture(path: &Path) -> io::Result<CapturedMessage> {
         .map_err(|_| io::Error::other("invalid stored message"))?;
     if saved.schema != kakao::ENVELOPE_SCHEMA {
         return Err(io::Error::other("unexpected message schema"));
+    }
+    if crate::state::parse_rfc3339(&saved.message.sent_at).is_none() {
+        return Err(io::Error::other("invalid stored timestamp"));
     }
     Ok(saved.message)
 }
@@ -168,7 +166,7 @@ pub(super) fn published_estimates(
                         id.clone(),
                         Published {
                             id: msg.id.clone(),
-                            sent_at: msg.timestamp(),
+                            sent_at: msg.sent_at.clone(),
                         },
                     );
                 }
@@ -198,7 +196,7 @@ impl FilingRow {
             }
         }
         match self.at_path(root, &msg.id)? {
-            Some(saved) if saved.id == msg.id => Ok(Some(msg.sent_at.clone())),
+            Some(saved) if saved.id == msg.id => Ok(Some(saved.sent_at)),
             Some(_) => Err(io::Error::other("another message occupies the same path")),
             None => self.previous_at(root),
         }
@@ -240,7 +238,7 @@ impl FilingRow {
             };
             if saved.id == *id && old.matches_stored(&saved.id, &saved.sender, &saved.text) {
                 // Attachments must point at the ID actually on disk.
-                let sent_at = saved.timestamp();
+                let sent_at = saved.sent_at;
                 self.envelope.message.id = saved.id;
                 return Ok(Some(sent_at));
             }
@@ -285,13 +283,18 @@ impl FilingRow {
         }
         let msg = &self.envelope.message;
         if let Some(mark) = self.mark.as_ref().filter(|_| !msg.sent_at_estimated) {
-            return msg.sent_at > *mark
-                || (msg.sent_at == *mark && !store.seen(room, &self.key) && !self.legacy_hit);
+            let order = time_order(&msg.sent_at, mark);
+            return order.is_gt()
+                || (order.is_eq() && !store.seen(room, &self.key) && !self.legacy_hit);
         }
         if !self.in_window || store.seen(room, &self.legacy) {
             return false;
         }
-        if self.mark.as_ref().is_some_and(|mark| msg.sent_at < *mark) {
+        if self
+            .mark
+            .as_ref()
+            .is_some_and(|mark| time_order(&msg.sent_at, mark).is_lt())
+        {
             store.record(room, &self.legacy);
             return false;
         }
@@ -324,10 +327,27 @@ pub(crate) fn filing_plan(
     let first = messages.len() - window.len();
     let mut counts = HashMap::new();
     let mut rows = Vec::with_capacity(messages.len());
+    let mut previous = None;
     let legacy_counts = std::iter::repeat_n(1, first).chain(occurrence_counts(window));
     for (raw, occurrence) in messages.iter().zip(legacy_counts) {
         let mut envelope = kakao::build_envelope(room, slug, raw, reference, occurrence, engine);
         let msg = &mut envelope.message;
+        // Use the first occurrence unless transcript order shows that the
+        // clock rolled back. The offset never enters a message's identity.
+        if let Some(mut sent) = crate::state::parse_rfc3339(&msg.sent_at) {
+            if let Some(before) = previous.filter(|before| *before > sent) {
+                let zone = reference.time_zone();
+                let wall = sent.to_zoned_datetime(zone.clone()).datetime();
+                if let Ok(later) = zone.to_ambiguous_timestamp(wall).later() {
+                    if before <= later && later <= reference.timestamp() {
+                        sent = later;
+                        msg.sent_at =
+                            crate::state::fmt_time(&later.to_zoned_datetime(zone.clone()));
+                    }
+                }
+            }
+            previous = Some(sent);
+        }
         let minute = kakao::identity_time_key(raw, Some(&msg.sent_at));
         let sender = kakao::normalize_hash_input(&raw.author);
         let text = kakao::normalize_hash_input(&raw.body);
@@ -396,8 +416,10 @@ pub(crate) fn filing_plan(
             })
             .or_else(|| {
                 let first = &tail.first()?.envelope.message;
-                (after_anchor == 0 && !first.sent_at_estimated && first.sent_at >= point.sent_at)
-                    .then_some(0)
+                (after_anchor == 0
+                    && !first.sent_at_estimated
+                    && !time_order(&first.sent_at, &point.sent_at).is_lt())
+                .then_some(0)
             });
         if let Some(start) = start {
             for row in &mut tail[start..] {

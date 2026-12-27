@@ -791,7 +791,7 @@ fn non_decreasing(anchor: Option<u32>, current: Option<u32>) -> bool {
 /// Turn one `agent-kakao-driver read` dump into the `ReadOutput` the relay already
 /// consumes, keeping the last `limit` messages in transcript order.
 pub fn extract_messages(dump: &ReadDump, limit: u32) -> ReadOutput {
-    extract_at(dump, limit, crate::rooms::today_kst())
+    extract_at(dump, limit, crate::rooms::today_local())
 }
 
 /// `chat_` + first 12 hex of sha256 over the title filtered to its
@@ -932,7 +932,7 @@ impl TimeMeta {
 
 /// `extract_messages` with the reference day pinned, so date separators
 /// without a year are testable.
-fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput {
+pub(crate) fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput {
     extract_with_row_times(dump, limit, today, None).0
 }
 
@@ -948,19 +948,19 @@ pub(crate) fn file_row_context(dump: &ReadDump) -> std::collections::HashMap<usi
 
 /// Trace only the successful read requested by the shadow poller. Source
 /// positions are zero-based offsets in the copy, independent of AX indices.
-pub(crate) fn extract_traced(
+#[cfg(test)]
+fn extract_traced(dump: &ReadDump, limit: u32, copy: &mut serde_json::Value) -> ReadOutput {
+    extract_traced_at(dump, limit, crate::rooms::today_local(), copy)
+}
+
+pub(crate) fn extract_traced_at(
     dump: &ReadDump,
     limit: u32,
+    today: Date,
     copy: &mut serde_json::Value,
 ) -> ReadOutput {
     *copy = dump.structure("would-skip");
-    extract_with_row_times(
-        dump,
-        limit,
-        crate::rooms::today_kst(),
-        Some(&mut copy["rows"]),
-    )
-    .0
+    extract_with_row_times(dump, limit, today, Some(&mut copy["rows"])).0
 }
 
 /// Current clients expose the date as an empty centred button. The
