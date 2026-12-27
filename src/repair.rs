@@ -767,7 +767,38 @@ impl Places<'_> {
                 longest = target;
             }
         }
-        let bytes = longest.as_os_str().len();
+        if longest.as_os_str().is_empty() {
+            return Ok(());
+        }
+        // Every destination shares the same new directory prefix. Resolve
+        // its existing ancestor once, including links and a relative cwd.
+        let spelled = longest.as_os_str().len();
+        let mut bytes = spelled;
+        if spelled < PATH_MAX {
+            for ancestor in dir.ancestors() {
+                let base = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                };
+                match base.canonicalize() {
+                    Ok(existing) => {
+                        let tail = longest
+                            .strip_prefix(ancestor)
+                            .expect("quarantine target below directory");
+                        bytes = spelled.max(existing.join(tail).as_os_str().len());
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(Refusal {
+                            why: format!("cannot resolve quarantine folder {}: {err}", shown(base)),
+                            step: Some("Check folder access and dry-run again".into()),
+                        })
+                    }
+                }
+            }
+        }
         if bytes >= PATH_MAX {
             return Err(Refusal {
                 why: format!(
@@ -2346,6 +2377,37 @@ mod tests {
         assert!(short.join(relative).exists() && short.join(MANIFEST).exists());
     }
 
+    #[test]
+    fn quarantine_below_a_link_measures_the_resolved_ancestor_before_writing() {
+        let (tmp, fixed, _) = senders_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().join("a".repeat(100));
+        std::fs::create_dir(&real).unwrap();
+        let link = outside.path().join("q");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let plan = plan_senders(tmp.path()).unwrap();
+        let relative = fixed.strip_prefix(tmp.path()).unwrap();
+        let resolved = real.canonicalize().unwrap();
+        let full = padded_dir(&resolved, PATH_MAX - 1 - relative.as_os_str().len());
+        let dir = link.join(full.strip_prefix(&resolved).unwrap());
+        assert!(dir.join(relative).as_os_str().len() < PATH_MAX);
+        assert_eq!(full.join(relative).as_os_str().len(), PATH_MAX);
+
+        let before = snapshot(tmp.path());
+        let refused = plan.places().check(&dir, true, device).unwrap_err();
+        assert!(refused.step.unwrap().contains("shorter --quarantine"));
+        let failure = apply_senders(&plan, &dir).unwrap_err();
+        assert_eq!(failure.moved, 0);
+        assert!(failure.why.contains("quarantine path is too long"));
+        assert_eq!(snapshot(tmp.path()), before);
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        let short = link.join("short");
+        plan.places().check(&short, true, device).unwrap();
+        apply_senders(&plan, &short).unwrap();
+        assert!(short.join(relative).exists() && short.join(MANIFEST).exists());
+    }
+
     // Pad with short components so only the full path reaches the limit.
     fn padded_dir(root: &Path, bytes: usize) -> PathBuf {
         let mut dir = root.to_owned();
@@ -2365,7 +2427,8 @@ mod tests {
                 report: name == REPORT,
                 ..Places::default()
             };
-            let dir = |length| padded_dir(tmp.path(), length - 1 - name.len());
+            let dir =
+                |length| padded_dir(&tmp.path().canonicalize().unwrap(), length - 1 - name.len());
             places.check(&dir(PATH_MAX - 1), true, device).unwrap();
             let refused = places.check(&dir(PATH_MAX), true, device).unwrap_err();
             assert!(refused.why.contains(name));
