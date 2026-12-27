@@ -1703,6 +1703,8 @@ type ReadClock = Box<dyn Fn() -> jiff::ZonedDateTime>;
 #[cfg(test)]
 thread_local! {
     static TEST_READ_CLOCK: std::cell::RefCell<Option<ReadClock>> = const { std::cell::RefCell::new(None) };
+    static DURING_SCHEDULE_REFRESH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Stands in for today's local date in the skip decision and read dates
     /// (tests only).
     static TEST_TODAY: std::cell::Cell<Option<jiff::civil::Date>> =
@@ -1879,6 +1881,20 @@ fn blocked_before_cycle(
     }
     note_block(state_dir, runtime, error);
     backoff.next_delay()
+}
+
+// A failed claim blocks collection only. Preserve the driver's send gate.
+fn daily_claim_failed(
+    state_dir: &Path,
+    runtime: &mut RuntimeInfo,
+    err: &str,
+    backoff: &mut BlockBackoff,
+) -> Option<Duration> {
+    let reason = format!(
+        "cannot claim daily run: {err}. Check free space and write access to the state directory. Collection will retry automatically."
+    );
+    let report = state_blocked(state_dir, runtime, &reason);
+    after_scheduled_cycle(&report, backoff)
 }
 
 const CONFIG_BLOCK: &str = "cannot load config: ";
@@ -2118,18 +2134,15 @@ pub fn retry_ready(now: std::time::Instant, next_attempt: Option<std::time::Inst
     next_attempt.is_none_or(|deadline| now >= deadline)
 }
 
-/// A paused daily cycle may be resumed only when it stopped before attempting
-/// every enabled room. Zero-room configurations and fully attempted cycles
-/// remain claimed. A blocked UI is also retryable; ordinary room errors are not.
+/// A pause may already have been lifted by the time the scheduler checks.
+/// Only a pause or block that left rooms unattempted releases the claim.
 pub fn should_unclaim_interrupted_daily(
     config: &Config,
     report: &CycleReport,
-    state_dir: &Path,
+    _state_dir: &Path,
 ) -> bool {
-    let managed = config.managed_chats().len();
-    managed > 0
-        && (report.collection_blocked
-            || (state::is_paused(state_dir) && report.rooms.len() < managed))
+    (report.paused || report.collection_blocked)
+        && report.rooms.len() < config.managed_chats().len()
 }
 
 /// Blocking loop: keep the daemon/UI alive and emit a liveness heartbeat every
@@ -2280,11 +2293,13 @@ pub fn run_loop(
                         }
                         Ok(false) => mark_cycle_finished(&runtime),
                         Err(err) => {
-                            mark_cycle_finished(&runtime);
-                            runtime
-                                .write()
-                                .unwrap()
-                                .push_error(format!("cannot claim daily run: {err}"));
+                            next_daily_attempt = daily_claim_failed(
+                                &state_dir,
+                                &mut runtime.write().unwrap(),
+                                &err,
+                                &mut backoff,
+                            )
+                            .map(|delay| std::time::Instant::now() + delay);
                         }
                     }
                 }
@@ -2690,6 +2705,10 @@ fn refresh_runtime_now(
 }
 
 fn refresh_schedule_runtime(config: &Config, state_dir: &Path, runtime: &mut RuntimeInfo) {
+    #[cfg(test)]
+    if let Some(during_refresh) = DURING_SCHEDULE_REFRESH.take() {
+        during_refresh();
+    }
     let now = config.now();
     runtime.schedule_timezone = now.time_zone().iana_name().map(str::to_owned);
     runtime.schedule_mode = Some(config.schedule_mode().to_string());
@@ -4972,6 +4991,9 @@ esac
                 })),
             );
             state::set_paused(dir, false).unwrap();
+            // Resume can arrive before the scheduler decides whether to keep the claim.
+            assert_eq!(report.paused, paused);
+            assert!(should_unclaim_interrupted_daily(&config, &report, dir));
             publish_cycle_record(&config, dir, &mut RuntimeInfo::default(), false, &report);
 
             let record = cycle_record(&config);
@@ -8144,87 +8166,104 @@ esac
     #[test]
     fn interrupted_pause_unclaims_only_before_all_enabled_rooms() {
         let tmp = tempfile::tempdir().unwrap();
-        let config = Config {
-            schedule: Some(crate::config::ScheduleConfig::default()),
-            chats: vec![
-                crate::config::ChatConfig {
-                    name: "one".to_string(),
-                    enabled: true,
-                    ..Default::default()
-                },
-                crate::config::ChatConfig {
-                    name: "two".to_string(),
-                    enabled: true,
-                    ..Default::default()
-                },
-            ],
-            ..Config::default()
-        };
-        let partial = CycleReport {
-            collection_blocked: false,
-            paused: false,
+        let dir = tmp.path();
+        let (config, _, _) = native_rig(dir, &[BUDDY, PAL]);
+        let mut report = CycleReport {
             rooms: vec![RoomCycleCount::default()],
-            new_messages: 0,
-            files_captured: 0,
-            files_failed: 0,
-            files_dialog_refusals: 0,
-            files_pass_ms: 0,
             ..Default::default()
         };
-        let complete = CycleReport {
-            collection_blocked: false,
-            paused: false,
-            rooms: vec![RoomCycleCount::default(), RoomCycleCount::default()],
-            new_messages: 0,
-            files_captured: 0,
-            files_failed: 0,
-            files_dialog_refusals: 0,
-            files_pass_ms: 0,
-            ..Default::default()
-        };
+        // A pause requested after a cycle ended cannot turn it into an interruption.
+        state::set_paused(dir, true).unwrap();
+        assert!(!should_unclaim_interrupted_daily(&config, &report, dir));
+        report.paused = true;
+        assert!(should_unclaim_interrupted_daily(&config, &report, dir));
+        state::set_paused(dir, false).unwrap();
+        assert!(should_unclaim_interrupted_daily(&config, &report, dir));
+        report.rooms.push(RoomCycleCount::default());
+        assert!(!should_unclaim_interrupted_daily(&config, &report, dir));
+        report.collection_blocked = true;
+        assert!(!should_unclaim_interrupted_daily(&config, &report, dir));
+        report.rooms.clear();
         assert!(!should_unclaim_interrupted_daily(
-            &config,
-            &partial,
-            tmp.path()
+            &Config::default(),
+            &report,
+            dir
         ));
-        state::set_paused(tmp.path(), true).unwrap();
-        assert!(should_unclaim_interrupted_daily(
-            &config,
-            &partial,
-            tmp.path()
-        ));
-        assert!(!should_unclaim_interrupted_daily(
-            &config,
-            &complete,
-            tmp.path()
-        ));
-        state::set_paused(tmp.path(), false).unwrap();
-        assert!(!should_unclaim_interrupted_daily(
-            &config,
-            &partial,
-            tmp.path()
-        ));
+    }
 
-        let empty = Config {
-            schedule: Some(crate::config::ScheduleConfig::default()),
-            ..Config::default()
-        };
-        state::set_paused(tmp.path(), true).unwrap();
-        assert!(!should_unclaim_interrupted_daily(
-            &empty,
-            &CycleReport {
-                collection_blocked: false,
-                paused: false,
-                rooms: Vec::new(),
-                new_messages: 0,
-                files_captured: 0,
-                files_failed: 0,
-                files_dialog_refusals: 0,
-                files_pass_ms: 0,
+    #[test]
+    fn daily_claim_failure_backs_off_and_logs_once_without_stopping_sends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let invalid = dir.join("not-a-directory");
+        std::fs::write(&invalid, b"").unwrap();
+        let date = state::now_local().date();
+        let config = Config {
+            send: crate::config::SendConfig {
+                enabled: true,
                 ..Default::default()
             },
-            tmp.path()
-        ));
+            ..Default::default()
+        };
+        let mut runtime = RuntimeInfo::default();
+        let mut backoff = BlockBackoff::default();
+        for seconds in [60, 120, 240, 480, 900, 900] {
+            begin_cycle(&mut runtime, "scheduled");
+            let err = state::claim_daily_run(&invalid, date).unwrap_err();
+            let delay = daily_claim_failed(dir, &mut runtime, &err, &mut backoff);
+            assert_eq!(delay, Some(Duration::from_secs(seconds)));
+            assert!(!runtime.cycle_in_progress);
+            assert!(runtime.last_cycle_finished.is_some());
+            assert!(send_queue_due(&config, &runtime, false, false, None));
+        }
+        assert_eq!(runtime.errors.len(), 1);
+        assert_eq!(log_count(dir, "cannot claim daily run"), 1);
+        assert!(state::claim_daily_run(dir, date).unwrap());
+        assert!(!state::claim_daily_run(dir, date).unwrap());
+        assert_eq!(
+            after_scheduled_cycle(&CycleReport::default(), &mut backoff),
+            None
+        );
+        assert_eq!(backoff.next_delay(), BLOCK_RETRY_MIN);
+    }
+
+    #[test]
+    fn daily_refresh_preserves_a_concurrent_manual_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = Config {
+            schedule: Some(crate::config::ScheduleConfig::default()),
+            sync_root: dir.join("bus").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let runtime = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
+        std::thread::scope(|scope| {
+            let (started, during) = std::sync::mpsc::sync_channel(0);
+            let (resume, wait) = std::sync::mpsc::sync_channel(0);
+            let shared = runtime.clone();
+            scope.spawn(move || {
+                DURING_SCHEDULE_REFRESH.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                })));
+                refresh_runtime_now(&config, dir, &shared);
+            });
+            // Force the request into the old read/replace gap. With one write
+            // lock it waits its turn instead. Neither outcome depends on sleeps.
+            during.recv().unwrap();
+            let attempt = runtime.try_write();
+            resume.send(()).unwrap();
+            let mut rt = attempt.unwrap_or_else(|_| runtime.write().unwrap());
+            assert!(rt.queue_manual("request".into(), vec![BUDDY.into()]));
+        });
+        let mut rt = runtime.write().unwrap();
+        assert_eq!(rt.schedule_mode.as_deref(), Some("daily"));
+        assert_eq!(
+            rt.manual_active.as_ref().map(|op| op.id.as_str()),
+            Some("request")
+        );
+        assert_eq!(take_pending_manual(&mut rt).unwrap(), [BUDDY]);
+        assert!(take_pending_manual(&mut rt).is_none());
     }
 
     // -----------------------------------------------------------------
