@@ -103,10 +103,8 @@ const PRESS_SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 const HELPER_OUTPUT_LIMITS: OutputLimits = OutputLimits::new(4 * 1024 * 1024, 8192);
 /// Verified size must be within this fraction of the label's byte count.
 const SIZE_TOLERANCE: f64 = 0.05;
-/// Extensions that hint a text is the filename when more than one candidate
-/// remains after `parse_rows` strips the known metadata texts off a file
-/// row. Not a gate: an extensionless or unrecognised-extension name is still
-/// accepted structurally (see `parse_rows`).
+/// A hint for following senders on older rows without a Save button.
+/// On a Save row, position identifies the filename regardless of extension.
 const FILE_EXTENSIONS: &[&str] = &[
     "pdf", "hwpx", "hwp", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "zip", "txt", "csv", "jpeg",
     "jpg", "png", "gif", "mp4", "mp3", "json", "md", "mov", "pages", "key", "7z", "rtf", "tar",
@@ -125,6 +123,8 @@ pub struct RowSnapshot {
     pub texts: Vec<String>,
     /// Whether a `Save` button lives inside this row.
     pub has_save: bool,
+    /// An incomplete or ambiguous row cannot be used for adoption or Save.
+    pub save_error: Option<&'static str>,
     /// Native sender, including an explicit unknown. Absent on older drivers.
     pub native_sender: Option<String>,
 }
@@ -213,6 +213,7 @@ pub(crate) fn is_row_noise(text: &str) -> bool {
         || crate::kakao::is_unread_count(trimmed)
         || is_expiry_text(trimmed)
         || is_size_text(trimmed)
+        || parse_size(trimmed).is_some()
 }
 
 /// Drop a leading `Size:` / `크기:` label, keeping the value only.
@@ -294,15 +295,10 @@ pub fn parse_expiry(text: &str) -> Option<Date> {
 
 /// Resolve the file rows of one window snapshot.
 ///
-/// A row that owns a `Save` button is a file row, and its filename is found
-/// structurally rather than by extension: drop every text that is noise
-/// (see `is_row_noise`), then among what remains prefer a text with a known
-/// extension (`FILE_EXTENSIONS`, a hint only); otherwise the last remaining
-/// text is the filename (the observed order is `sender, filename, Expiry,
-/// Size`) and the text right before it, if any, is the sender. A row with
-/// nothing left after filtering yields no file. A row without a `Save`
-/// button never yields a file, but when it carries a recognisable extension
-/// it still moves the carried-forward sender along.
+/// The last non-metadata label on a Save row is the filename. A sender
+/// can have an extension, or even the same name as the file. The driver's
+/// final check uses the same positions (tests/fixtures/save-labels.json).
+/// A row without Save can still update the carried sender on older dumps.
 ///
 /// The native reader resolves the side, sender and clock over the complete
 /// conversation. For older snapshots only adjacent attachments can share a
@@ -330,9 +326,14 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
     let mut out = Vec::new();
     let mut last_sender: Option<String> = None;
     for (position, row) in rows.iter().enumerate() {
+        if row.save_error.is_some() {
+            last_sender = None;
+            continue;
+        }
         if row.has_save
             && position > 0
             && rows[position - 1].has_save
+            && rows[position - 1].save_error.is_none()
             && rows[position - 1].texts == row.texts
         {
             continue;
@@ -356,39 +357,31 @@ pub fn parse_rows(rows: &[RowSnapshot]) -> Vec<FileRow> {
             }
             continue;
         }
-        let remaining: Vec<&str> = row
-            .texts
-            .iter()
-            .map(String::as_str)
-            .filter(|text| !is_row_noise(text))
-            .collect();
-        let Some(name_pos) = remaining
-            .iter()
-            .position(|text| has_known_extension(text))
-            .or_else(|| remaining.len().checked_sub(1))
-        else {
+        let mut labels = row.texts.iter().rev().filter(|text| !is_row_noise(text));
+        let Some(name) = labels.next() else {
             continue;
         };
-        let sender = remaining[..name_pos]
-            .last()
-            .map(|text| text.trim().to_string());
+        let sender = labels.next().map(|text| text.trim().to_string());
         last_sender = match row.native_sender.as_deref() {
             Some(crate::kakao::UNKNOWN_AUTHOR) => None,
             Some(author) => Some(author.to_owned()),
             None => sender.or(last_sender),
         };
-        let (size_label, size_bytes) = row
+        let mut sizes = row
             .texts
             .iter()
-            .find_map(|text| {
-                parse_size(text).map(|bytes| (strip_size_label(text).to_string(), Some(bytes)))
-            })
-            .unwrap_or_default();
+            .filter(|s| is_size_text(s) || parse_size(s).is_some());
+        let (size_label, size_bytes) = match (sizes.next(), sizes.next()) {
+            (Some(text), None) => parse_size(text)
+                .map(|bytes| (strip_size_label(text).to_string(), Some(bytes)))
+                .unwrap_or_default(),
+            _ => Default::default(),
+        };
         out.push(FileRow {
             index: row.index,
             sender: last_sender.clone(),
             time_raw: nearest_time(&times, position).map(str::to_string),
-            name: remaining[name_pos].trim().to_string(),
+            name: name.trim().to_string(),
             // Complete expiry labels were already excluded from the filename candidates.
             expiry: row.texts.iter().find_map(|text| parse_expiry(text)),
             size_label,
@@ -2118,6 +2111,7 @@ fn parse_row_lines(raw: &str) -> Vec<RowSnapshot> {
             Some(RowSnapshot {
                 index,
                 native_sender: None,
+                save_error: None,
                 texts: texts
                     .split('\u{1f}')
                     .map(str::trim)
@@ -2179,8 +2173,8 @@ pub struct AxHelperUi {
     pub accept_nonfriend_warning: bool,
 }
 
-/// One driver row. Only the diagnostic reads button labels. Presses
-/// still depend on the driver's exact Save match.
+/// Older drivers omit completeness. An exact Save is still checked
+/// by the driver at press time.
 #[derive(Deserialize)]
 struct HelperRow {
     #[serde(default)]
@@ -2190,6 +2184,8 @@ struct HelperRow {
     texts: Vec<String>,
     #[serde(default)]
     has_save: bool,
+    #[serde(default)]
+    complete: Option<bool>,
     #[serde(default)]
     items: Option<Vec<crate::native::DumpItem>>,
     #[serde(default)]
@@ -2251,6 +2247,24 @@ fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowS
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
                 .collect();
+            let saves = row
+                .buttons
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|button| button.as_str() == Some("Save"))
+                .count();
+            let save_error = if saves > 1 {
+                Some("multiple Save buttons")
+            } else if row.complete == Some(false) || (saves == 1 && !row.has_save) {
+                // Before the separate flag, an incomplete read reported
+                // has_save=false even if the list contained an exact Save.
+                Some("incomplete row")
+            } else if row.has_save && texts.iter().all(|text| is_row_noise(text)) {
+                Some("missing filename")
+            } else {
+                None
+            };
             if !row.has_save && attachment_metadata(&texts) {
                 for button in row.buttons.as_array().into_iter().flatten() {
                     labels.insert(match button.as_str() {
@@ -2281,6 +2295,7 @@ fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowS
                 }),
                 texts,
                 has_save: row.has_save,
+                save_error,
             }
         })
         .collect()
@@ -2787,6 +2802,8 @@ pub fn capture_room(
             // here cannot double up with an adoption above.
             let mut claimed: HashSet<PathBuf> = ring.claimed_paths_seed();
             let mut relists = 0;
+            // The occurrence key already includes the expected name and size.
+            let mut refused_at = HashMap::new();
             let mut remaining: Option<HashSet<String>> = None;
             'pass: loop {
                 if scroll_refused {
@@ -2809,6 +2826,18 @@ pub fn capture_room(
                         break 'pass;
                     }
                 };
+                for row in &rows {
+                    if let Some(reason) = row.save_error {
+                        let error = format!(
+                            "{room}: row {} skipped ({reason}). Check the file in the room and collect again",
+                            row.index
+                        );
+                        if !report.errors.contains(&error) {
+                            report.skipped += 1;
+                            report.errors.push(error);
+                        }
+                    }
+                }
                 let files = counts.listed_files(&rows);
                 if seed.is_err() {
                     return counts.finish(report);
@@ -2834,6 +2863,23 @@ pub fn capture_room(
                             counts.too_big += 1;
                         }
                         report.skipped += 1;
+                        continue;
+                    }
+                    // No input occurred. These files do not consume a Save
+                    // slot and cannot be adopted on a partial match.
+                    let problem = if file.size_bytes.is_none() {
+                        Some("no single readable file size")
+                    } else if refused_at.get(&key) == Some(&file.index) {
+                        Some("the driver refused this unchanged row")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = problem {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{room}: {:?} skipped ({reason}). Check the file in the room and collect again",
+                            file.name
+                        ));
                         continue;
                     }
                     // A parked press is still a press: it counts against the
@@ -2913,11 +2959,20 @@ pub fn capture_room(
                                 Ok(pressed) => (pressed, false),
                                 Err(err) if err == SAVE_ROW_CHANGED => {
                                     if relists == MAX_ROW_RELISTS {
+                                        if refused_at.contains_key(&key) {
+                                            report.errors.push(format!(
+                                                "{room}: file rows kept changing after {relists} refreshes. Wait for the transcript to settle and collect again"
+                                            ));
+                                            break 'pass;
+                                        }
+                                        report.skipped += 1;
                                         report.errors.push(format!(
-                                            "{room}: file rows kept changing after {relists} refreshes. Wait for the transcript to settle and collect again"
+                                            "{room}: {:?} refused after the refresh limit. Collect again when the transcript is stable",
+                                            file.name
                                         ));
-                                        break 'pass;
+                                        continue;
                                     }
+                                    refused_at.insert(key.clone(), file.index);
                                     relists += 1;
                                     report.notes.push(format!(
                                         "{room}: file row changed before Save. Refreshing the list ({relists}/{MAX_ROW_RELISTS})"
@@ -3493,6 +3548,7 @@ pub(crate) mod tests {
         RowSnapshot {
             index,
             native_sender: None,
+            save_error: None,
             texts: texts.iter().map(|t| (*t).to_string()).collect(),
             has_save,
         }
@@ -4005,6 +4061,29 @@ pub(crate) mod tests {
         assert_eq!(parsed[0].size_bytes, Some(12288));
         assert_eq!(parsed[1].sender.as_deref(), Some("최라온"));
         assert_eq!(parsed[1].name, "report.pages");
+    }
+
+    #[test]
+    fn save_labels_match_the_driver() {
+        let examples: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/save-labels.json")).unwrap();
+        let mut mismatches = Vec::new();
+        for example in examples {
+            let texts: Vec<_> = example["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap())
+                .collect();
+            let files = parse_rows(&[row(0, true, &texts)]);
+            if files.len() != 1
+                || files[0].name != example["name"]
+                || files[0].size_label != example["size"]
+            {
+                mismatches.push(example["label"].clone());
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     #[test]
@@ -6649,20 +6728,11 @@ pub(crate) mod tests {
             None,
         );
 
-        assert_eq!((report.captured, report.failed, report.pending), (1, 0, 0));
-        assert!(
-            ui.calls().iter().any(|call| call == "save:0"),
-            "{:?}",
-            ui.calls()
-        );
-        assert!(
-            !report.notes.iter().any(|note| note.contains("adopted")),
-            "{:?}",
-            report.notes
-        );
-        let lines = manifest_lines(sync.path());
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("보고서 (1).hwp"), "{lines:?}");
+        assert_eq!((report.captured, report.failed, report.pending), (0, 0, 0));
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert!(report.errors.iter().any(|e| e.contains("file size")));
+        assert!(ring.claimed_paths.is_empty() && ring.receipts.is_empty());
+        assert!(manifest_lines(sync.path()).is_empty());
     }
 
     #[test]
@@ -7883,6 +7953,123 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn check_unusable_row(first: &str, problem: &str, refused: bool) {
+        let temp = TempDir::new().unwrap();
+        let downloads = temp.path().join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        fs::write(temp.path().join("first"), format!("{first}\n")).unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "row-driver",
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  scroll-bottom) echo '{"ok":true}' ;;
+  rows)
+    echo list >> lists
+    cat first
+    echo '{"index":1,"texts":["next.pdf","Size: 4 B"],"has_save":true}' ;;
+  press-save)
+    cat >/dev/null
+    echo "$3" >> requests
+    if test "$3" = v2:0; then
+      echo '{"error":"[SAVE_ROW_CHANGED] file row no longer matches"}'
+      exit 1
+    fi
+    printf data > downloads/next.pdf
+    echo '{"ok":true}' ;;
+esac
+"#,
+        );
+        let ui = AxHelperUi {
+            binary,
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+        let mut cfg = files_config(&downloads);
+        cfg.per_cycle_limit = 1;
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(temp.path()),
+            &cfg,
+            "Garden",
+            "garden",
+            temp.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert!(!report.complete(), "{report:?}");
+        assert_eq!((report.captured, report.pending), (1, 0), "{report:?}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(problem)),
+            "{report:?}"
+        );
+        let requests = fs::read_to_string(temp.path().join("requests")).unwrap();
+        let lists = fs::read_to_string(temp.path().join("lists")).unwrap();
+        assert_eq!(requests, if refused { "v2:0\nv2:1\n" } else { "v2:1\n" });
+        assert_eq!(lists.lines().count(), if refused { 2 } else { 1 });
+        let ring = FileRing::load(temp.path());
+        assert!(ring.pending_for("Garden").is_empty() && ring.pending_aliases.is_empty());
+        assert_eq!(ring.ring_len("Garden"), 1);
+        assert_eq!((ring.receipts.len(), ring.claimed_paths.len()), (1, 1));
+        let lines = manifest_lines(temp.path());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("next.pdf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_save_row_is_reported_and_other_files_continue() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":false}"#,
+            "incomplete",
+            false,
+        );
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":false,"complete":false}"#,
+            "incomplete",
+            false,
+        );
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save"],"has_save":true,"complete":false}"#,
+            "incomplete",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiple_save_buttons_are_reported_without_pressing_either() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"buttons":["Save","Save"],"has_save":true}"#,
+            "multiple Save",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_size_does_not_stop_the_next_file() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: ?"],"has_save":true}"#,
+            "size",
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_refused_row_does_not_stop_the_next_file() {
+        check_unusable_row(
+            r#"{"index":0,"texts":["leaf.pdf","Size: 4 B"],"has_save":true}"#,
+            "unchanged",
+            true,
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn save_rechecks_the_file_and_reloads_only_the_original_targets() {
         for moving in [false, true] {
@@ -7901,7 +8088,9 @@ case "$1" in
   scroll-bottom) echo '{"ok":true}' ;;
   rows)
     echo list >> lists
-    if test -e shifted; then
+    if test -e moving && test -e shifted-again; then
+      echo '{"index":2,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
+    elif test -e shifted; then
       echo '{"index":0,"texts":["other.pdf","Size: 4 B"],"has_save":true}'
       echo '{"index":1,"texts":["sample.pdf","Size: 4 B"],"has_save":true}'
     else
@@ -7909,6 +8098,7 @@ case "$1" in
     fi ;;
   press-save)
     cat > expected
+    if test -e shifted; then touch shifted-again; fi
     touch shifted
     if test "$3" = v2:0 || test -e moving; then
       echo '{"error":"[SAVE_ROW_CHANGED] file row no longer matches"}'
@@ -8033,12 +8223,14 @@ esac
                 RowSnapshot {
                     index: 0,
                     native_sender: None,
+                    save_error: None,
                     texts: vec!["박다온".to_string(), "보고서.hwp".to_string()],
                     has_save: true,
                 },
                 RowSnapshot {
                     index: 1,
                     native_sender: None,
+                    save_error: None,
                     texts: vec!["3:13 PM".to_string()],
                     has_save: false,
                 },

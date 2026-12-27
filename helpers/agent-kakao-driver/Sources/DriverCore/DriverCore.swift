@@ -334,31 +334,45 @@ public func checkedSaveIndex(_ token: String) -> Int? {
     return index
 }
 
-/// The filename is the label directly before the expiry and size metadata.
-/// A sender whose name happens to match the expected file is not enough.
+/// The last non-metadata label owns the filename, even when the sender
+/// looks like a file. Keep these rules paired with files::parse_rows via
+/// tests/fixtures/save-labels.json.
 public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bool {
     guard !name.isEmpty, !size.isEmpty else { return false }
-    let labels = texts.map { nfc($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        .filter { !$0.isEmpty && $0 != "·" }
-    let sizes = labels.indices.compactMap { index -> (Int, String)? in
-        let label = labels[index]
-        guard let colon = label.firstIndex(of: ":") else { return nil }
-        let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard header.lowercased() == "size" || header == "크기" else { return nil }
-        return (index, label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines))
+    let clock = #"^(?:[0-9]+\s*\n\s*)?(?:오전|오후)?\s*[0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm|오전|오후)?$"#
+    // expiry_parts permits a trailing separator and counts only nonempty parts.
+    let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[./-]*[0-9]+(?:[./-]+[0-9]+){2}[./-]*$"#
+    var filename: String?
+    var sizeLabel: String?
+    for text in texts {
+        let label = nfc(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        if label.isEmpty || label == "·" || isUnreadCount(label)
+            || label.range(of: clock, options: .regularExpression) != nil
+            || label.range(of: expiry, options: .regularExpression) != nil
+        { continue }
+        var value = label
+        if let colon = label.firstIndex(of: ":") {
+            let header = label[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            if header.lowercased() == "size" || header == "크기" {
+                value = label[label.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if value != label || isBareFileSize(value) {
+            guard sizeLabel == nil else { return false }
+            sizeLabel = value
+        } else {
+            filename = label
+        }
     }
-    guard sizes.count == 1, let (index, value) = sizes.first, value == nfc(size), index > 0 else {
-        return false
-    }
-    var candidate = index - 1
-    // Like files::expiry_parts, skip only a complete date annotation.
-    // Skipping a filename such as "~draft" would compare the sender instead.
-    let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[0-9]+[./-][0-9]+[./-][0-9]+$"#
-    if labels[candidate].range(of: expiry, options: .regularExpression) != nil {
-        guard candidate > 0 else { return false }
-        candidate -= 1
-    }
-    return labels[candidate] == nfc(name)
+    return filename == nfc(name) && sizeLabel == nfc(size)
+}
+
+private func isBareFileSize(_ text: String) -> Bool {
+    guard let unit = text.firstIndex(where: { $0.isASCII && $0.isLetter }),
+        ["B", "KB", "MB", "GB"].contains(text[unit...].uppercased()),
+        let number = Double(text[..<unit].trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return false }
+    return number.isFinite && number >= 0
 }
 
 /// Whether a transcript row counts as readable in `read`'s viewport counts:

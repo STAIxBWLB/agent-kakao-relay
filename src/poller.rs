@@ -2954,6 +2954,7 @@ pub(crate) mod tests {
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["박마루", "회의자료_초안.pdf", "Size: 1.0KB", "오후 3:13"]
                     .map(String::from)
                     .to_vec(),
@@ -6241,6 +6242,7 @@ esac
             Ok(vec![files::RowSnapshot {
                 index: 0,
                 native_sender: None,
+                save_error: None,
                 texts: ["Hana Seo", "agenda.pdf", "Size: 1.0KB"]
                     .map(String::from)
                     .to_vec(),
@@ -9089,6 +9091,7 @@ esac
                 .map(|index| files::RowSnapshot {
                     index,
                     native_sender: None,
+                    save_error: None,
                     texts: vec![
                         "Hana Seo".to_string(),
                         format!("notes-{index}.pdf"),

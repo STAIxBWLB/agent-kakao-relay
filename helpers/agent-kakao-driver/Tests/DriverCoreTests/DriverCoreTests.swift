@@ -37,6 +37,25 @@ let title = "Garden Club"
     }
 }
 
+@Test func saveLabelsMatchTheRelay() throws {
+    struct Example: Decodable {
+        let label: String
+        let texts: [String]
+        let name: String
+        let size: String
+    }
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent("../../../../tests/fixtures/save-labels.json"))
+    for example in try JSONDecoder().decode([Example].self, from: data) {
+        #expect(matchesSaveTarget(texts: example.texts, name: example.name, size: example.size),
+            "Expected file in \(example.label)")
+        if let sender = example.texts.first, sender != example.name {
+            #expect(!matchesSaveTarget(texts: example.texts, name: sender, size: example.size),
+                "Picked the sender in \(example.label)")
+        }
+    }
+}
+
 @Test func roomTitlesAreReservedBeforeOptionParsing() {
     let parsed = leadingRoomTitle(command: "send", arguments: ["--limit", "--kind", "group"])
     #expect(parsed.title == "--limit")

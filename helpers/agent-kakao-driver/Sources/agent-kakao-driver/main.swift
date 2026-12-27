@@ -590,10 +590,10 @@ func rowInfo(_ row: AXUIElement) -> RowInfo {
             case "AXRow":
                 continue
             case "AXStaticText":
+                // A successfully read blank label is decoration. A failed
+                // attribute read above still makes the row unsafe to press.
                 if let value = label("AXValue") ?? label("AXTitle") {
                     info.texts.append(value)
-                } else {
-                    info.complete = false
                 }
             case "AXButton":
                 if let title = label("AXTitle") ?? label("AXDescription") {
@@ -649,7 +649,8 @@ func commandRows(_ args: Args) {
                 "index": index,
                 "texts": info.texts,
                 "buttons": info.buttons,
-                "has_save": info.saveButton != nil,
+                "has_save": !info.saveButtons.isEmpty,
+                "complete": info.complete,
                 "image": info.image,
                 "message_index": messageIndex,
                 "items": items,
