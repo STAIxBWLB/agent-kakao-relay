@@ -2133,7 +2133,7 @@ pub enum FileUiBackend {
 /// where `deploy/setup.sh` and the helper's `build.sh` put it), then the
 /// install directory.
 fn driver_dirs() -> Vec<PathBuf> {
-    std::env::current_exe()
+    crate::cli_path::relay_executable()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .into_iter()

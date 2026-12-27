@@ -3,6 +3,7 @@
 use crate::{command_output, output, state, views, Config, ExitCode, OutputLimits};
 use agent_kakao_relay::{
     atomic_file::{create_private_dir_all, open_regular, rename_new},
+    cli_path::relay_executable,
     config::{self, ChatConfig, ScheduleConfig, SETUP_SYNC_ROOT},
     files::DRIVER_NAME,
     kakao::KakaoClient,
@@ -43,7 +44,7 @@ fn answer() -> Option<String> {
 }
 
 fn driver() -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?.with_file_name(DRIVER_NAME);
+    let path = relay_executable().ok()?.with_file_name(DRIVER_NAME);
     fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
 }
 
@@ -177,11 +178,11 @@ fn receipt() -> PathBuf {
 /// A read-only lock avoids creating a state folder for cancelled setup.
 /// Builds outside the guided installer have no receipt.
 pub fn installation_lock() -> io::Result<Option<fs::File>> {
-    let path = receipt();
-    if !path.exists() {
-        return Ok(None);
-    }
-    let file = open_regular(&path)?;
+    let file = match open_regular(&receipt()) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
     Ok(Some(file))
 }
@@ -189,11 +190,11 @@ pub fn installation_lock() -> io::Result<Option<fs::File>> {
 fn installed() -> io::Result<PathBuf> {
     let profile = config::config_dir();
     let bin = profile.join("bin");
-    let relay = bin.join(views::TOOL);
+    let relay = relay_executable()?;
     if profile.is_symlink()
         || bin.is_symlink()
         || views::service_id().is_empty()
-        || std::env::current_exe()?.canonicalize()? != relay.canonicalize()?
+        || relay != bin.join(views::TOOL).canonicalize()?
     {
         return Err(io::Error::other("unmanaged installation"));
     }
@@ -581,11 +582,14 @@ fn uninstall(l: Language) -> Result<(), &'static str> {
         remove_known(&profile.join("ui.token"))?;
         remove_known(&config::config_path())?;
         let link = config::home_dir().join(".local/bin/akakao");
-        if fs::read_link(&link).is_ok_and(|target| target == relay) {
+        // The installer writes the literal HOME path, which may itself
+        // include a symlink. Only remove that exact link.
+        let installed_path = bin.join(views::TOOL);
+        if fs::read_link(&link).is_ok_and(|target| target == installed_path) {
             fs::remove_file(link)?;
         }
         remove_known(&bin.join(DRIVER_NAME))?;
-        remove_known(&relay)?;
+        remove_known(&installed_path)?;
         remove_known(&receipt())?;
         remove_empty(&bin)?;
         remove_empty(&profile)

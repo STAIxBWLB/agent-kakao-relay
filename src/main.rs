@@ -137,18 +137,30 @@ fn repair_config_error(err: &ConfigError) -> ExitCode {
 
 #[tokio::main]
 async fn run_daemon() -> ExitCode {
+    let config_path = config_path();
     let _installation = match onboarding::installation_lock() {
         Ok(lock) => lock,
-        Err(_) => {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
             output::diagnostic(
                 "open installation",
-                "installation is busy or inaccessible",
-                None,
+                "installation is busy",
+                Some("Stop the other relay or wait for setup or removal to finish, then retry"),
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            // A blocked profile directory can hide both the receipt and config.
+            if let Err(err @ ConfigError::NotAccessible(_)) = Config::load(&config_path) {
+                return config_error(&err);
+            }
+            output::diagnostic(
+                "open installation receipt",
+                &err.to_string(),
+                Some("Check that ~/.agent-kakao-relay/bin/installed.sha256 is a readable file"),
             );
             return ExitCode::FAILURE;
         }
     };
-    let config_path = config_path();
     if let Err(error) = room_rename::recover_rename(&state::default_state_dir(), &config_path) {
         // A missing directory component or denied parent may prevent both
         // reads. Preserve the actionable config diagnostic in that case.
@@ -335,7 +347,7 @@ fn install(label: &str, agents_dir: &Path, state_dir: &Path) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let exe = match std::env::current_exe() {
+    let exe = match agent_kakao_relay::cli_path::relay_executable() {
         Ok(exe) => exe,
         Err(err) => {
             output::diagnostic(

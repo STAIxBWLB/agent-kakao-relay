@@ -40,6 +40,8 @@ fn rig() -> tempfile::TempDir {
             "#!/bin/sh\n: > \"$HOME/unexpected\"\nexit 1\n",
         );
     }
+    // The launcher directory is not a trusted place to look for the driver.
+    symlink(home.join(DRIVER), home.join(".local/bin").join(DRIVER)).unwrap();
     executable(
         &dir.join(DRIVER),
         r#"#!/bin/sh
@@ -68,7 +70,7 @@ echo "$*" >> "$HOME/calls"
 }
 
 fn run(home: &Path, args: &[&str], grants: (&str, &str), input: &str, code: i32) -> Output {
-    let mut child = Command::new(bin(home).join(RELAY))
+    let mut child = Command::new(home.join(".local/bin/akakao"))
         .env_clear()
         .current_dir(home)
         .env("HOME", home)
@@ -221,6 +223,68 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     assert!(!config.exists() && !state.join("relay.log").exists());
     assert!(!bin(home).exists() && !home.join(".local/bin/akakao").is_symlink());
     assert_eq!(fs::read_dir(day).unwrap().count(), 1);
+}
+
+#[test]
+fn install_through_akakao_writes_the_program_uninstall_recognizes() {
+    let temp = rig();
+    // Even on systems where current_exe resolves the link, HOME can contain
+    // a symlink. Compare the same executable path for both commands.
+    let alias = temp.path().join("home-alias");
+    symlink(temp.path(), &alias).unwrap();
+    let home = alias.as_path();
+    let link = home.join(".local/bin/akakao");
+    fs::remove_file(&link).unwrap();
+    symlink(bin(home).join(RELAY), &link).unwrap();
+    run(home, &["install"], GRANTED, "", 0);
+    let plist = home.join(format!("Library/LaunchAgents/{}.plist", service_id()));
+    let program = bin(home).join(RELAY).canonicalize().unwrap();
+    let contents = fs::read_to_string(&plist).unwrap();
+    assert!(contents.contains(&format!("<string>{}</string>", program.display())));
+    assert!(!contents.contains(".local/bin/akakao"));
+
+    // Ownership must pass before the confirmation. With launchd disabled
+    // we cannot verify a stop, so removal must still refuse until the
+    // synthetic login job has been removed.
+    run(home, &["uninstall"], GRANTED, "no\n", 0);
+    let blocked = run(home, &["uninstall"], GRANTED, "yes\n", 1);
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("Cannot verify a stopped login service")
+    );
+    assert_eq!(fs::read_to_string(&plist).unwrap(), contents);
+    fs::remove_file(plist).unwrap();
+    run(home, &["uninstall"], GRANTED, "yes\n", 0);
+    assert!(!link.is_symlink() && !bin(home).exists());
+}
+
+#[test]
+fn startup_distinguishes_a_busy_installation_from_an_unreadable_receipt() {
+    let temp = rig();
+    let home = temp.path();
+    // Never reach the daemon loop even if a lock check regresses.
+    fs::write(home.join(".agent-kakao-relay/config.yaml"), "chats: [").unwrap();
+    let receipt = bin(home).join("installed.sha256");
+    let locked = fs::File::open(&receipt).unwrap();
+    rustix::fs::flock(
+        &locked,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    let failure = || {
+        let out = run(home, &[], GRANTED, "", 1);
+        String::from_utf8_lossy(&out.stderr)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let busy = failure();
+    assert!(busy.contains("installation is busy") && busy.contains("Stop the other relay"));
+    drop(locked);
+    fs::remove_file(&receipt).unwrap();
+    symlink(home.join("missing"), &receipt).unwrap();
+    let unreadable = failure();
+    assert!(unreadable.contains("installed.sha256") && unreadable.contains("Check that"));
+    assert!(!unreadable.contains("busy"));
 }
 
 #[test]
