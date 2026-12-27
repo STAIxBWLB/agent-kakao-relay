@@ -152,9 +152,13 @@ fn health_freezes_the_wire_shape_clock_boundaries_and_state_precedence() {
             "paused",
         ],
     );
-    for field in ["state", "sync_root_writable"] {
+    for (field, invalid) in [
+        ("state", json!("fixture-invalid")),
+        ("sync_root_writable", json!("fixture-invalid")),
+        ("last_cycle_summary", json!({"causes": []})),
+    ] {
         let mut broken = beat.clone();
-        broken[field] = json!("fixture-invalid");
+        broken[field] = invalid;
         check(
             &broken,
             181,
@@ -168,6 +172,7 @@ fn health_freezes_the_wire_shape_clock_boundaries_and_state_precedence() {
         json!({}),
         json!([]),
         json!({"state":"running","heartbeat_at":"invalid"}),
+        json!({"state":"running","heartbeat_at":12}),
     ] {
         assert_eq!(
             health(Ok(&value), Some(false), Some(false), at),

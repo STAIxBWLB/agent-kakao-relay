@@ -418,12 +418,16 @@ pub fn health(
         _ => None,
     };
     let writable = &data["sync_root_writable"];
-    let storage_failures = &data["last_cycle_summary"]["causes"]["message_storage_failed"];
+    let summary = &data["last_cycle_summary"];
+    let causes = &summary["causes"];
+    let storage_failures = &causes["message_storage_failed"];
     if let Err(reason) = heartbeat {
         record("indeterminate", reason);
     } else if age.is_none()
         || reported_pause.is_none()
         || !(writable.is_null() || writable.is_boolean())
+        || !(summary.is_null() || summary.is_object())
+        || !(causes.is_null() || causes.is_object())
         || !(storage_failures.is_null() || storage_failures.is_u64())
     {
         record("indeterminate", HeartbeatInvalid);

@@ -267,6 +267,19 @@ fn health_is_offline_read_only_and_private_even_on_operational_errors() {
     });
     fs::write(&file, beat.to_string()).unwrap();
     check("running", &[], true);
+    // A fresh relay can have no summary yet. Older summaries may omit causes.
+    for summary in [Value::Null, json!({}), json!({"causes": null})] {
+        beat["last_cycle_summary"] = summary;
+        fs::write(&file, beat.to_string()).unwrap();
+        check("running", &[], true);
+    }
+    for invalid in [json!("fixture-damaged"), json!(["fixture-private"])] {
+        for summary in [invalid.clone(), json!({"causes": invalid})] {
+            beat["last_cycle_summary"] = summary;
+            fs::write(&file, beat.to_string()).unwrap();
+            check("indeterminate", &["heartbeat_invalid"], true);
+        }
+    }
     beat["last_cycle_summary"] =
         json!({"causes":{"message_storage_failed": 1, "fixture-secret": 2}});
     fs::write(&file, beat.to_string()).unwrap();
