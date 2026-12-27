@@ -168,7 +168,7 @@ func refused(_ decision: InputDecision) -> Bool {
     // successful read may omit an optional value. A failed read returns nil.
     func inspect(
         windows: [String] = ["window"], children: [String] = ["label"],
-        value: String = "Chats", title: String? = nil, failure: String? = nil
+        value: String = "Chats", title: String? = nil, failure: String? = nil, absent: String? = nil
     ) -> SetupInfoReason {
         let nodes: [String: [String: AnyObject]] = [
             "app": ["AXWindows": windows as NSArray],
@@ -184,7 +184,7 @@ func refused(_ decision: InputDecision) -> Bool {
             if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
             var attrs = nodes[node] ?? [:]
             if node == "label" { attrs["AXTitle"] = title as NSString? }
-            return attrs.filter { keys.contains($0.key) }
+            return attrs.filter { keys.contains($0.key) && "\(node).\($0.key)" != absent }
         }.reason
     }
 
@@ -194,7 +194,20 @@ func refused(_ decision: InputDecision) -> Bool {
     ] {
         #expect(inspect(value: "", title: "Chats", failure: failure) == .inspectionFailed)
     }
-    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(children: ["button", "label"], value: "Friends", failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(children: ["button", "label"], failure: "button.AXRole") == .ready)
+    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .ready)
+    #expect(inspect(windows: ["other", "window"], failure: "other.AXTitle") == .ready)
+    #expect(inspect(windows: ["other", "window"], children: [], failure: "other.AXTitle") == .inspectionFailed)
+
+    // Strict reads omit unsupported attributes and attributes with no value.
+    for key in ["app.AXWindows", "window.AXTitle", "window.AXSubrole"] {
+        #expect(inspect(absent: key) == .noMainWindow)
+    }
+    for key in ["window.AXChildren", "label.AXRole", "label.AXValue"] {
+        #expect(inspect(absent: key) == .chatsLabelNotFound)
+    }
+    #expect(inspect(title: "채팅", absent: "label.AXValue") == .ready)
     #expect(inspect(windows: []) == .noMainWindow)
     #expect(inspect(windows: ["other"]) == .noMainWindow)
     #expect(inspect(children: []) == .chatsLabelNotFound)
@@ -202,6 +215,29 @@ func refused(_ decision: InputDecision) -> Bool {
     #expect(inspect(value: "Friends", title: "Chats") == .chatsLabelNotFound)
     #expect(inspect(value: "", title: "채팅") == .ready)
     #expect(inspect() == .ready)
+}
+
+@Test func setupRetriesUntilReadyOrReportsTheLastObservation() {
+    for (attempts, expected) in [
+        ([.inspectionFailed, .noMainWindow, .chatsLabelNotFound, .ready, .inspectionFailed], .ready),
+        ([.inspectionFailed, .chatsLabelNotFound], .chatsLabelNotFound),
+        ([.chatsLabelNotFound, .noMainWindow], .noMainWindow),
+        ([.noMainWindow, .inspectionFailed], .inspectionFailed),
+    ] as [([SetupInfoReason], SetupInfoReason)] {
+        var current = SetupInfoReason.inspectionFailed
+        let info = waitForSetupInfo(
+            waitFor: { seconds, done in
+                #expect(seconds == 3)
+                for attempt in attempts {
+                    current = attempt
+                    if done() { return true }
+                }
+                return false
+            },
+            inspect: { (current, current == .ready ? "en" : "unknown") })
+        #expect(info.reason == expected)
+        #expect(info.language == (expected == .ready ? "en" : "unknown"))
+    }
 }
 
 /// On the Friends tab a 1:1 title can match a friend row.

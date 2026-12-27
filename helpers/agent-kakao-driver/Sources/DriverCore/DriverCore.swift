@@ -154,37 +154,60 @@ public func setupInfo(running: Bool, mainLabels: [String]?) -> (reason: SetupInf
     return (.ready, labels.contains("채팅") ? "ko" : "en")
 }
 
-/// One setup-info observation. The reader must preserve failed AX requests as
-/// nil. Only a complete read can establish an absent window or Chats label.
+/// The app may still be rendering after activation. Only a positive match
+/// ends the wait early. Otherwise report the last observation.
+public func waitForSetupInfo(
+    waitFor: (Double, () -> Bool) -> Bool,
+    inspect: @escaping () -> (reason: SetupInfoReason, language: String)
+) -> (reason: SetupInfoReason, language: String) {
+    var info = (reason: SetupInfoReason.inspectionFailed, language: "unknown")
+    _ = waitFor(3) {
+        info = inspect()
+        return info.reason == .ready
+    }
+    return info
+}
+
+/// A failed read leaves the answer open unless another readable element
+/// establishes an exact match. Never combine observations across retries.
 public func setupWindowInfo<Element>(
     app: Element, read: (Element, [String]) -> [String: AnyObject]?
 ) -> (reason: SetupInfoReason, language: String) {
     let failed = (SetupInfoReason.inspectionFailed, "unknown")
-    guard let windows = read(app, ["AXWindows"])?["AXWindows"] as? [Element] else { return failed }
+    guard let windows: [Element] = elementList(read(app, ["AXWindows"]), key: "AXWindows") else { return failed }
+    var incomplete = false
     for window in windows {
-        guard let attrs = read(window, ["AXTitle", "AXSubrole"]),
-            let title = attrs["AXTitle"] as? String, let subrole = attrs["AXSubrole"] as? String
-        else { return failed }
+        guard let attrs = read(window, ["AXTitle", "AXSubrole"]) else {
+            incomplete = true
+            continue
+        }
         // Match mainWindow(in:) exactly. The broader status probe can also
         // use an identifier, which is not sufficient for guided setup.
-        guard title == "KakaoTalk", subrole == "AXStandardWindow" else { continue }
-        guard let children = read(window, ["AXChildren"])?["AXChildren"] as? [Element]
+        guard attrs["AXTitle"] as? String == "KakaoTalk", attrs["AXSubrole"] as? String == "AXStandardWindow"
+        else { continue }
+        guard let children: [Element] = elementList(read(window, ["AXChildren"]), key: "AXChildren")
         else { return failed }
         var labels: [String] = []
         for child in children {
-            guard let role = read(child, ["AXRole"])?["AXRole"] as? String, !role.isEmpty
-            else { return failed }
-            guard role == "AXStaticText" else { continue }
-            guard let text = read(child, ["AXValue", "AXTitle"]) else { return failed }
+            guard let attrs = read(child, ["AXRole"]) else {
+                incomplete = true
+                continue
+            }
+            guard attrs["AXRole"] as? String == "AXStaticText" else { continue }
+            guard let text = read(child, ["AXValue", "AXTitle"]) else {
+                incomplete = true
+                continue
+            }
             if let value = text["AXValue"] as? String, !value.isEmpty {
                 labels.append(value)
             } else if let title = text["AXTitle"] as? String, !title.isEmpty {
                 labels.append(title)
             }
         }
-        return setupInfo(running: true, mainLabels: labels)
+        let info = setupInfo(running: true, mainLabels: labels)
+        return incomplete && info.reason != .ready ? failed : info
     }
-    return setupInfo(running: true, mainLabels: nil)
+    return incomplete ? failed : setupInfo(running: true, mainLabels: nil)
 }
 
 /// What `open` does once the chat list is scanned.
@@ -380,9 +403,14 @@ public func transcriptRendered(_ rows: [(framed: Bool, populated: Bool)], deadIt
 public func rowChildren<Element>(
     _ attributes: [String: AnyObject]?, as _: Element.Type
 ) -> [Element]? {
+    elementList(attributes, key: "AXChildren")
+}
+
+/// Strict reads omit unsupported attributes and those with no value.
+private func elementList<Element>(_ attributes: [String: AnyObject]?, key: String) -> [Element]? {
     guard let attributes else { return nil }
-    guard let children = attributes["AXChildren"] else { return [] }
-    return children as? [Element]
+    guard let items = attributes[key] else { return [] }
+    return items as? [Element]
 }
 
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).

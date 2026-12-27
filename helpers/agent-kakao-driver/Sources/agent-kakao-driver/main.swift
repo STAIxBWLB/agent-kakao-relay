@@ -2214,11 +2214,8 @@ func commandSetupInfo() {
         if AXIsProcessTrusted(), version != nil {
             activate(running)
             let app = appElement(running, timeout: nativeMessagingTimeout)
-            _ = waitFor(3) {
-                let observation = setupWindowInfo(app: app, read: probeAttrs)
-                guard observation.reason != .noMainWindow else { return false }
-                info = observation
-                return info.reason == .ready || info.reason == .inspectionFailed
+            info = waitForSetupInfo(waitFor: waitFor) {
+                setupWindowInfo(app: app, read: probeAttrs)
             }
         } else {
             info.reason = .inspectionFailed
