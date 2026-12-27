@@ -4104,7 +4104,10 @@ pub(crate) mod tests {
                 return Err(err.clone());
             }
             if let Some((name, len)) = self.saves.get(&row_index) {
-                fs::write(self.download_dir.join(name), vec![b'x'; *len]).unwrap();
+                let mut saved = fs::File::create(self.download_dir.join(name)).unwrap();
+                saved.write_all(&vec![b'x'; *len]).unwrap();
+                // A coarse filesystem clock can otherwise predate this press.
+                saved.set_modified(SystemTime::now()).unwrap();
             }
             Ok(self.replies.get(&row_index).cloned().unwrap_or_default())
         }
@@ -4447,29 +4450,46 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
+    // A fresh load on every pass exercises both pending and settled records.
+    fn expiry_pass(
+        downloads: &Path,
+        sync: &Path,
+        state: &Path,
+        expiry: &str,
+        saved: &str,
+    ) -> (CaptureReport, Vec<String>) {
+        let rows = vec![row(
+            0,
+            true,
+            &["orchard.pdf", expiry, "Size: 1.0KB", "1:00 PM"],
+        )];
+        let ui = FakeUi::new(downloads, rows).with_save(0, saved, 1024);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::load(state),
+            &files_config(downloads),
+            "Orchard",
+            "orchard",
+            sync,
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        (report, ui.calls())
+    }
+
     #[test]
     fn different_expiry_saves_once_per_date_across_restarts() {
         let downloads = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
         let name = "orchard.pdf";
-        let pass = |expiry: &str, saved: &str| {
-            let rows = vec![row(0, true, &[name, expiry, "Size: 1.0KB", "1:00 PM"])];
-            let ui = FakeUi::new(downloads.path(), rows).with_save(0, saved, 1024);
-            let report = capture_room(
-                &ui,
-                &mut FileRing::load(state.path()),
-                &files_config(downloads.path()),
-                "Orchard",
-                "orchard",
-                sync.path(),
-                today(),
-                &MessageIndex::default(),
-                &|| false,
-                None,
-            );
+        let pass = |expiry, saved| {
+            let (report, calls) =
+                expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
             assert!(report.errors.is_empty(), "{:?}", report.errors);
-            (report.captured, ui.calls())
+            (report.captured, calls)
         };
         for (expiry, saved) in [
             ("Expiry : ~6/3/2027", name),
@@ -4509,6 +4529,65 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read(state.path().join("files.json")).unwrap(), before);
         assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn different_expiry_retry_keeps_both_dates_without_another_press() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass =
+            |expiry, saved| expiry_pass(downloads.path(), sync.path(), state.path(), expiry, saved);
+        let first = "Expiry : ~6/3/2027";
+        let second = "Expiry : ~6/4/2027";
+        let copy = "orchard (1).pdf";
+        let (saved, calls) = pass(first, name);
+        assert_eq!(saved.captured, 1);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+
+        // The second download lands but the manifest cannot be appended.
+        let manifest = sync.path().join("media/captured.jsonl");
+        let backup = sync.path().join("first.jsonl");
+        fs::rename(&manifest, &backup).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        let (failed, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list", "save:0"]);
+        assert_eq!((failed.captured, failed.failed), (0, 1));
+        assert!(
+            failed
+                .errors
+                .iter()
+                .any(|error| error.contains("manifest line for")),
+            "{:?}",
+            failed.errors
+        );
+        let ring = FileRing::load(state.path());
+        let pending = ring.pending_for("Orchard");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].expiry.as_deref(), Some("2027-06-04"));
+        assert!(ring.path_claimed(&downloads.path().join(name)));
+
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(&backup, &manifest).unwrap();
+        let (retried, calls) = pass(second, copy);
+        assert_eq!(calls, ["scroll", "list"]);
+        assert_eq!(retried.captured, 1, "{:?}", retried.errors);
+        assert!(FileRing::load(state.path())
+            .pending_for("Orchard")
+            .is_empty());
+        assert_eq!(pass(first, name).1, ["scroll", "list"]);
+        assert_eq!(pass(second, copy).1, ["scroll", "list"]);
+        let entries = manifest_values(sync.path());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["expiry"], "2027-06-03");
+        assert_eq!(entries[1]["expiry"], "2027-06-04");
+        for (entry, file) in entries.iter().zip([name, copy]) {
+            assert_eq!(
+                entry["saved_path"],
+                downloads.path().join(file).display().to_string()
+            );
+        }
     }
 
     #[test]
