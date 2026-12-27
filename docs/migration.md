@@ -10,7 +10,7 @@ From a source checkout with the [build prerequisites](../CONTRIBUTING.md#build-a
 bash tests/driver-isolation.sh migration_
 ```
 
-The [rehearsal](../tests/e2e_poll/migration.rs) uses a [synthetic snapshot](../tests/fixtures/migration.json), temporary profiles, a fake driver and simulated ownership, jobs and grants. It loads the older formats, checks missing and damaged files, claims two distinct KST dates, reopens the profile and runs the poller twice. The poller uses its current clock. The two dates exercise persisted claims without waiting for real nights.
+The [rehearsal](../tests/e2e_poll/migration.rs) uses a [synthetic snapshot](../tests/fixtures/migration.json), temporary profiles, a fake driver and simulated ownership, jobs and grants. It loads the older formats, checks missing and damaged files, claims two distinct calendar dates, reopens the profile and runs the poller twice. The poller uses its current clock in the configured time zone, which defaults to the Mac time zone. The two dates exercise persisted claims without waiting for real nights.
 
 The first read must leave every older envelope byte-for-byte intact, including a repeated message, a photo and text containing `|`. The second adds one new ID. A failed restart exercises rollback. A separate interruption leaves an uncertain receipt. Replaying the old snapshot twice through the queue must retain both outcomes with zero calls to the fake sender. Conflicting requests remain pending for review. These checks exercise the current build and fake controls only. They cannot verify the old binary, a real service manager, permissions, delivery or a downstream reader.
 
