@@ -213,6 +213,7 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
     assert!(pending.exists() && config.exists());
     fs::remove_file(&pending).unwrap();
     fs::write(state.join("relay.log"), "owned").unwrap();
+    fs::write(state.join("file-receipts.json"), "{}").unwrap();
     fs::write(state.join("private.txt"), "unrelated").unwrap();
     symlink(&day, state.join("snapshots")).unwrap();
     run(home, &uninstall, GRANTED, "yes\n", 0);
@@ -221,6 +222,7 @@ fn first_run_requires_confirmation_and_grants_then_keeps_one_room_on_repeat() {
         "unrelated"
     );
     assert!(!config.exists() && !state.join("relay.log").exists());
+    assert!(!state.join("file-receipts.json").exists());
     assert!(!bin(home).exists() && !home.join(".local/bin/akakao").is_symlink());
     assert_eq!(fs::read_dir(day).unwrap().count(), 1);
 }
