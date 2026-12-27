@@ -260,7 +260,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
             "ready": runtime.kakao_ready,
             "detail": runtime.kakao_detail,
             "driver": runtime.kakao_driver,
-            "block": photo_review.or(runtime.block_logged.as_deref()).or(runtime.collection_error.as_deref()),
+            "block": runtime.kakao_block(photo_review),
         },
         "started_at": runtime.started_at,
         "last_cycle_started": runtime.last_cycle_started,

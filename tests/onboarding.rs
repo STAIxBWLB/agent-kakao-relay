@@ -1,6 +1,6 @@
 //! All processes run under an invented HOME. Only the sibling mock driver
 //! can be called and no command can query or change a real launchd domain.
-use agent_kakao_relay::{cli_views::service_id, config::Config};
+use agent_kakao_relay::{cli_views::service_id, config::Config, state};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -354,25 +354,38 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         "sync_root: ~/bus\n",
     )
     .unwrap();
-    fs::create_dir_all(home.join("bus/status")).unwrap();
+    let dir = home.join(".agent-kakao-relay/state");
+    let config = Config {
+        sync_root: home.join("bus").display().to_string(),
+        timezone: Some(jiff::tz::TimeZone::get("Asia/Seoul").unwrap()),
+        ..Config::default()
+    };
+    state::ensure_bus_dirs(&config.sync_root()).unwrap();
+    let mut runtime = state::RuntimeInfo {
+        kakao_detail: Some("fixture-detail".into()),
+        ..Default::default()
+    };
     for (ready, failing, blocked) in [
+        (true, false, true),
+        (true, false, false),
         (false, false, false),
         (true, true, false),
         (false, true, false),
-        (true, false, false),
-        (true, false, true),
     ] {
-        let rooms = if failing {
-            json!([{"slug":"fixture-room","count":2}])
-        } else {
-            json!([])
-        };
-        let heartbeat = json!({
-            "state":"running", "heartbeat_at": jiff::Timestamp::now().to_string(),
-            "kakao":{"ready":ready,"detail":"fixture-detail",
-                "block":blocked.then_some("fixture-state-error")}, "rooms_failing":rooms
-        });
-        fs::write(home.join("bus/status/relay.json"), heartbeat.to_string()).unwrap();
+        let mut rooms = state::RoomsFailing::default();
+        if failing {
+            rooms.rooms.entry("fixture-room".into()).or_default().count = 2;
+        }
+        rooms.save(&dir).unwrap();
+        runtime.kakao_ready = Some(ready);
+        runtime.collection_error = blocked.then(|| "fixture-state-error".to_string());
+        state::write_heartbeat(&config, &dir, &runtime).unwrap();
+        let heartbeat: Value =
+            serde_json::from_slice(&fs::read(home.join("bus/status/relay.json")).unwrap()).unwrap();
+        assert_eq!(
+            heartbeat["kakao"].get("block"),
+            Some(&json!(runtime.collection_error))
+        );
         let code = i32::from(!ready || failing || blocked);
         for (lang, kakao, room, ok) in [
             (
@@ -399,8 +412,16 @@ fn localized_status_reports_collection_problems_without_changing_health() {
         }
         let out = run(home, &["status", "--health"], GRANTED, "", 0);
         let health: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(health["state"], "running");
-        assert_eq!(health["reasons"], json!([]));
+        assert!(health["heartbeat_age_seconds"].is_i64());
+        assert_eq!(
+            health,
+            json!({
+                "version": 1,
+                "state": "running",
+                "heartbeat_age_seconds": health["heartbeat_age_seconds"],
+                "reasons": [],
+            })
+        );
     }
 }
 
