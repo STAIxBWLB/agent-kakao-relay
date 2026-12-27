@@ -22,7 +22,7 @@ It does not:
 
 - use a Kakao API, the network protocol or KakaoTalk's own database. It sees only what the app shows on screen.
 - fetch the full history. A cycle reads at most 100 recent messages per room (30 by default), and KakaoTalk itself loads about 60 rows when a room opens.
-- download photos that are shown in the chat. It records that a photo was there.
+- download photos by default. Experimental, explicitly authorized single-photo capture is described under Files.
 - send images or files.
 - work without disturbing you. Reading opens the room window and brings KakaoTalk to the front, and **it can mark the chat as read**.
 
@@ -221,7 +221,7 @@ The relay creates private directories (0700) and files (0600). It restricts the 
 | `agent-kakao-relay` | Run the service and the web page |
 | `permissions` | Show the current invocation's grants as JSON without prompts |
 | `setup [--lang en\|ko]` | Confirm one room and a new destination |
-| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
+| `status --lang en\|ko` | Summarize the saved relay state in English or Korean. If a photo needs review, KakaoTalk is unavailable or collection fails in a room, suggest a next step and exit with code 1. |
 | `uninstall [--lang en\|ko]` | Confirm removal and retain collected files |
 | `install` | Write or replace `~/Library/LaunchAgents/com.staix.agent-kakao-relay.plist` and print the next steps. The command does not start the service. |
 | `pause`, `resume` | Stop and restart scheduled collection and sending. While paused, manual collection from the web page still runs and can mark messages as read. |
@@ -289,7 +289,13 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 ## Files
 
-Reading an enabled room records photo placeholders. The relay does not download the photos or scan `media.cache_dirs`, even if an older config lists directories. There is no separate photo download permission.
+Reading an enabled room records photo placeholders. The relay ignores `media.cache_dirs`. Experimental single-photo downloads require both `files.photos_enabled: true` and `photos_allowed: true` on the room in addition to the ordinary file settings below. Both photo settings default to false. Restart after editing the configuration. Use a private download folder with no competing writers. A single unrelated arrival can look like the requested download.
+
+A photo is eligible for download only if it is the sole content of a newly recorded message within the last `read_limit` messages. On the first collection of a room, it skips photos dated outside the collection day and logs the count without recording a failure. Undated photos can still qualify. Once the room has a saved message timestamp, a 03:00 run can also download new photos from the previous evening. The relay links each accepted image to its message ID.
+
+The room budget limits when a new download may start. After the driver replies, the relay waits up to 60 seconds for one new file to stay unchanged for 3 seconds. Only the last photo in a room can extend the pass beyond the budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including unavailable or deferred file capture, an incomplete transcript, photos outside the read window, the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
+
+A missing or ambiguous arrival, a warning, an uncertain press or an unconfirmed menu closure stops collection and holds queued sends, scans, room registration, renames and test sends. Check `akakao status`, the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for recovery. The native menu and warning behavior have only synthetic coverage.
 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 

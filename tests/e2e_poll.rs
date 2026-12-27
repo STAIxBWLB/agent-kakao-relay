@@ -90,6 +90,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 priority: agent_kakao_relay::config::Priority::High,
                 send_allowed: false,
                 files_allowed: false,
+                photos_allowed: false,
                 kind: None,
             },
             agent_kakao_relay::config::ChatConfig {
@@ -98,6 +99,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 priority: agent_kakao_relay::config::Priority::Medium,
                 send_allowed: false,
                 files_allowed: false,
+                photos_allowed: false,
                 kind: None,
             },
         ],
@@ -598,6 +600,7 @@ fn poll_once_skips_files_when_the_ui_is_disabled() {
             priority: agent_kakao_relay::config::Priority::High,
             send_allowed: false,
             files_allowed: true,
+            photos_allowed: false,
             kind: None,
         }],
         files: agent_kakao_relay::config::FilesConfig {

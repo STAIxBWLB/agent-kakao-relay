@@ -787,6 +787,9 @@ pub struct RuntimeInfo {
     /// Only this reason may be cleared by a passive driver probe.
     #[serde(skip)]
     pub driver_block: Option<String>,
+    /// Only this exact block can end when the photo journal is moved aside.
+    #[serde(skip)]
+    pub photo_block: Option<String>,
     /// The block a config that would not load replaced: back in force once
     /// the config loads, since only a cycle that runs unblocked ends it.
     #[serde(skip)]

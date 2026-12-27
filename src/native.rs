@@ -100,6 +100,8 @@ pub struct ReadDump {
     #[serde(default)]
     pub rows_sha256: Option<String>,
     #[serde(default)]
+    pub photo_sha256: Option<String>,
+    #[serde(default)]
     pub viewport_readable: u32,
     /// The driver's wait for the rendered transcript: whether this
     /// dump has the rendered shape, how long it waited, how many dumps it
@@ -1364,6 +1366,7 @@ fn extract_with_row_times(
                 Vec::new()
             },
             long_preview_row,
+            photo_row: (standalone && image_count == 1).then_some(row.index),
         });
         let author = if let Some(original) = original_author {
             photo_author = Some(author);
@@ -1495,6 +1498,7 @@ fn extract_with_row_times(
             open_list_rows: 0,
             open_activation_ms: None,
             rows_sha256: dump.rows_sha256.clone(),
+            photo_sha256: dump.photo_sha256.clone(),
         },
         file_context,
     )

@@ -78,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             priority: Priority::Medium,
             send_allowed: false,
             files_allowed: false,
+            photos_allowed: false,
             kind: None,
         });
         let file = rooms::rooms_file(

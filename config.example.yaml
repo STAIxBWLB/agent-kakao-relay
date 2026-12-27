@@ -41,6 +41,7 @@ chats:
     priority: medium
     send_allowed: false
     files_allowed: false
+    photos_allowed: false
   - name: "Garden Club"
     enabled: true
     priority: medium
@@ -95,6 +96,8 @@ media:
 files:
   # Master switch: no file bubble is ever pressed while this is false.
   enabled: false
+  # Experimental. Also requires files_allowed and photos_allowed in each selected room.
+  photos_enabled: false
   # REQUIRED when enabled, and it must be the exact folder KakaoTalk uses in
   # Settings > Chats > "Download to:". Save drops the file there with no
   # dialog, and the relay verifies the arrival in this folder only.
@@ -115,6 +118,7 @@ files:
   # system-events disables file UI collection: it cannot detect Save dialogs.
   helper: auto
   # Wall-clock budget for one room's file pass, in seconds (0 disables it).
+  # A photo already requested gets its full verification time after the reply.
   room_time_budget_secs: 120
   # Answer KakaoTalk's non-friend download warning after a Save: the driver
   # presses OK once, only on this exact sheet ("This user is not on your

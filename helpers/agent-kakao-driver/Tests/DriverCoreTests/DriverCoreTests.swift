@@ -1357,3 +1357,82 @@ let longHash = sha256Hex(longPreview)
         #expect(outcome?.contains("TIMEOUT") == false)
     }
 }
+
+@Test func photoDownloadChecksTheWholeSnapshotAndOneImageOnly() {
+    let image = RowItem(role: "AXImage", frame: (30, 20, 150, 100))
+    let avatar = RowItem(role: "AXImage", frame: (10, 10, 48, 48))
+    #expect(singlePhotoIndex([avatar, image]) == 1)
+    #expect(singlePhotoIndex([image, image]) == nil)
+    #expect(singlePhotoIndex([avatar]) == nil)
+    #expect(singlePhotoIndex([image, RowItem(role: "AXTextArea", value: "caption")]) == nil)
+    #expect(singlePhotoIndex([image, RowItem(role: "AXButton", title: "Save")]) == nil)
+    let original = photoFingerprint([["index": 7, "role": "AXImage", "y": 20]])
+    #expect(original != nil)
+    #expect(original != photoFingerprint([["index": 7, "role": "AXImage", "y": 30]]))
+    #expect(original != photoFingerprint([["index": 8, "role": "AXImage", "y": 20]]))
+}
+
+@Test func photoMenuRefusesAnyAmbiguousDownloadAndAlwaysRunsCleanup() {
+    let menus: [[(String, Bool)]?] = [
+        nil, [], [("Delete", true)], [("Download", false)], [("Download…", true)],
+        [("Download", true), ("Download", false)], [("download", true)]
+    ]
+    for menu in menus {
+        var open = false
+        var presses = 0
+        let result = usePhotoMenu(
+            show: { open = true; return true }, items: { menu },
+            press: { _ in presses += 1; return .succeeded },
+            closeAndVerify: { open = false; return true })
+        #expect(result == .refused)
+        #expect(!open)
+        #expect(presses == 0)
+    }
+}
+
+@Test func onlyUnsupportedShowWithAVerifiedEmptyMenuCanSkip() {
+    for unsupported in [false, true] {
+        for count in [nil, 0, 1] as [Int?] {
+            var presses = 0
+            let result = usePhotoMenu(
+                show: { false }, items: { [("Download", true)] },
+                press: { _ in presses += 1; return .succeeded },
+                closeAndVerify: {
+                    photoMenuDefinitelyAbsent(actionUnsupported: unsupported, menuCount: count)
+                })
+            #expect(presses == 0)
+            if unsupported && count == 0 {
+                #expect(result == .refused)
+            } else {
+                #expect(result == .stuck)
+            }
+        }
+    }
+}
+
+@Test func photoMenuPressAndClosureFailuresNeverTriggerAnotherPress() {
+    for showOK in [true, false] {
+        for action in [PhotoPress.notPressed, .failed, .succeeded] {
+            for closureConfirmed in [true, false] {
+                var open = false
+                var attempts: [Int] = []
+                var cleanups = 0
+                let result = usePhotoMenu(
+                    show: { open = true; return showOK },
+                    items: { [("Delete", true), ("Download", true), ("Forward", true)] },
+                    press: { index in
+                        if action != .notPressed { attempts.append(index) }
+                        return action
+                    },
+                    closeAndVerify: { cleanups += 1; open = false; return closureConfirmed })
+                #expect(!open)
+                #expect(cleanups == 1)
+                #expect(attempts == (showOK && action != .notPressed ? [1] : []))
+                if !closureConfirmed { #expect(result == .stuck) }
+                else if !showOK || action == .notPressed { #expect(result == .refused) }
+                else if action == .failed { #expect(result == .uncertain) }
+                else { #expect(result == .downloaded) }
+            }
+        }
+    }
+}

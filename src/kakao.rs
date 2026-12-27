@@ -405,6 +405,9 @@ pub struct ReadOutput {
     /// never lands on another message; None from a driver without it.
     #[serde(skip)]
     pub rows_sha256: Option<String>,
+    /// Full row geometry, labels and image positions for a photo-only read.
+    #[serde(skip)]
+    pub photo_sha256: Option<String>,
 }
 
 /// The whole-list scan time a refused or failed `open` names in its message:
@@ -603,6 +606,9 @@ pub struct RawMessage {
     /// driver's `expand` presses for the whole text.
     #[serde(default)]
     pub long_preview_row: Option<usize>,
+    /// The original driver index survives filtering and the read limit.
+    #[serde(skip)]
+    pub photo_row: Option<usize>,
 }
 
 /// The author string for messages written by the local user.
@@ -1116,9 +1122,11 @@ impl KakaoClient {
             jiff::Timestamp::now()
                 .to_zoned_datetime(self.timezone.clone())
                 .date(),
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_native_with_structure(
         &self,
         chat: &str,
@@ -1127,6 +1135,7 @@ impl KakaoClient {
         kind: Option<RoomKind>,
         structure: Option<&mut serde_json::Value>,
         today: Date,
+        pin_photos: bool,
     ) -> Result<ReadOutput, KakaoError> {
         // Every open below adds its scan time (`read_scan_ms`), every
         // dump its wait (`read_waits`).
@@ -1182,6 +1191,9 @@ impl KakaoClient {
         let mut args = vec!["read", chat, "--limit", &limit_arg];
         if keep_window {
             args.push("--keep-window");
+        }
+        if pin_photos {
+            args.push("--pin-photos");
         }
         let mut raw = run_driver(&self.driver, &args, DRIVER_READ_TIMEOUT)?;
         let mut dump = crate::native::parse_dump(&raw).map_err(KakaoError::Parse)?;
@@ -2289,6 +2301,7 @@ esac
                 None,
                 Some(&mut structure),
                 crate::rooms::today_local(),
+                false,
             )
             .unwrap();
         assert_eq!(structure["stale"], false);

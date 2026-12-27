@@ -114,6 +114,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 
 pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
     let l = Language(lang == "ko");
+    let photo_review = agent_kakao_relay::files::photo_review(&state::default_state_dir());
     let unready = heartbeat["kakao"]["ready"] == false;
     let failing = heartbeat["rooms_failing"]
         .as_array()
@@ -122,7 +123,7 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             .as_array()
             .is_some_and(|rooms| rooms.iter().any(|room| room["error"].is_string()));
     let label = match report["state"].as_str() {
-        Some("running") if unready || failing => {
+        Some("running") if photo_review.is_some() || unready || failing => {
             l.t("Collection needs attention", "수집 상태 확인 필요")
         }
         Some("running") => l.t("Running", "실행 중"),
@@ -174,7 +175,12 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             });
         }
     }
-    if unready {
+    if let Some(review) = photo_review {
+        output::line(l.t(
+            review,
+            "사진 확인이 필요해 방 조작과 전송을 보류합니다. 메뉴와 다운로드 폴더, state/photo-pending.json을 확인하세요.",
+        ));
+    } else if unready {
         output::line(l.t(
             "KakaoTalk is not ready. Check your login and open the Chats tab.",
             "카카오톡이 준비되지 않았습니다. 로그인 상태를 확인하고 채팅 탭을 여세요.",
@@ -186,7 +192,7 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             "일부 방의 수집에 실패했습니다. akakao status로 해당 방을 확인하세요.",
         ));
     }
-    if report["state"] == "running" && !unready && !failing {
+    if report["state"] == "running" && photo_review.is_none() && !unready && !failing {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -568,6 +574,7 @@ fn uninstall(l: Language) -> Result<(), &'static str> {
         let inflight = state.join("send-inflight");
         state.is_symlink()
             || !absent(&state.join(room_rename::JOURNAL))
+            || !absent(&state.join("photo-pending.json"))
             || (!absent(&inflight)
                 && (inflight.is_symlink()
                     || fs::read_dir(inflight).map_or(true, |mut files| files.next().is_some())))
