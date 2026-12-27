@@ -22,6 +22,7 @@
 //   agent-kakao-driver read <window title> --limit N [--keep-window]
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
+//   agent-kakao-driver probe
 //   agent-kakao-driver status [--snapshot-dir DIR]
 //   agent-kakao-driver send <window title> [--kind direct|group] < text
 //   agent-kakao-driver send-image ...
@@ -301,10 +302,11 @@ func checkedAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool 
 /// Why a `readAttrs` call failed: the AX error's short name (`axErrorName`).
 struct AXReadFailure: Error { let kind: String }
 
-/// `checkedAttrs` that names the AX error of a failed read; what
-/// counts as failed is the same.
-func readAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool = true)
-    -> Result<[String: AnyObject], AXReadFailure>
+/// A strict read tolerates only absent or unsupported optional attributes.
+/// The caller must still check required values and their types.
+func readAttrs(
+    _ element: AXUIElement, _ names: [String], timeoutFails: Bool = true, strict: Bool = false
+) -> Result<[String: AnyObject], AXReadFailure>
 {
     var raw: CFArray?
     let status = AXUIElementCopyMultipleAttributeValues(
@@ -320,8 +322,11 @@ func readAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool = t
             let boxed = unsafeBitCast(value, to: AXValue.self)
             if AXValueGetType(boxed) == .axError {
                 var error = AXError.success
-                AXValueGetValue(boxed, .axError, &error)
-                if timeoutFails && error == .cannotComplete {
+                let decoded = AXValueGetValue(boxed, .axError, &error)
+                if strict && !decoded { return .failure(AXReadFailure(kind: "malformed AX error")) }
+                if (timeoutFails && error == .cannotComplete)
+                    || (strict && error != .attributeUnsupported && error != .noValue)
+                {
                     return .failure(AXReadFailure(kind: axErrorName(error)))
                 }
                 continue
@@ -2007,6 +2012,38 @@ func commandCheck() {
 
 // MARK: - status
 
+func probeAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
+    guard let attrs = try? readAttrs(element, names, strict: true).get() else { return nil }
+    for (name, value) in attrs where name != "AXChildren" && name != "AXWindows" {
+        guard value is String else { return nil }
+    }
+    return attrs
+}
+
+/// Unlike the diagnostic snapshot, the probe must preserve read failures.
+/// Only direct children are needed for the tab bar and attached sheets.
+func probeWindowSummary(_ window: AXUIElement) -> WindowSummary? {
+    let keys = ["AXRole", "AXSubrole", "AXIdentifier", "AXTitle", "AXChildren"]
+    guard let attrs = probeAttrs(window, keys),
+        let role = attrs["AXRole"] as? String,
+        let children = attrs["AXChildren"] as? [AXUIElement]
+    else { return nil }
+    var summary = WindowSummary(
+        role: role, subrole: attrs["AXSubrole"] as? String,
+        identifier: attrs["AXIdentifier"] as? String, title: attrs["AXTitle"] as? String)
+    let names = isMainWindow(summary) ? ["AXRole", "AXIdentifier"] : ["AXRole"]
+    for child in children {
+        guard let childAttrs = probeAttrs(child, names),
+            let childRole = childAttrs["AXRole"] as? String, !childRole.isEmpty
+        else { return nil }
+        if childRole == "AXSheet" { summary.hasSheet = true }
+        if childRole == "AXButton", let id = childAttrs["AXIdentifier"] as? String {
+            summary.buttons.append(id)
+        }
+    }
+    return summary
+}
+
 /// An idle queue must not launch or activate KakaoTalk, press a button,
 /// open a room or record a snapshot. An unreadable window stays blocked.
 func commandProbe() {
@@ -2015,8 +2052,8 @@ func commandProbe() {
         return
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
-    let windows = elements(app, "AXWindows").map(windowSummary)
-    emit(["ok": true, "ready": readiness(windows).chatUI == true])
+    let windows = probeAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
+    emit(["ok": true, "ready": probeReady(windows?.map(probeWindowSummary))])
 }
 
 /// `status [--snapshot-dir DIR]`: the driver's Accessibility grant,
@@ -2227,6 +2264,6 @@ case "send-image": fail("[UNSUPPORTED] send-image is not implemented; no image s
 default:
     fail(
         "unknown command \"\(args.command)\"; expected rows, press-save, scroll-bottom, close, "
-            + "close-strays, tab, press-chats, open, read, chats, check, status, "
+            + "close-strays, tab, press-chats, open, read, chats, check, probe, status, "
             + "send, send-image or expand")
 }

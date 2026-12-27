@@ -715,6 +715,30 @@ let normalUI = Readiness(chatUI: true, loggedIn: true, locked: false)
 let unknown = Readiness(chatUI: nil, loggedIn: nil, locked: nil)
 let unrecognized = Readiness(chatUI: false, loggedIn: nil, locked: nil)
 
+@Test func idleProbeRequiresEveryWindowToBeReadable() {
+    let main = mainWindow()
+    #expect(probeReady([main]))
+    #expect(probeReady([chatWindow, main]))
+    #expect(!probeReady(nil))
+    #expect(!probeReady([]))
+    #expect(!probeReady([nil, chatWindow]))
+    #expect(!probeReady([main, nil]))
+    #expect(!probeReady([nil, main]))
+    #expect(!probeReady([main, WindowSummary(role: "")]))
+    #expect(!probeReady([main, WindowSummary(subrole: nil)]))
+    #expect(!probeReady([mainWindow { $0.role = "" }]))
+}
+
+@Test func idleProbeRejectsSheetsDialogsAndPartialChatUI() {
+    let main = mainWindow()
+    #expect(!probeReady([mainWindow { $0.buttons = ["friends", "more"] }]))
+    #expect(!probeReady([mainWindow { $0.hasSheet = true }]))
+    var room = chatWindow
+    room.hasSheet = true
+    #expect(!probeReady([main, room]))
+    #expect(!probeReady([main, WindowSummary(subrole: "AXDialog", title: "Notice")]))
+}
+
 @Test func theNormalChatUIIsReady() {
     #expect(readiness([mainWindow()]) == normalUI)
     // Chat windows and an untitled dialog (the Siri overlay, KakaoTalk's

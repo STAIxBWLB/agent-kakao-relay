@@ -908,6 +908,20 @@ public func readiness(_ windows: [WindowSummary]) -> Readiness {
     return Readiness(chatUI: false, loggedIn: isLoginForm(main) ? false : nil, locked: nil)
 }
 
+/// A passive probe can release queued sends. A partial window list cannot
+/// establish that the chat UI is unobstructed, even with a readable main window.
+public func probeReady(_ windows: [WindowSummary?]?) -> Bool {
+    guard let windows else { return false }
+    var readable: [WindowSummary] = []
+    for window in windows {
+        guard let window, window.role == "AXWindow", let subrole = window.subrole,
+            !subrole.isEmpty, !window.hasSheet
+        else { return false }
+        readable.append(window)
+    }
+    return readiness(readable).chatUI == true
+}
+
 /// One AX element in a saved snapshot.
 public struct SnapshotNode: Equatable {
     public var role: String
