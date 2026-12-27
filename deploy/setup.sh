@@ -55,11 +55,16 @@ verify_install() {
   # Never remove unrelated files when retiring the old directory.
   (shopt -s dotglob nullglob; files=("$BIN_DIR"/*); [[ ${#files[@]} == 3 ]]) ||
     die "Move unrelated files out of bin first / bin 안의 다른 파일을 먼저 옮기세요."
-  [[ -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" ]] &&
-    (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256) ||
+  if [[ ! -x "$BIN" || ! -x "$BIN_DIR/agent-kakao-driver" ]] ||
+     ! (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256); then
     die "Check program permissions and hashes against installed.sha256 / 프로그램 실행 권한과 installed.sha256에 기록된 해시를 확인하세요."
+  fi
 }
 
+release=false
+if [[ -e "$BUNDLE_DIR/bin" || -L "$BUNDLE_DIR/bin" || -e "$BUNDLE_DIR/team-id" || ! -f "$BUNDLE_DIR/sign.sh" ]]; then
+  release=true
+fi
 upgrade=false
 recover_profile=false
 restore_link=false
@@ -83,7 +88,13 @@ if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
 else
   log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
 fi
-log "Source builds use a local signing identity in your login keychain / 소스 빌드는 로그인 키체인의 로컬 서명 인증서를 사용합니다."
+if ! $restore_link; then
+  if $release; then
+    log "Verify both Developer ID signatures and notarization before installation / 설치 전에 두 프로그램의 Developer ID 서명과 공증을 확인합니다."
+  else
+    log "Source builds use a local signing identity in your login keychain / 소스 빌드는 로그인 키체인의 로컬 서명 인증서를 사용합니다."
+  fi
+fi
 log "Type yes to confirm / 동의하면 예를 입력하세요."
 if ! IFS= read -r consent || [[ "$consent" != yes && "$consent" != 예 ]]; then
   log "Cancelled / 취소했습니다."
@@ -125,7 +136,7 @@ trap 'rm -rf "$stage"' EXIT
 BIN_DIR="$stage/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
 mkdir "$BIN_DIR"
-if [[ -e "$BUNDLE_DIR/bin" || -L "$BUNDLE_DIR/bin" || -e "$BUNDLE_DIR/team-id" || ! -f "$BUNDLE_DIR/sign.sh" ]]; then
+if $release; then
   # A missing member or damaged signature must never trigger a source build.
   [[ "$ARCH" == arm64 ]] || die "Apple silicon required / Apple silicon Mac에서만 설치할 수 있습니다."
   team="$(cat "$BUNDLE_DIR/team-id")"

@@ -105,19 +105,21 @@ The last command places the driver beside `target/release/agent-kakao-relay` so 
 
 Read [Risks](#risks) first. Use a new account or a Mac without an existing relay profile. Stop any older relay and its login job first. Never run two relays against one outbox. The installer preserves existing profiles and does no migration.
 
-1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Install Rust and the Xcode command line tools, then clone the repository as shown above. From its root, run the following commands.
+1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Choose the installer for your copy.
+
+   - **Source checkout.** Install Rust and the Xcode command line tools. Clone the repository as shown above and run `./deploy/setup.sh` from its root. Source builds use a reusable signing identity in your login keychain.
+   - **Reviewed Apple silicon candidate.** Compare the archive SHA-256 with the reviewed [candidate record](REVIEW.md#release-candidates) before extracting it. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
+
+   Type `yes` to install the programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. Declining leaves the installation unchanged. Neither installer starts a service or installs KakaoTalk. For an existing installation, follow the upgrade steps below. After installation, run these commands.
 
    ```sh
-   ./deploy/setup.sh
    export PATH="$HOME/.local/bin:$PATH"
    akakao permissions
    ```
 
-   Type `yes` to install the two programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. The source build uses a reusable signing identity in your login keychain. Declining leaves the installation unchanged. For an existing installation, follow the upgrade steps below. It never starts a service or installs KakaoTalk. Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
+   Use `"$HOME/.local/bin/akakao"` in a new terminal if the command is outside your PATH.
 
-   An Apple silicon release candidate includes both programs. Check the archive SHA-256 against the reviewed candidate record before running its `setup.sh`. The installer verifies the Developer ID team, identifiers and notarization. It keeps both signatures and quarantine attributes intact and needs no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac. See the [candidate checklist](REVIEW.md#release-candidates).
-
-2. Check both grants in the JSON below. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
+2. Check both grants in the JSON output. For **Accessibility**, open System Settings > Privacy & Security > Accessibility and allow the app starting the command (for example Terminal) and the installed `agent-kakao-driver` when needed. For **Automation**, enable System Events under the invoking app in Privacy & Security > Automation. If the entry is missing or the state is unknown, the following separate, interactive command can start System Events and request consent. Approve only if you choose to continue.
 
    ```sh
    osascript -e 'tell application "System Events" to count processes'

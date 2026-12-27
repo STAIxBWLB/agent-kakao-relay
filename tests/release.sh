@@ -102,9 +102,14 @@ case "$tool" in
           fi
           [[ "$1" == "$HOME/key chains/first" && "$2" == "$HOME/second" ]]
         fi ;;
-      create-keychain) grep -Fxq saved "$HOME/events" ;;
-      unlock-keychain|set-keychain-settings|set-key-partition-list) ;;
+      create-keychain)
+        [[ "$last" == "$RUNNER_TEMP"/relay-sign.*/signing.keychain-db ]]
+        grep -Fxq saved "$HOME/events" ;;
+      unlock-keychain|set-keychain-settings|set-key-partition-list)
+        [[ "$last" == "$RUNNER_TEMP"/relay-sign.*/signing.keychain-db ]]
+        grep -Fxq added "$HOME/events" ;;
       delete-keychain)
+        [[ "$last" == "$RUNNER_TEMP"/relay-sign.*/signing.keychain-db ]]
         grep -Fxq restored "$HOME/events"
         echo deleted >> "$HOME/events" ;;
       find-certificate)
@@ -122,9 +127,10 @@ case "$tool" in
           [[ $# == 4 && "$3" == -k && "$4" == "${2%/*}/signing.keychain-db" ]]
           echo intermediate >> "$HOME/events"
         else
-          [[ "$2" == */identity.p12 ]]
+          [[ "$2" == "$RUNNER_TEMP"/relay-sign.*/identity.p12 && "$5" == -k && "$6" == "${2%/*}/signing.keychain-db" ]]
         fi ;;
       find-identity)
+        [[ "$last" == "$RUNNER_TEMP"/relay-sign.*/signing.keychain-db ]]
         grep -Fxq added "$HOME/events"
         if [[ "${MODE:-}" != preinstalled ]]; then grep -Fxq intermediate "$HOME/events"; fi
         printf '1) %040d "Developer ID Application: Test"\n' 1 ;;
@@ -178,7 +184,9 @@ case "$tool" in
     [[ "$*" == '--assess --type install --verbose=4 '* ]]
     echo "assess $last" >> "$HOME/events"
     echo "source=${SOURCE:-Notarized Developer ID}" ;;
-  launchctl|open) ;;
+  launchctl|open)
+    echo unexpected >> "$HOME/events"
+    exit 42 ;;
   *) exit 42 ;;
 esac
 STUB
@@ -286,4 +294,38 @@ isolated "$bundle/setup.sh" > "$root/log" <<< yes
 grep -q 'Already installed' "$root/log"
 [[ "$(cat "$profile/config.yaml")" == example && "$(cat "$profile/state/dedupe.json")" == fixture ]]
 [[ "$(cat "$profile/ui.token")" == sample && "$(grep -c '^sign$' "$root/home/events")" == 0 ]]
-echo "release: synthetic signing, archive, policy, setup and upgrade checks passed"
+# A verified installation can repair just its command link, without
+# reinstalling either program or running a local signing tool.
+link="$root/home/.local/bin/akakao"
+rm "$link"
+cp "$root/home/events" "$root/before-link"
+isolated "$bundle/setup.sh" > "$root/log" <<< no
+[[ ! -L "$link" ]]
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+[[ "$(readlink "$link")" == "$profile/bin/agent-kakao-relay" ]]
+cmp "$root/before-link" "$root/home/events"
+rm "$link"
+ln -s "$root/foreign" "$link"
+refused isolated "$bundle/setup.sh" <<< yes
+[[ "$(readlink "$link")" == "$root/foreign" ]]
+rm "$link"
+
+# Reinstall into a profile kept after removal. A bad bundle must still
+# fail before publication. Verify the signed bytes on the successful run.
+mv "$profile/bin" "$root/previous"
+echo unrelated > "$profile/keep.dat"
+refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
+[[ ! -e "$profile/bin" && ! -L "$link" ]]
+before="$(grep -c '^assess ' "$root/home/events")"
+isolated "$bundle/setup.sh" > "$root/log" <<< yes
+[[ "$(grep -c '^assess ' "$root/home/events")" -eq $((before + 2)) ]]
+for program in agent-kakao-relay agent-kakao-driver installed.sha256; do
+  cmp "$root/previous/$program" "$profile/bin/$program"
+done
+[[ "$(readlink "$link")" == "$profile/bin/agent-kakao-relay" ]]
+[[ "$(cat "$profile/config.yaml")" == example && "$(cat "$profile/state/dedupe.json")" == fixture ]]
+[[ "$(cat "$profile/ui.token")" == sample && "$(cat "$profile/keep.dat")" == unrelated ]]
+if grep -Eq '^(sign|unexpected)$' "$root/home/events"; then exit 1; fi
+grep -q 'Developer ID' "$root/log"
+if grep -q 'login keychain' "$root/log"; then exit 1; fi
+echo "release: synthetic signing, archive, policy, setup, upgrade and recovery checks passed"
