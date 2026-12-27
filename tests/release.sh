@@ -7,7 +7,7 @@ trap 'rm -rf "$root"' EXIT
 mock="$root/mock"
 repo="$root/repo"
 mkdir -p "$mock" "$root/home" "$repo"/{docs,scripts,deploy,vendor/cli-output}
-for cmd in bash awk cat chmod cmp cp dirname grep head id install jq ln mkdir mktemp mv \
+for cmd in bash awk cat chmod cmp cp dirname grep gzip head id install jq ln mkdir mktemp mv \
            python3 readlink rm sed shasum tar tr; do
   ln -s "$(command -v "$cmd")" "$mock/$cmd"
 done
