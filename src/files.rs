@@ -181,12 +181,13 @@ fn is_sender_candidate(text: &str) -> bool {
         && !is_time(trimmed)
         && !crate::kakao::is_unread_count(trimmed)
         && !has_known_extension(trimmed)
+        && !is_expiry_text(trimmed)
 }
 
 /// Only the whole annotation counts. Both label words and date ranges can
 /// appear in a filename, including a filename with no extension.
 pub(crate) fn is_expiry_text(text: &str) -> bool {
-    parse_expiry(text).is_some()
+    expiry_parts(text).is_some()
 }
 
 /// True for a `Size: ...` / `크기: ...` label.
@@ -244,10 +245,8 @@ pub fn parse_size(label: &str) -> Option<u64> {
     Some((number * multiplier).round() as u64)
 }
 
-/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
-/// and `~2026-08-26`: a four-digit first component means year-first,
-/// otherwise the US month/day/year order is assumed.
-pub fn parse_expiry(text: &str) -> Option<Date> {
+// Even an impossible calendar date is still a metadata label.
+fn expiry_parts(text: &str) -> Option<[&str; 3]> {
     let text = text.trim();
     let token = match text
         .strip_prefix("Expiry")
@@ -269,13 +268,16 @@ pub fn parse_expiry(text: &str) -> Option<Date> {
     {
         return None;
     }
-    let parts: Vec<&str> = token
-        .split(['/', '.', '-'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.len() != 3 {
-        return None;
-    }
+    let mut parts = token.split(['/', '.', '-']).filter(|part| !part.is_empty());
+    let date = [parts.next()?, parts.next()?, parts.next()?];
+    parts.next().is_none().then_some(date)
+}
+
+/// `Expiry : ~8/26/2026` -> 2026-08-26. Also handles `만료 : ~2026.8.26`
+/// and `~2026-08-26`: a four-digit first component means year-first,
+/// otherwise the US month/day/year order is assumed.
+pub fn parse_expiry(text: &str) -> Option<Date> {
+    let parts = expiry_parts(text)?;
     let mut nums = [0i16; 3];
     for (slot, part) in nums.iter_mut().zip(parts) {
         *slot = part.parse().ok()?;
@@ -1184,15 +1186,17 @@ impl FileRing {
 /// The local ring stores an opaque fingerprint only. No file identity
 /// fields are added to the synced manifest.
 fn file_identity(path: &Path) -> std::io::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = path.symlink_metadata()?;
+    Ok(identity_from_stat(&rustix::fs::lstat(path)?))
+}
+
+fn identity_from_stat(meta: &rustix::fs::Stat) -> String {
     let mut hash = Sha256::new();
-    hash.update(meta.dev().to_le_bytes());
-    hash.update(meta.ino().to_le_bytes());
-    hash.update(meta.len().to_le_bytes());
-    hash.update(meta.mtime().to_le_bytes());
-    hash.update(meta.mtime_nsec().to_le_bytes());
-    Ok(format!("{:x}", hash.finalize()))
+    // A remount can change st_dev without changing the file.
+    hash.update(meta.st_ino.to_le_bytes());
+    hash.update(meta.st_size.to_le_bytes());
+    hash.update(meta.st_mtime.to_le_bytes());
+    hash.update(meta.st_mtime_nsec.to_le_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 /// Readers must never quarantine a corrupt snapshot or inspect download
@@ -3550,6 +3554,33 @@ pub(crate) mod tests {
             row(2, true, &["second.pdf"]),
         ]);
         assert_eq!(older[1].sender, None);
+    }
+
+    #[test]
+    fn parse_rows_excludes_invalid_expiry_labels_from_names_and_senders() {
+        for label in ["Expiry : ~13/40/2026", "만료 : ~2026.2.30", "~2032.06.31"] {
+            let files = parse_rows(&[
+                row(0, true, &[label, "Size: 1KB"]),
+                row(1, true, &["Orchard", "notes", label, "Size: 1KB"]),
+                row(2, true, &[label, "draft.pdf"]),
+                row(3, false, &[label, "previous.pdf"]),
+                row(4, true, &["next.pdf"]),
+            ]);
+            assert_eq!(files.len(), 3);
+            assert_eq!(files[0].name, "notes");
+            assert_eq!(files[0].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[1].sender.as_deref(), Some("Orchard"));
+            assert_eq!(files[2].sender, None);
+            assert!(files.iter().all(|file| file.expiry.is_none()));
+        }
+        for name in [
+            "Expiry notes",
+            "만료 예정",
+            "~2032.06.31 draft",
+            "~2032.06.31.pdf",
+        ] {
+            assert!(!is_expiry_text(name));
+        }
     }
 
     #[test]
@@ -6480,6 +6511,27 @@ pub(crate) mod tests {
             pending_owner(&ring, None, "same.pdf", 1000, SystemTime::now()),
             Some(("Room", "b"))
         );
+    }
+
+    #[test]
+    fn a_file_claim_survives_a_changed_device_number() {
+        let state = TempDir::new().unwrap();
+        let path = state.path().join("orchard.pdf");
+        fs::write(&path, b"fixture").unwrap();
+        let mut ring = FileRing::load(state.path());
+        ring.claim_path(&path);
+        // Simulate the previous mount without changing the actual filesystem.
+        let mut previous = rustix::fs::lstat(&path).unwrap();
+        previous.st_dev = previous.st_dev.wrapping_add(1);
+        ring.claimed_files
+            .insert(path.display().to_string(), identity_from_stat(&previous));
+        ring.persist().unwrap();
+
+        let loaded = FileRing::load(state.path());
+        assert!(loaded.path_claimed(&path));
+        assert!(loaded.claimed_paths_seed().contains(&path));
+        fs::write(&path, b"larger replacement").unwrap();
+        assert!(!loaded.path_claimed(&path));
     }
 
     #[test]
