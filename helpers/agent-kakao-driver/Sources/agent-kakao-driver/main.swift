@@ -22,7 +22,7 @@
 //   agent-kakao-driver read <window title> --limit N [--keep-window]
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
-//   agent-kakao-driver probe
+//   agent-kakao-driver probe [--activate]
 //   agent-kakao-driver status [--snapshot-dir DIR]
 //   agent-kakao-driver send <window title> [--kind direct|group] < text
 //   agent-kakao-driver send-image ...
@@ -2028,32 +2028,49 @@ func probeWindowSummary(_ window: AXUIElement) -> WindowSummary? {
         let role = attrs["AXRole"] as? String,
         let children = attrs["AXChildren"] as? [AXUIElement]
     else { return nil }
-    var summary = WindowSummary(
+    let summary = WindowSummary(
         role: role, subrole: attrs["AXSubrole"] as? String,
         identifier: attrs["AXIdentifier"] as? String, title: attrs["AXTitle"] as? String)
     let names = isMainWindow(summary) ? ["AXRole", "AXIdentifier"] : ["AXRole"]
-    for child in children {
+    let details = children.map { child -> (role: String, identifier: String?)? in
         guard let childAttrs = probeAttrs(child, names),
-            let childRole = childAttrs["AXRole"] as? String, !childRole.isEmpty
+            let role = childAttrs["AXRole"] as? String
         else { return nil }
-        if childRole == "AXSheet" { summary.hasSheet = true }
-        if childRole == "AXButton", let id = childAttrs["AXIdentifier"] as? String {
-            summary.buttons.append(id)
-        }
+        return (role, childAttrs["AXIdentifier"] as? String)
     }
-    return summary
+    return probeWindow(summary, children: details)
 }
 
-/// An idle queue must not launch or activate KakaoTalk, press a button,
-/// open a room or record a snapshot. An unreadable window stays blocked.
-func commandProbe() {
+/// The first probe is passive. For a pending send only, the relay can
+/// request one activation of an already running app whose window list
+/// still reads empty in the background. Never launch, open a room, press
+/// a control, read a transcript or save a snapshot.
+func commandProbe(allowActivation: Bool) {
+    let blocked = ["ok": true, "ready": false, "background_empty": false]
     guard AXIsProcessTrusted(), let running = runningKakao() else {
-        emit(["ok": true, "ready": false])
+        emit(blocked)
         return
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
-    let windows = probeAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
-    emit(["ok": true, "ready": probeReady(windows?.map(probeWindowSummary))])
+    func summaries() -> [WindowSummary?]? {
+        let windows = probeAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
+        return windows?.map(probeWindowSummary)
+    }
+    let windows = summaries()
+    if windows?.isEmpty == true {
+        let frontmost = checkedAttrs(app, ["AXFrontmost"])?["AXFrontmost"] as? Bool
+        if probeNeedsActivation(windows, frontmost: frontmost) {
+            guard allowActivation else {
+                emit(["ok": true, "ready": false, "background_empty": true])
+                return
+            }
+            activate(running)
+            let ready = waitFor(2) { kakaoFrontmost(running) } && probeReady(summaries())
+            emit(["ok": true, "ready": ready, "background_empty": false])
+            return
+        }
+    }
+    emit(["ok": true, "ready": probeReady(windows), "background_empty": false])
 }
 
 /// `status [--snapshot-dir DIR]`: the driver's Accessibility grant,
@@ -2255,7 +2272,7 @@ case "open": commandOpen(args)
 case "read": commandRead(args)
 case "chats": commandChats(args)
 case "check": commandCheck()
-case "probe": commandProbe()
+case "probe": commandProbe(allowActivation: CommandLine.arguments.dropFirst(2).elementsEqual(["--activate"]))
 case "status": commandStatus(args)
 case "send": commandSend(args)
 case "expand": commandExpand(CommandLine.arguments)

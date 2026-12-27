@@ -729,6 +729,24 @@ let unrecognized = Readiness(chatUI: false, loggedIn: nil, locked: nil)
     #expect(!probeReady([mainWindow { $0.role = "" }]))
 }
 
+@Test func idleProbeRejectsAnUnreadableChildEvenAfterAllTabs() {
+    let main = mainWindow { $0.buttons = [] }
+    var children: [(role: String, identifier: String?)?] = chatTabButtons.map { ("AXButton", $0) }
+    #expect(probeReady([probeWindow(main, children: children)]))
+    children.append(nil)
+    #expect(!probeReady([probeWindow(main, children: children)]))
+    #expect(!probeReady([probeWindow(main, children: nil)]))
+}
+
+@Test func onlyAConfirmedEmptyBackgroundListCanRequestActivation() {
+    #expect(probeNeedsActivation([], frontmost: false))
+    #expect(!probeNeedsActivation([], frontmost: nil))
+    #expect(!probeNeedsActivation([], frontmost: true))
+    #expect(!probeNeedsActivation(nil, frontmost: false))
+    #expect(!probeNeedsActivation([nil], frontmost: false))
+    #expect(!probeNeedsActivation([mainWindow()], frontmost: false))
+}
+
 @Test func idleProbeRejectsSheetsDialogsAndPartialChatUI() {
     let main = mainWindow()
     #expect(!probeReady([mainWindow { $0.buttons = ["friends", "more"] }]))
