@@ -973,26 +973,73 @@ pub(crate) fn extract_traced_at(
     extract_with_row_times(dump, limit, today, Some(&mut copy["rows"]), false).0
 }
 
-/// Current clients expose the date as an empty centred button. The
-/// surrounding cell spans the transcript, so measure the button itself.
-fn is_button_separator(row: &DumpRow, transcript: Option<&Frame>) -> bool {
+/// These long forms are button descriptions only. A text bubble with
+/// the same words is still a message. Jiff checks the English weekday.
+fn parse_button_date(description: &str) -> Option<String> {
+    let date = if description.ends_with("요일") {
+        const WEEKDAYS: [&str; 7] = [
+            "월요일",
+            "화요일",
+            "수요일",
+            "목요일",
+            "금요일",
+            "토요일",
+            "일요일",
+        ];
+        let (ymd, weekday) = description.rsplit_once(' ')?;
+        let date = Date::strptime("%Y년 %m월 %d일", ymd).ok()?;
+        if weekday != WEEKDAYS[date.weekday().to_monday_zero_offset() as usize]
+            || date.strftime("%Y년 %-m월 %-d일").to_string() != ymd
+        {
+            return None;
+        }
+        date
+    } else {
+        let date = Date::strptime("%A, %B %d, %Y", description).ok()?;
+        // strptime alone also accepts short years and missing spaces.
+        if date.strftime("%A, %B %-d, %Y").to_string() != description {
+            return None;
+        }
+        date
+    };
+    Some(fmt_date(date))
+}
+
+enum ButtonRow {
+    Separator(Option<String>),
+    Marker,
+    Other,
+}
+
+fn classify_button_row(row: &DumpRow, transcript: Option<&Frame>) -> ButtonRow {
     let mut items = row
         .items
         .iter()
         .filter(|item| !matches!(item.role.as_str(), "AXCell" | "AXUnknown" | "unknown"));
     let (Some(button), None, Some(transcript)) = (items.next(), items.next(), transcript) else {
-        return false;
+        return ButtonRow::Other;
     };
-    button.role == BUTTON
-        && button.text().is_empty()
-        && button
-            .help
-            .as_deref()
-            .is_none_or(|help| help.trim().is_empty())
-        && row.frame.is_some()
-        && button
-            .frame
-            .is_some_and(|frame| (frame.mid_x() - transcript.mid_x()).abs() <= 2.0)
+    let (Some(row_frame), Some(frame)) = (row.frame, button.frame) else {
+        return ButtonRow::Other;
+    };
+    if button.role != BUTTON
+        || (frame.mid_x() - transcript.mid_x()).abs() > 2.0
+        || [&button.value, &button.title, &button.help]
+            .into_iter()
+            .flatten()
+            .any(|text| !text.trim().is_empty())
+    {
+        return ButtonRow::Other;
+    }
+    let description = button.description.as_deref().unwrap_or_default().trim();
+    if description.is_empty() {
+        return ButtonRow::Separator(None);
+    }
+    let date = parse_button_date(description);
+    if date.is_none() && frame.w >= row_frame.w {
+        return ButtonRow::Marker;
+    }
+    ButtonRow::Separator(date)
 }
 
 /// Notices have a single centred text area, sometimes with links. The
@@ -1069,12 +1116,20 @@ fn extract_with_row_times(
         }
         let body_frame = body_item.and_then(|item| item.frame);
 
-        let separator = body_item.and_then(|item| parse_date_separator(item.text().trim(), today));
-        if separator.is_some() || is_button_separator(row, transcript) {
+        // Like a notice, a marker must not consume either anchor or a
+        // pending separator. A separator can end a run without a date.
+        let separator = match classify_button_row(row, transcript) {
+            ButtonRow::Marker => continue,
+            ButtonRow::Separator(day) => Some(day),
+            ButtonRow::Other => body_item
+                .and_then(|item| parse_date_separator(item.text().trim(), today))
+                .map(Some),
+        };
+        if let Some(day) = separator {
             if let Some(rows) = trace.as_deref_mut() {
                 rows[position]["date_separator"] = true.into();
             }
-            date = separator;
+            date = day;
             left_anchor = None;
             photo_anchor = None;
             pending_separator = true;
@@ -1878,6 +1933,148 @@ mod tests {
 
     // Only the frames come from a read. All names and content are synthetic.
     const BUTTON_DAYS: &str = include_str!("../tests/fixtures/button-separator.json");
+    const DESCRIBED_DAYS: &str = include_str!("../fixtures/native/described-days.json");
+
+    #[test]
+    fn empty_button_fixtures_keep_their_message_ids() {
+        let reference = "2026-09-11T12:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
+        let mut ids = Sha256::new();
+        for fixture in [
+            BUTTON_DAYS,
+            PHOTO_ANCHOR,
+            include_str!("../fixtures/native/single-file-transcript.json"),
+            include_str!("../fixtures/native/downloaded-file-viewport.json"),
+            include_str!("../fixtures/native/rendered-photo-viewport.json"),
+        ] {
+            let dump = parse_dump(fixture).unwrap();
+            for message in &extract_at(&dump, u32::MAX, today()).messages {
+                let envelope = crate::kakao::build_envelope(
+                    &dump.chat,
+                    "room",
+                    message,
+                    &reference,
+                    1,
+                    crate::kakao::ENGINE_NATIVE,
+                );
+                ids.update(envelope.message.id);
+            }
+        }
+        // Pinned before recognising described buttons, including dated IDs.
+        assert_eq!(
+            format!("{:x}", ids.finalize()),
+            "1457c49c87d7a6fb4a185af78630f2e32719bc2a3e744f670087c12289276a1d"
+        );
+    }
+
+    #[test]
+    fn described_days_keep_their_runs_with_or_without_tooltips() {
+        for korean in [false, true] {
+            let mut dump = parse_dump(DESCRIBED_DAYS).unwrap();
+            if korean {
+                dump.rows[0].items[0].description = Some("2026년 9월 9일 수요일".into());
+                dump.rows[2].items[1].description = Some("2026년 9월 10일 목요일".into());
+            }
+            for tooltips in [false, true] {
+                if tooltips {
+                    dump.rows[1].items[2].help = Some("9/9/26".into());
+                    dump.rows[6].items[1].help = Some("2026. 9. 10.".into());
+                }
+                let mut trace = serde_json::Value::Null;
+                let out = extract_traced_at(&dump, 30, today(), &mut trace);
+                assert_eq!(
+                    plain(&out),
+                    [
+                        ("Sender A", "Earlier", "5:30 PM", Some("2026-09-09")),
+                        ("Sender B", "First", "9:15 AM", Some("2026-09-10")),
+                        ("Sender B", "Second", "9:15 AM", Some("2026-09-10")),
+                        ("Sender B", "", "9:16 AM", Some("2026-09-10")),
+                    ]
+                );
+                assert!(out.messages[3].is_photo_only());
+                assert_eq!(trace["rows"][2]["date_separator"], true);
+                assert_eq!(trace["rows"][4]["time_source"], 6);
+                for marker in [3, 5] {
+                    assert!(trace["rows"][marker].get("side").is_none());
+                    assert!(trace["rows"][marker].get("date_separator").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_described_boundary_clears_the_previous_sender_and_clock() {
+        let mut dump = parse_dump(DESCRIBED_DAYS).unwrap();
+        dump.rows.truncate(5);
+        dump.rows[4].items.remove(0);
+        for (description, expected) in [
+            ("Thursday, September 10, 2026", Some("2026-09-10")),
+            ("Wednesday, September 10, 2026", None),
+            ("Tuesday, February 30, 2026", None),
+            ("Since Thursday, September 10, 2026", None),
+            ("Thursday, September 10, 2026 extra", None),
+            ("Thursday,September10,2026", None),
+            ("2026년 9월 10일 수요일", None),
+            ("2026년 9월 31일 목요일", None),
+            ("2026년 9월 10일 목요일 이후", None),
+            ("Details", None),
+        ] {
+            dump.rows[2].items[1].description = Some(description.into());
+            let out = extract_at(&dump, 30, today());
+            assert_eq!(
+                plain(&out)[1],
+                (UNKNOWN_AUTHOR, "First", "", expected),
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_preserves_the_sender_between_photos() {
+        let mut dump = parse_dump(DESCRIBED_DAYS).unwrap();
+        let mut marker = dump.rows[3].clone();
+        marker.index = 8;
+        let mut photo = dump.rows[7].clone();
+        photo.index = 9;
+        dump.rows.extend([marker, photo]);
+        let out = extract_at(&dump, 30, today());
+        assert_eq!(out.messages.len(), 5);
+        for message in &out.messages[3..] {
+            assert!(message.is_photo_only());
+            assert_eq!(message.author, "Sender B");
+            assert_eq!(message.time_raw, "9:16 AM");
+        }
+    }
+
+    #[test]
+    fn full_width_buttons_are_markers_only_for_nonempty_non_dates() {
+        let dump = parse_dump(DESCRIBED_DAYS).unwrap();
+        let mut row = dump.rows[3].clone();
+        let classify = |row: &DumpRow| classify_button_row(row, dump.transcript.as_ref());
+        assert!(matches!(classify(&row), ButtonRow::Marker));
+        row.items[0].description = Some(" ".into());
+        assert!(matches!(classify(&row), ButtonRow::Separator(None)));
+        row.items[0].description = Some("Thursday, February 29, 2024".into());
+        assert!(matches!(classify(&row), ButtonRow::Separator(Some(date)) if date == "2024-02-29"));
+        row.items[0].title = Some("Details".into());
+        assert!(matches!(classify(&row), ButtonRow::Other));
+    }
+
+    #[test]
+    fn long_dates_in_text_bubbles_are_messages() {
+        let mut dump = parse_dump(DESCRIBED_DAYS).unwrap();
+        dump.rows.truncate(2);
+        for body in ["Thursday, September 10, 2026", "2026년 9월 10일 목요일"] {
+            dump.rows[1].items[1].value = Some(body.into());
+            let out = extract_at(&dump, 30, today());
+            assert_eq!(
+                plain(&out),
+                [("Sender A", body, "5:30 PM", Some("2026-09-09"))]
+            );
+        }
+    }
 
     #[test]
     fn centred_notices_are_transparent_to_a_message_run() {
@@ -1952,8 +2149,13 @@ mod tests {
     fn only_a_single_blank_centred_button_separates_days() {
         let dump = parse_dump(BUTTON_DAYS).unwrap();
         let mut row = dump.rows[2].clone();
-        let matches = |r: &DumpRow| is_button_separator(r, dump.transcript.as_ref());
-        assert!(!is_button_separator(&row, None));
+        let matches = |r: &DumpRow| {
+            matches!(
+                classify_button_row(r, dump.transcript.as_ref()),
+                ButtonRow::Separator(_)
+            )
+        };
+        assert!(matches!(classify_button_row(&row, None), ButtonRow::Other));
         row.items.push(DumpItem {
             role: "AXUnknown".into(),
             ..Default::default()
@@ -1973,7 +2175,7 @@ mod tests {
                 _ => &mut button.help,
             };
             *text = Some("Details".into());
-            assert!(!matches(&r));
+            assert_eq!(matches(&r), field == "description");
         }
         let mut r = dump.rows[2].clone();
         r.items.push(DumpItem {
