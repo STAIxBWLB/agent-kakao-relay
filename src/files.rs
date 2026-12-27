@@ -838,10 +838,11 @@ impl FileRing {
             .collect();
         // An exact legacy match can reserve only its own stable occurrence.
         // In particular an earlier press without an expiry has no alias.
-        let mut exact: HashSet<_> = rows
+        let mut exact: HashMap<_, _> = rows
             .iter()
-            .filter(|row| row.3)
-            .map(|row| row.1.as_str())
+            .enumerate()
+            .filter(|(_, row)| row.3)
+            .map(|(index, row)| (row.1.clone(), index))
             .collect();
         let owners = self.stable_owners.get(room);
         let settled = self
@@ -858,17 +859,27 @@ impl FileRing {
         let mut available: HashMap<&str, usize> = HashMap::new();
         let mut unlinked: HashMap<&str, usize> = HashMap::new();
         for (alias, owner) in settled.chain(pending) {
-            if owner.is_some_and(|key| exact.remove(key.as_str())) {
-                continue;
-            }
             let base = alias
                 .split_once('#')
                 .map_or(alias.as_str(), |(base, _)| base);
-            if owner.is_none() {
+            let Some(key) = owner else {
                 *unlinked.entry(base).or_default() += 1;
-            } else {
-                *available.entry(base).or_default() += 1;
+                continue;
+            };
+            if let Some(&index) = exact.get(key) {
+                // The date-free key already fixes the name and size. A different
+                // stable base proves a different expiry. Leave that occurrence
+                // available in case its sender or displayed time has changed.
+                let (_, _, wanted, matched) = &mut rows[index];
+                *matched = wanted
+                    .as_deref()
+                    .is_none_or(|expiry_key| expiry_key == base);
+                if *matched {
+                    exact.remove(key);
+                    continue;
+                }
             }
+            *available.entry(base).or_default() += 1;
         }
         // A pending press without an alias cannot own a settled entry.
         for press in self.pending_for(room) {
@@ -877,8 +888,8 @@ impl FileRing {
         // Older files.json snapshots stored the two rings without links.
         // Preserve their conservative reservation only for those entries,
         // so a single old capture cannot hide a genuinely new second file.
-        for (_, key, base, _) in &rows {
-            if exact.contains(key.as_str()) {
+        for (_, key, base, matched) in &rows {
+            if *matched && exact.contains_key(key) {
                 if let Some(count) = base.as_ref().and_then(|b| unlinked.get_mut(b.as_str())) {
                     *count = count.saturating_sub(1);
                 }
@@ -888,7 +899,7 @@ impl FileRing {
             *available.entry(base).or_default() += count;
         }
         let mut next = HashMap::new();
-        for (_, _, stable, matched) in &mut rows {
+        for (_, key, stable, matched) in &mut rows {
             if *matched {
                 continue;
             }
@@ -897,6 +908,17 @@ impl FileRing {
                 *count -= 1;
                 *matched = true;
                 continue;
+            }
+            // A new press must not overwrite a pending press's key or alias.
+            // Start beyond all occurrences in this listing and keep stored keys.
+            if self.contains(room, key) {
+                let legacy = key
+                    .split_once('#')
+                    .map_or(key.as_str(), |(base, _)| base)
+                    .to_owned();
+                while self.contains(room, key) {
+                    *key = occurrence(&mut occurrences, legacy.clone());
+                }
             }
             let mut alias = occurrence(&mut next, base.clone());
             while self.contains(room, &alias) {
@@ -4426,6 +4448,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn different_expiry_saves_once_per_date_across_restarts() {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let name = "orchard.pdf";
+        let pass = |expiry: &str, saved: &str| {
+            let rows = vec![row(0, true, &[name, expiry, "Size: 1.0KB", "1:00 PM"])];
+            let ui = FakeUi::new(downloads.path(), rows).with_save(0, saved, 1024);
+            let report = capture_room(
+                &ui,
+                &mut FileRing::load(state.path()),
+                &files_config(downloads.path()),
+                "Orchard",
+                "orchard",
+                sync.path(),
+                today(),
+                &MessageIndex::default(),
+                &|| false,
+                None,
+            );
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            (report.captured, ui.calls())
+        };
+        for (expiry, saved) in [
+            ("Expiry : ~6/3/2027", name),
+            ("Expiry : ~6/4/2027", "orchard (1).pdf"),
+        ] {
+            let (captured, calls) = pass(expiry, saved);
+            assert_eq!(calls, ["scroll", "list", "save:0"]);
+            assert_eq!(captured, 1);
+            assert_eq!(pass(expiry, saved).1, ["scroll", "list"]);
+        }
+        assert_eq!(pass("Expiry : ~6/3/2027", name).1, ["scroll", "list"]);
+        let dates: Vec<_> = manifest_lines(sync.path())
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Captured>(line)
+                    .unwrap()
+                    .expiry
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(dates, ["2027-06-03", "2027-06-04"]);
+
+        // An upgrade with only the date-free key cannot prove a different expiry.
+        let mut legacy = FileRing {
+            seeded: true,
+            ..FileRing::default()
+        };
+        legacy.record(
+            "Orchard",
+            &file_key("Orchard", None, Some("1:00 PM"), name, "1.0KB"),
+        );
+        legacy.save(state.path()).unwrap();
+        let before = fs::read(state.path().join("files.json")).unwrap();
+        assert_eq!(
+            pass("Expiry : ~6/4/2027", "orchard (2).pdf").1,
+            ["scroll", "list"]
+        );
+        assert_eq!(fs::read(state.path().join("files.json")).unwrap(), before);
+        assert_eq!(manifest_lines(sync.path()).len(), 2);
+    }
+
+    #[test]
+    fn different_expiry_preserves_an_earlier_pending_press_and_its_alias() {
+        let name = "orchard.pdf";
+        let key = file_key("", None, Some("1:00 PM"), name, "1.0KB");
+        let mut ring = FileRing::default();
+        ring.add_pending("", pending_entry(&key, name, 1024, &now_local_string()));
+        let first_alias = ring.pending_aliases[&key].clone();
+        let rows = parse_rows(&[
+            row(
+                0,
+                true,
+                &[name, "Expiry : ~6/4/2027", "Size: 1.0KB", "1:00 PM"],
+            ),
+            row(
+                1,
+                true,
+                &[name, "Expiry : ~6/3/2027", "Size: 1.0KB", "1:01 PM"],
+            ),
+        ]);
+        let pass = ring.match_pass("", rows.clone());
+        assert!(!pass[0].3 && pass[1].3);
+        assert_ne!(pass[0].1, key);
+        let mut added = pending_entry(&pass[0].1, name, 1024, &now_local_string());
+        added.expiry = Some("2027-06-04".into());
+        ring.pending_aliases
+            .insert(added.key.clone(), pass[0].2.clone().unwrap());
+        ring.add_pending("", added);
+        assert_eq!(ring.pending_for("").len(), 2);
+        assert_eq!(ring.pending_aliases[&key], first_alias);
+        assert!(ring.match_pass("", rows).iter().all(|row| row.3));
+    }
+
+    #[test]
     fn legacy_only_match_leaves_the_identical_stable_file_available() {
         let downloads = TempDir::new().unwrap();
         let sync = TempDir::new().unwrap();
@@ -6742,7 +6860,14 @@ pub(crate) mod tests {
         // stores Korean filenames.
         ring.add_pending("방", pending_entry("k1", "보고서.hwp", 1024, &now));
         let nfd_name: String = "보고서.hwp".nfd().collect();
-        fs::write(downloads.path().join(&nfd_name), vec![b'x'; 1024]).unwrap();
+        let file = downloads.path().join(nfd_name);
+        fs::write(&file, vec![b'x'; 1024]).unwrap();
+        // Keep the fixture after the press even on a coarse filesystem clock.
+        let press = SystemTime::try_from(state::parse_rfc3339(&now).unwrap()).unwrap();
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(press + Duration::from_secs(1))
+            .unwrap();
 
         let report = reconcile_pending(&mut ring, downloads.path(), sync.path(), today());
 
