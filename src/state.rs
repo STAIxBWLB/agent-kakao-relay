@@ -247,6 +247,12 @@ impl Drop for StateLock {
     }
 }
 
+/// A rename and its recovery replace the same files as a collection.
+pub(crate) fn collection_lock(state_dir: &Path) -> Result<StateLock, String> {
+    try_state_lock(state_dir, "collection.lock", "collection")?
+        .ok_or_else(|| "another collector or room rename is using this state folder. Wait for it to finish or stop the extra relay, then retry.".to_owned())
+}
+
 /// The lock file is stable and intentionally never removed: unlinking it
 /// could let two processes lock different inodes at the same path.
 pub(crate) fn try_state_lock(
@@ -254,8 +260,11 @@ pub(crate) fn try_state_lock(
     filename: &str,
     label: &str,
 ) -> Result<Option<StateLock>, String> {
+    let lock_error = |cause: String| {
+        format!("{cause}. Check state folder permissions and make sure {filename} is a writable regular file before retrying.")
+    };
     crate::atomic_file::create_private_dir_all(state_dir)
-        .map_err(|error| format!("cannot create state dir: {error}"))?;
+        .map_err(|error| lock_error(format!("cannot create state dir: {error}")))?;
     let path = state_dir.join(filename);
     let fd = rustix::fs::open(
         &path,
@@ -266,19 +275,19 @@ pub(crate) fn try_state_lock(
             | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
     )
-    .map_err(|error| format!("cannot open {label} lock: {error}"))?;
+    .map_err(|error| lock_error(format!("cannot open {label} lock: {error}")))?;
     let file = fs::File::from(fd);
     if !file
         .metadata()
-        .map_err(|error| format!("cannot inspect {label} lock: {error}"))?
+        .map_err(|error| lock_error(format!("cannot inspect {label} lock: {error}")))?
         .is_file()
     {
-        return Err(format!("{label} lock is not a regular file"));
+        return Err(lock_error(format!("{label} lock is not a regular file")));
     }
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(StateLock(file))),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(format!("cannot lock {label}: {error}")),
+        Err(error) => Err(lock_error(format!("cannot lock {label}: {error}"))),
     }
 }
 
@@ -691,8 +700,10 @@ pub struct RuntimeInfo {
     pub last_error: Option<String>,
     #[serde(serialize_with = "serialize_tail")]
     pub errors: VecDeque<String>,
-    /// The collection block last logged: retries in the
-    /// same state stay out of the log until a cycle runs unblocked.
+    /// State access can block collection independently of sending.
+    #[serde(skip)]
+    pub collection_error: Option<String>,
+    /// A driver, rename or configuration block also stops the send queue.
     #[serde(skip)]
     pub block_logged: Option<String>,
     /// The block a config that would not load replaced: back in force once

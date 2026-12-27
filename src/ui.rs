@@ -250,7 +250,7 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
             "ready": runtime.kakao_ready,
             "detail": runtime.kakao_detail,
             "driver": runtime.kakao_driver,
-            "block": runtime.block_logged,
+            "block": runtime.block_logged.as_ref().or(runtime.collection_error.as_ref()),
         },
         "started_at": runtime.started_at,
         "last_cycle_started": runtime.last_cycle_started,
@@ -2583,6 +2583,47 @@ chats:
             validation_error_code(&format!("{scan} no reply")),
             "scan_failed"
         );
+    }
+
+    #[tokio::test]
+    async fn collection_contention_is_visible_and_refuses_rename_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = persistence_state(tmp.path());
+        let dir = &app.state_dir;
+        let config = app.config.read().unwrap().clone();
+        let mut file = crate::rooms::rooms_file(vec![], 0, 1);
+        upsert_room(&mut file, &config, "Existing");
+        let (next, slug) = prepare_rename(&config, &mut file, "Existing", "Next").unwrap();
+        let original = std::fs::read_to_string(&app.config_path).unwrap();
+        let held = state::collection_lock(dir).unwrap();
+        let rename = || {
+            crate::room_rename::commit(
+                dir,
+                &app.config_path,
+                &next,
+                &file,
+                original.clone(),
+                ("Existing", "Next"),
+                &slug,
+            )
+        };
+        assert!(rename().unwrap_err().contains("another collector"));
+        assert!(!crate::room_rename::pending(dir));
+        assert!(!dir.join("dedupe.json").exists());
+        assert_eq!(std::fs::read_to_string(&app.config_path).unwrap(), original);
+
+        let client = KakaoClient::new(tmp.path().join("unused-driver"));
+        let run = || crate::poller::run_manual_cycle(&config, &[], &client, dir, &app.runtime);
+        assert!(run().collection_blocked);
+        let Json(status) = api_status(State(app.clone())).await;
+        let reason = status["kakao"]["block"].as_str().unwrap();
+        assert!(reason.contains("stop the extra relay"));
+        assert!(status["last_error"].as_str().unwrap().contains(reason));
+        drop(held);
+        assert!(!run().collection_blocked);
+        let Json(status) = api_status(State(app.clone())).await;
+        assert!(status["kakao"]["block"].is_null());
+        rename().unwrap();
     }
 
     #[test]

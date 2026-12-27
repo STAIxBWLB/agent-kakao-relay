@@ -144,11 +144,11 @@ fn unreadable_dedupe_keeps_prior_marks_after_read_access_returns() {
     let blocked = cycle(&mut runtime);
     fs::set_permissions(&dedupe, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(blocked.collection_blocked && blocked.new_messages == 0);
-    assert!(runtime
-        .last_error
-        .as_deref()
+    let error = runtime.last_error.as_deref().unwrap();
+    assert!(error.contains("dedupe.json") && error.contains("restore read access"));
+    assert!(fs::read_to_string(rig.state_dir.join("relay.log"))
         .unwrap()
-        .contains("dedupe.json"));
+        .contains("restore read access"));
     assert!(!rig.driver.with_extension("args").exists());
     assert!(envelope_files(&rig.sync_root).is_empty());
     assert_eq!(fs::read(&dedupe).unwrap(), original);
@@ -195,11 +195,8 @@ fn collectors_sharing_state_refuse_overlap_across_processes() {
         let mut runtime = RuntimeInfo::default();
         let blocked = poll_once(&r.config, &r.client, &root.join("state"), &mut runtime);
         assert!(blocked.collection_blocked);
-        assert!(runtime
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("another collector"));
+        let error = runtime.last_error.as_deref().unwrap();
+        assert!(error.contains("another collector") && error.contains("stop the extra relay"));
         assert!(!r.driver.with_extension("args").exists());
         return;
     }

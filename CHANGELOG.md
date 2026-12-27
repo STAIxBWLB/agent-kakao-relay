@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Only one collector can use a state folder at a time, even on different UI ports. A read error on `dedupe.json` stops collection for that cycle. If the contents are damaged, the relay keeps the original under a new name and logs that name before rebuilding the file.
-- When the send queue is busy, the relay logs the reason once until it can acquire the queue lock again.
+- Room renames and rename recovery use the same lock as collection. If another relay holds the lock, wait for it to finish before retrying.
+- Collection state errors leave the send queue on its own schedule. When the queue is busy, the relay logs the reason once until it can acquire the queue lock again.
 - Only one repair can run per store. A second repair stops immediately, even if the messages path ends in `..`. Repairs recheck the copies they keep. If you saved an older `--plan` command, repeat the dry run and use the new command it prints.
 - When nothing needs to move, repairs create no quarantine folder or report. If a quarantine path would exceed the system limit, the repair stops before writing and names the longest target. Choose a shorter `--quarantine` folder and run the preview again.
 - Start fresh profiles with no rooms, downloads or sends. Setup leaves config creation to the daemon. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.

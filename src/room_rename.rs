@@ -123,6 +123,11 @@ pub fn recover_rename(dir: &Path, config_path: &Path) -> Result<(), String> {
     if !pending(dir) {
         return Ok(());
     }
+    let _lock = state::collection_lock(dir)?;
+    // Another relay could have finished recovery before we took the lock.
+    if !pending(dir) {
+        return Ok(());
+    }
     let journal = Journal::read(dir)?;
     if journal.original_config.is_none() {
         state::log_line(dir, "Recovering a legacy room rename. The journal replaces config.yaml without checking for edits.");
@@ -139,6 +144,7 @@ pub(crate) fn commit(
     (old, new): (&str, &str),
     slug: &str,
 ) -> Result<(), String> {
+    let _lock = state::collection_lock(dir)?;
     if pending(dir) {
         return Err("Restart the relay to complete the previous rename".into());
     }
@@ -193,6 +199,16 @@ mod tests {
         });
         fs::write(dir.join(JOURNAL), legacy.to_string()).unwrap();
         fs::write(&path, "# pre-upgrade configuration").unwrap();
+        let held = state::collection_lock(dir).unwrap();
+        assert!(recover_rename(dir, &path)
+            .unwrap_err()
+            .contains("another collector"));
+        assert!(pending(dir));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# pre-upgrade configuration"
+        );
+        drop(held);
         recover_rename(dir, &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), installed);
         assert!(fs::read_to_string(dir.join("relay.log"))

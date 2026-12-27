@@ -66,7 +66,7 @@ fn try_queue_lock(state_dir: &Path) -> Result<Option<state::StateLock>, String> 
     } else if busy.insert(state_dir.to_owned()) {
         state::log_line(
             state_dir,
-            "send queue is already processing in another pass",
+            "send queue is already processing in another pass or relay. Leave pending requests in place and wait for the next pass.",
         );
     }
     Ok(lock)
@@ -2311,6 +2311,8 @@ esac
         pass(&two);
         pass(&one);
         assert_eq!((lines(&one), lines(&two)), (1, 1));
+        let log = fs::read_to_string(one.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("pending requests") && log.contains("next pass"));
         drop(held);
         pass(&one);
         let _again = try_queue_lock(&one.state_dir).unwrap().unwrap();

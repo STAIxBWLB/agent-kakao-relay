@@ -137,15 +137,18 @@ impl DedupeStore {
         use std::io::Read;
 
         let path = state_dir.join("dedupe.json");
+        let read_error = |action: &str, err: std::io::Error| {
+            format!("cannot {action} dedupe.json: {err}. Check that it is a regular file and restore read access, then retry collection from the saved marks.")
+        };
         let mut input = match crate::atomic_file::open_regular(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(format!("cannot open dedupe.json: {err}")),
+            Err(err) => return Err(read_error("open", err)),
         };
         let mut raw = Vec::new();
         input
             .read_to_end(&mut raw)
-            .map_err(|err| format!("cannot read dedupe.json: {err}"))?;
+            .map_err(|err| read_error("read", err))?;
         let Ok(file) = serde_json::from_slice::<DedupeFile>(&raw) else {
             // Only a complete read can diagnose corruption. Preserve the
             // original without replacing an earlier backup, even on retry.
@@ -163,7 +166,7 @@ impl DedupeStore {
                 ) {
                     Ok(()) => break name,
                     Err(rustix::io::Errno::EXIST) => n += 1,
-                    Err(err) => return Err(format!("cannot preserve corrupt dedupe.json: {err}")),
+                    Err(err) => return Err(format!("cannot preserve corrupt dedupe.json: {err}. Check write access and free space in the state folder, then retry collection.")),
                 }
             };
             state::log_line(
@@ -385,15 +388,16 @@ pub fn select_rooms<'a>(
         .collect())
 }
 
-fn collection_lock(state_dir: &Path) -> Result<state::StateLock, String> {
-    state::try_state_lock(state_dir, "collection.lock", "collection")?
-        .ok_or_else(|| "another collector is using this state folder".to_owned())
-}
-
 fn state_blocked(state_dir: &Path, runtime: &mut RuntimeInfo, reason: &str) -> CycleReport {
     runtime.cycle_in_progress = false;
     runtime.last_cycle_finished = Some(state::now_kst_string());
-    note_block(state_dir, runtime, reason);
+    // A state failure ends this attempt, without changing an existing
+    // driver or config block that also controls the send queue.
+    if runtime.cycle_kind == Some("manual") || runtime.collection_error.as_deref() != Some(reason) {
+        state::log_line(state_dir, &format!("collection blocked: {reason}"));
+        runtime.push_error(reason.to_owned());
+        runtime.collection_error = Some(reason.to_owned());
+    }
     CycleReport {
         collection_blocked: true,
         ..CycleReport::default()
@@ -406,7 +410,7 @@ pub fn poll_once(
     state_dir: &Path,
     runtime: &mut RuntimeInfo,
 ) -> CycleReport {
-    let _collector = match collection_lock(state_dir) {
+    let _collector = match state::collection_lock(state_dir) {
         Ok(lock) => lock,
         Err(reason) => return state_blocked(state_dir, runtime, &reason),
     };
@@ -484,6 +488,7 @@ fn poll_once_with_guard(
     let mut report = CycleReport::default();
     if rooms.is_empty() {
         runtime.kakao_ready = None;
+        runtime.collection_error = None;
         runtime.kakao_detail = Some("No managed rooms; KakaoTalk was not checked".into());
         runtime.last_cycle_finished = Some(state::now_kst_string());
         note_unblocked(state_dir, runtime);
@@ -496,6 +501,7 @@ fn poll_once_with_guard(
         Ok(store) => store,
         Err(reason) => return state_blocked(state_dir, runtime, &reason),
     };
+    runtime.collection_error = None;
     let files_enabled = config.files.enabled && rooms.iter().any(|c| c.enabled && c.files_allowed);
     let files_requested = files_enabled && config.files_download_dir().is_some() && !ui_disabled();
     let mut files_on = files_requested;
@@ -1807,8 +1813,8 @@ fn log_kmsg_note_once(config: &Config, logged: &mut bool, state_dir: &Path) {
 
 /// Whether the send queue runs on this loop pass: `send.enabled`, a
 /// heartbeat interval since the last attempt, no cycle in this pass, not
-/// paused, and no collection block logged (requests stay pending while
-/// KakaoTalk is blocked).
+/// paused, and no driver, config or rename block. A collection state
+/// failure alone does not disable the send queue.
 fn send_queue_due(
     config: &Config,
     runtime: &RuntimeInfo,
@@ -1831,7 +1837,8 @@ fn claim_line_due(
     last_logged: &mut Option<chrono::NaiveDate>,
     today: chrono::NaiveDate,
 ) -> bool {
-    let due = runtime.block_logged.is_none() || *last_logged != Some(today);
+    let due = (runtime.block_logged.is_none() && runtime.collection_error.is_none())
+        || *last_logged != Some(today);
     if due {
         *last_logged = Some(today);
     }
@@ -2223,17 +2230,21 @@ fn run_cycle(
 ) -> CycleReport {
     // Keep the store exclusive through publication of the cycle record.
     // A competing process must not publish a blocked record over ours.
-    let collector = match collection_lock(state_dir) {
+    let manual = matches!(cycle, Cycle::Manual(_));
+    let kind = if manual { "manual" } else { "scheduled" };
+    let collector = match state::collection_lock(state_dir) {
         Ok(lock) => lock,
-        Err(reason) => return state_blocked(state_dir, &mut runtime.write().unwrap(), &reason),
+        Err(reason) => {
+            let mut rt = runtime.write().unwrap();
+            rt.cycle_kind = Some(kind);
+            return state_blocked(state_dir, &mut rt, &reason);
+        }
     };
     // Held for the whole cycle, including the trailing process_queue below,
     // so no UI-driven scan/add/send-test can interleave with a running cycle.
     let _workflow = crate::kakao::WORKFLOW
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let manual = matches!(cycle, Cycle::Manual(_));
-    let kind = if manual { "manual" } else { "scheduled" };
     mark_cycle_started(config, runtime, kind);
     runtime.write().unwrap().room_counts.clear();
     let managed = config.managed_chats();
@@ -4787,8 +4798,38 @@ esac
         );
     }
 
-    /// The send queue does not run while a collection block is
-    /// logged (requests stay pending), and runs again once a cycle ends it.
+    #[test]
+    fn manual_state_failures_neither_set_nor_clear_the_send_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = Config {
+            send: crate::config::SendConfig { enabled: true },
+            ..Default::default()
+        };
+        let mut runtime = RuntimeInfo {
+            cycle_kind: Some("manual"),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(state_blocked(dir, &mut runtime, "read failure").collection_blocked);
+            assert!(send_queue_due(&config, &runtime, false, false, None));
+        }
+        assert_eq!(log_count(dir, "collection blocked: read failure"), 2);
+        runtime.cycle_kind = Some("scheduled");
+        for _ in 0..2 {
+            state_blocked(dir, &mut runtime, "backup failure");
+        }
+        assert_eq!(log_count(dir, "collection blocked: backup failure"), 1);
+        note_block(dir, &mut runtime, "missing main KakaoTalk window");
+        state_blocked(dir, &mut runtime, "lock failure");
+        assert_eq!(
+            runtime.block_logged.as_deref(),
+            Some("missing main KakaoTalk window")
+        );
+        assert!(!send_queue_due(&config, &runtime, false, false, None));
+    }
+
+    /// A driver block keeps requests pending until a cycle ends it.
     #[test]
     fn the_send_queue_waits_while_a_block_is_logged() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6681,9 +6722,9 @@ esac
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let failed = DedupeStore::load(dir);
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(failed
-            .unwrap_err()
-            .contains("cannot preserve corrupt dedupe.json"));
+        let error = failed.unwrap_err();
+        assert!(error.contains("cannot preserve corrupt dedupe.json"));
+        assert!(error.contains("write access") && error.contains("free space"));
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
     }
 
