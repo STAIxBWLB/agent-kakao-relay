@@ -387,6 +387,12 @@ fn kakao_step(why: &str) -> Option<Step> {
         say("Unlock KakaoTalk on this Mac")
     } else if holds(&["login form"]) {
         say("Log in to KakaoTalk on this Mac")
+    } else if holds(&["Cannot read the KakaoTalk tab"]) {
+        say("Check the driver and its Accessibility permission, then retry")
+    } else if holds(&["Unrecognized tab reply"]) {
+        say("Check the driver version and update the relay and driver together")
+    } else if holds(&["Select Chats in KakaoTalk"]) {
+        say("Select Chats in KakaoTalk and retry")
     } else if holds(&["main KakaoTalk window", "not on the Chats tab"]) {
         say(OPEN_CHAT_LIST)
     } else {

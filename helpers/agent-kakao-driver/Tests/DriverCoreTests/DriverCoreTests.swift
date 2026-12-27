@@ -1,4 +1,5 @@
 // Invented titles only.
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -148,19 +149,184 @@ func refused(_ decision: InputDecision) -> Bool {
     }
 }
 
-@Test func setupInfoOnlyAcceptsExactChatsLabels() {
-    for (running, labels, code, language) in [
-        (false, nil, "not_running", "unknown"),
-        (true, nil, "no_main_window", "unknown"),
-        (true, [], "chats_label_not_found", "unknown"),
-        (true, ["Friends", "Garden Club", "Chats (1)", "chats", "채팅방"], "chats_label_not_found", "unknown"),
-        (true, ["Garden Club", "Chats"], "ready", "en"),
-        (true, ["채팅"], "ready", "ko"),
-    ] as [(Bool, [String]?, String, String)] {
-        let info = setupInfo(running: running, mainLabels: labels)
-        #expect(info.reason.rawValue == code)
+private func reader(
+    _ read: @escaping (String, [String]) -> [String: AnyObject]?
+) -> TabReader<String> {
+    TabReader(read: read, decodeElement: { $0 as? String }) { attrs in
+        guard let origin = attrs["AXPosition"] as? CGPoint, let size = attrs["AXSize"] as? CGSize
+        else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+}
+
+@Test func tabReadsSeparateAbsenceFromFailureForEveryField() {
+    let point = CGPoint(x: 20, y: 15)
+    let size = CGSize(width: 20, height: 18)
+    let good: [String: AnyObject] = [
+        "AXRole": "AXButton" as NSString, "AXValue": "Chats" as NSString, "AXTitle": "Chats" as NSString,
+        "AXDescription": "Chats" as NSString, "AXChildren": ["child"] as NSArray, "AXWindows": ["window"] as NSArray,
+        "AXSubrole": "AXStandardWindow" as NSString, "AXPosition": point as AnyObject, "AXSize": size as AnyObject,
+    ]
+    for key in good.keys {
+        func check(_ reply: [String: AnyObject]?, _ expected: TabAttribute<Bool>) {
+            let source = reader { _, _ in reply }
+            func state<T: Equatable>(_ field: TabAttribute<T>, _ value: T) -> TabAttribute<Bool> {
+                switch field {
+                case .present(let found): return .present(found == value)
+                case .absent: return .absent
+                case .failed: return .failed
+                }
+            }
+            let result: TabAttribute<Bool>
+            switch key {
+            case "AXPosition", "AXSize":
+                result = state(source.bounds("node"), CGRect(origin: point, size: size))
+            case "AXChildren", "AXWindows":
+                result = state(source.elements("node", key), key == "AXChildren" ? ["child"] : ["window"])
+            default:
+                result = state(source.attribute("node", key, as: String.self), good[key] as! String)
+            }
+            #expect(result == expected, "Attribute \(key)")
+        }
+        check(good, .present(true))
+        check(good.filter { $0.key != key }, .absent)
+        var changed = good
+        changed[key] = kCFNull
+        check(changed, .absent)
+        changed[key] = NSNumber(value: 4)
+        check(changed, .failed)
+        check(nil, .failed)
+    }
+}
+
+@Test func legacyTabsUseOnlyExactStaticText() {
+    for (labels, tab, language) in [
+        ([], ChatTab.unknown, "unknown"),
+        (["Friends", "Garden Club", "Chats (1)", "chats", "채팅방"], .other, "unknown"),
+        (["더보기"], .other, "unknown"),
+        (["친구"], .other, "unknown"),
+        (["More"], .other, "unknown"),
+        (["43", "999+"], .unknown, "unknown"),
+        (["Garden Club", "Chats"], .chats, "en"),
+        (["채팅"], .chats, "ko"),
+    ] as [([String], ChatTab, String)] {
+        let elements = labels.map { TabChild(role: .present("AXStaticText"), label: .present($0)) }
+        let info = chatTab(children: elements, firstListRole: .absent)
+        #expect(info.tab == tab)
         #expect(info.language == language)
     }
+}
+
+@Test func regularListRequiresOneUnambiguousMarkerAndATable() {
+    let regular = TabChild(
+        role: .present("AXButton"), description: .present("Chats"),
+        frame: .present(CGRect(x: 20, y: 40, width: 48, height: 24)))
+    let open = TabChild(
+        role: .present("AXButton"), description: .present("OpenChat"),
+        frame: .present(CGRect(x: 91, y: 40, width: 74, height: 24)))
+    let label = TabChild(role: .present("AXStaticText"), label: .present("Chats"))
+    func image(_ x: CGFloat, y: CGFloat = 44, side: CGFloat = 16) -> TabChild {
+        TabChild(role: .present("AXImage"), frame: .present(CGRect(x: x, y: y, width: side, height: side)))
+    }
+    func decide(_ children: [TabChild], list: TabAttribute<String> = .present("AXTable")) -> ChatTab {
+        chatTab(children: children, firstListRole: list).tab
+    }
+    let header = [regular, open]
+    let dots = [image(20, side: 7), image(91, side: 7)]
+    let good = header + dots + [image(66)]
+    #expect(decide(good) == .chats)
+    #expect(decide(header + [image(72)]) == .chats)
+    #expect(decide(header + [image(164), label]) == .openChat)
+    #expect(decide(header + [label]) == .unknown)
+    #expect(decide([open, label, image(66)]) == .unknown)
+    #expect(decide(header + dots) == .unknown)
+    #expect(decide(header + [image(66, side: 7)]) == .unknown)
+    #expect(decide(header + [image(66, y: 64)]) == .unknown)
+    #expect(decide(header + [image(80)]) == .unknown)
+    for extra in [open, regular, image(65), image(164), TabChild(role: .present("AXImage"))] {
+        #expect(decide(good + [extra]) == .unknown)
+    }
+    for role in [TabAttribute<String>.absent, .failed, .present("AXOutline"), .present("AXList")] {
+        #expect(decide(good, list: role) == .unknown)
+    }
+    var ambiguous = open
+    ambiguous.frame = .present(CGRect(x: 55, y: 40, width: 15, height: 24))
+    #expect(decide([regular, ambiguous, image(69)]) == .unknown)
+    ambiguous.frame = .present(CGRect(x: 91, y: 105, width: 74, height: 24))
+    #expect(decide([regular, ambiguous, image(66)]) == .unknown)
+    var missing = regular
+    missing.frame = .absent
+    #expect(decide([missing, open, image(66)]) == .unknown)
+    var unread = open
+    unread.description = .failed
+    #expect(decide([label, unread]) == .unknown)
+    #expect(decide([label, TabChild(role: .failed)]) == .unknown)
+    // Without an OpenChat header the exact static label still decides.
+    #expect(decide([label, regular], list: .failed) == .chats)
+}
+
+@Test func setupAndTabUseTheSameDirectChildrenAfterMovingAndResizing() {
+    func inspect(
+        korean: Bool = false, moved: Bool = false, open: Bool = false,
+        failure: String? = nil, firstList: String = "AXTable"
+    ) -> (TabInspection, String?) {
+        let x: CGFloat = moved ? -415 : 37
+        let y: CGFloat = moved ? 530 : 24
+        let width: CGFloat = moved ? 88 : 47
+        let roles = [
+            "regular": "AXButton", "open": "AXButton", "marker": "AXImage", "old": "AXStaticText",
+            "area": "AXScrollArea", "second": "AXScrollArea", "list": firstList, "later": "AXTable",
+        ]
+        let source = reader { node, keys in
+            if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
+            switch node {
+            case "app": return ["AXWindows": ["window"] as NSArray]
+            case "window":
+                return [
+                    "AXTitle": "KakaoTalk" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+                    "AXChildren": ["regular", "open", "old", "marker", "area", "second"] as NSArray,
+                ]
+            default: break
+            }
+            if keys == ["AXRole"] { return ["AXRole": roles[node]! as NSString] }
+            if node == "old" { return ["AXValue": "Chats" as NSString] }
+            if node == "area" { return ["AXChildren": ["list"] as NSArray] }
+            if node == "second" { return ["AXChildren": ["later"] as NSArray] }
+            if keys == ["AXDescription"] {
+                let name = node == "regular" ? (korean ? "채팅" : "Chats") : (korean ? "오픈채팅" : "OpenChat")
+                return ["AXDescription": name as NSString]
+            }
+            let marker = node == "marker"
+            let left = marker ? x + width + (open ? 23 + 74 : 0) - 2 : (node == "regular" ? x : x + width + 23)
+            let size = marker ? CGSize(width: 16, height: 16) : CGSize(width: node == "regular" ? width : 74, height: 24)
+            return ["AXPosition": CGPoint(x: left, y: y) as AnyObject, "AXSize": size as AnyObject]
+        }
+        let info = source.setupWindowInfo(app: "app")
+        let direct = source.inspect(window: "window")
+        #expect(info.tab == direct.info.tab)
+        #expect(info.tabReply == (info.reason == .inspectionFailed ? nil : info.tab))
+        return (info, direct.table)
+    }
+    for korean in [false, true] {
+        for moved in [false, true] {
+            let (regular, table) = inspect(korean: korean, moved: moved)
+            #expect(regular.reason == .ready && regular.tab == .chats)
+            #expect(regular.language == (korean ? "ko" : "en"))
+            #expect(table == "list")
+            let (open, blocked) = inspect(korean: korean, moved: moved, open: true)
+            #expect(open.reason.rawValue == "open_chat" && open.tab == .openChat)
+            #expect(open.language == (korean ? "ko" : "en"))
+            #expect(blocked == nil)
+        }
+    }
+    for key in ["window.AXChildren", "open.AXRole", "regular.AXDescription", "open.AXDescription",
+                "marker.AXPosition", "regular.AXSize", "open.AXPosition", "area.AXChildren", "list.AXRole"] {
+        let (info, table) = inspect(failure: key)
+        #expect(info.tab == .unknown && info.reason == .inspectionFailed)
+        #expect(table == nil)
+    }
+    #expect(inspect(firstList: "AXOutline").0.tab == .unknown)
+    #expect(inspect(failure: "old.AXValue").0.tab == .chats)
 }
 
 @Test func setupWindowInspectionPreservesReadFailures() {
@@ -180,8 +346,9 @@ func refused(_ decision: InputDecision) -> Bool {
             "other": ["AXTitle": "Garden Club" as NSString, "AXSubrole": "AXStandardWindow" as NSString],
             "label": ["AXRole": "AXStaticText" as NSString, "AXValue": value as NSString],
             "button": ["AXRole": "AXButton" as NSString, "AXTitle": "Chats" as NSString],
+            "another": ["AXRole": "AXStaticText" as NSString],
         ]
-        return setupWindowInfo(app: "app") { node, keys in
+        return reader { node, keys in
             if keys.contains(where: { "\(node).\($0)" == failure }) { return nil }
             var attrs = nodes[node] ?? [:]
             if node == "label" { attrs["AXTitle"] = title as NSString? }
@@ -189,7 +356,7 @@ func refused(_ decision: InputDecision) -> Bool {
                 attrs[key] = override.value
             }
             return attrs.filter { keys.contains($0.key) && "\(node).\($0.key)" != absent }
-        }.reason
+        }.setupWindowInfo(app: "app").reason
     }
 
     for failure in [
@@ -199,8 +366,12 @@ func refused(_ decision: InputDecision) -> Bool {
         #expect(inspect(value: "", title: "Chats", failure: failure) == .inspectionFailed)
     }
     #expect(inspect(children: ["button", "label"], value: "Friends", failure: "button.AXRole") == .inspectionFailed)
-    #expect(inspect(children: ["button", "label"], failure: "button.AXRole") == .ready)
-    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .ready)
+    // A failed role could hide OpenChat. A second static label cannot.
+    #expect(inspect(children: ["button", "label"], failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(children: ["label", "button"], failure: "button.AXRole") == .inspectionFailed)
+    #expect(inspect(children: ["another", "label"], failure: "another.AXValue") == .ready)
+    #expect(inspect(children: ["label", "another"], failure: "another.AXValue") == .ready)
+    #expect(inspect(failure: "label.AXTitle") == .ready)
     #expect(inspect(windows: ["other", "window"], failure: "other.AXTitle") == .ready)
     #expect(inspect(windows: ["other", "window"], children: [], failure: "other.AXTitle") == .inspectionFailed)
 
@@ -221,6 +392,8 @@ func refused(_ decision: InputDecision) -> Bool {
     #expect(inspect(override: ("window.AXChildren", NSNull())) == .chatsLabelNotFound)
     #expect(inspect(title: "Chats", override: ("label.AXValue", NSNumber(value: 1))) == .inspectionFailed)
     #expect(inspect(override: ("window.AXChildren", "wrong" as NSString)) == .inspectionFailed)
+    #expect(inspect(override: ("window.AXChildren", ["label", NSNull()] as NSArray)) == .inspectionFailed)
+    #expect(inspect(override: ("app.AXWindows", [NSNumber(value: 1)] as NSArray)) == .inspectionFailed)
     #expect(validatedProbeAttributes(["AXTitle": NSNull()]) == nil)
 
     #expect(inspect(windows: []) == .noMainWindow)
@@ -230,6 +403,18 @@ func refused(_ decision: InputDecision) -> Bool {
     #expect(inspect(value: "Friends", title: "Chats") == .chatsLabelNotFound)
     #expect(inspect(value: "", title: "채팅") == .ready)
     #expect(inspect() == .ready)
+}
+
+@Test func tabReplyDistinguishesReadFailureFromAnUnknownLayout() {
+    let failed = reader { _, _ in nil }
+    let missing = reader { _, _ in ["AXWindows": [] as NSArray] }
+    #expect(failed.setupWindowInfo(app: "app").tabReply == nil)
+    #expect(missing.setupWindowInfo(app: "app").tabReply == nil)
+    let unknown = chatTab(children: [], firstListRole: .absent)
+    #expect(unknown.tabReply == .unknown)
+    let header = TabChild(role: .present("AXButton"), description: .present("OpenChat"))
+    #expect(chatTab(children: [header], firstListRole: .absent).tabReply == .unknown)
+    #expect(chatTab(children: [TabChild(role: .failed)], firstListRole: .absent).tabReply == nil)
 }
 
 @Test func setupRetriesUntilReadyOrReportsTheLastObservation() {
@@ -261,8 +446,11 @@ func refused(_ decision: InputDecision) -> Bool {
         let decision = guardedInput(input, ready { $0.onChatsTab = false }, title: title)
         #expect(decision == .refuse("main window is not on the Chats tab"))
     }
-    #expect(onChatsTab(["Chats", "Garden Club"]) && onChatsTab(["채팅"]))
-    #expect(!onChatsTab(["Friends", "친구"]) && !onChatsTab([]))
+    let late = ready {
+        $0.onChatsTab = false
+        $0.titledWindowPresent = true
+    }
+    #expect(refused(guardedInput(.select, late, title: title)))
 }
 
 @Test func refusesWrongFocus() {

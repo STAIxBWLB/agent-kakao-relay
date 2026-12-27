@@ -353,6 +353,7 @@ pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path, co
         SystemTime::now,
         || {
             crate::kakao_window::ensure_chats_tab(
+                client,
                 &crate::kakao_window::OsaScript,
                 !crate::files::any_awaiting(state_dir),
             )

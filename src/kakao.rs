@@ -39,6 +39,7 @@ const DRIVER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// `status` waits up to 5 s for a launched KakaoTalk, 8 s for its chat UI
 /// (3 s when it was already running), and caps a snapshot walk at 10 s.
 const DRIVER_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+const DRIVER_TAB_TIMEOUT: Duration = Duration::from_secs(10);
 /// `send`'s worst case, about 85 s: closing a
 /// window already titled like the room and waiting for the main window
 /// (about 5 s), `open` (up to two whole-list passes of 15-30 s each plus its
@@ -448,6 +449,27 @@ pub struct DriverStatus {
     /// False on the normal chat UI, else null: no lock screen detector yet.
     pub locked: Option<bool>,
     pub snapshot: Option<String>,
+}
+
+/// The driver's bounded, structured report of the selected main-window tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DriverTab {
+    Chats,
+    OpenChat,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabReadError {
+    Failed,
+    InvalidReply,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriverTabReply<'a> {
+    tab: &'a str,
 }
 
 /// Old or malformed replies cannot release the queue. Never fall back to
@@ -1069,6 +1091,24 @@ impl KakaoClient {
 
     pub fn driver(&self) -> &Path {
         &self.driver
+    }
+
+    /// Only a successful inspection can report a tab. Never propagate
+    /// driver output, including the labels returned by older drivers.
+    pub(crate) fn tab(&self) -> Result<DriverTab, TabReadError> {
+        let raw = crate::files::run_driver(&self.driver, &["tab"], DRIVER_TAB_TIMEOUT)
+            .map_err(|_| TabReadError::Failed)?;
+        // Serde also decodes structs from positional arrays.
+        if !raw.starts_with('{') {
+            return Err(TabReadError::InvalidReply);
+        }
+        match serde_json::from_str::<DriverTabReply>(&raw).map(|reply| reply.tab) {
+            Ok("chats") => Ok(DriverTab::Chats),
+            Ok("open_chat") => Ok(DriverTab::OpenChat),
+            Ok("other") => Ok(DriverTab::Other),
+            Ok("unknown") => Ok(DriverTab::Unknown),
+            _ => Err(TabReadError::InvalidReply),
+        }
     }
 
     /// One `agent-kakao-driver chats` pass over the main window's chat list,
@@ -2081,6 +2121,37 @@ esac
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_reads_only_the_four_structured_driver_states() {
+        let temp = tempfile::tempdir().unwrap();
+        let driver = write_script(
+            &temp.path().join("agent-kakao-driver"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\ncat \"$0.reply\"\n",
+        );
+        let client = KakaoClient::new(driver.clone());
+        let invalid = Err(TabReadError::InvalidReply);
+        let replies = [
+            (r#"{"tab":"chats"}"#, Ok(DriverTab::Chats)),
+            (r#"{"tab":"open_chat"}"#, Ok(DriverTab::OpenChat)),
+            (r#"{"tab":"other"}"#, Ok(DriverTab::Other)),
+            (r#"{"tab":"unknown"}"#, Ok(DriverTab::Unknown)),
+            (r#"{"tab":"chats","labels":["private"]}"#, invalid),
+            (r#"{"labels":["Chats"]}"#, invalid),
+            (r#"{"tab":{"chats":null}}"#, invalid),
+            (r#"["chats"]"#, invalid),
+            (r#"{"tab":"friends"}"#, invalid),
+            ("{}", invalid),
+        ];
+        for (reply, expected) in replies {
+            std::fs::write(driver.with_extension("reply"), reply).unwrap();
+            assert_eq!(client.tab(), expected);
+        }
+        std::fs::remove_file(driver.with_extension("reply")).unwrap();
+        assert_eq!(client.tab(), Err(TabReadError::Failed));
+        assert_eq!(recorded_args(&driver), vec!["tab"; replies.len() + 1]);
     }
 
     /// `expand` passes the read's row, limit and rows fingerprint and

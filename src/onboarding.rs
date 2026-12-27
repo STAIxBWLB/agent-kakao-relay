@@ -334,6 +334,18 @@ fn setup_environment(l: Language) -> Result<(), &'static str> {
                 "채팅 표시를 찾지 못했습니다. 채팅 탭을 여세요. 이미 열려 있다면 이 카카오톡 버전은 아직 지원되지 않을 수 있습니다.",
             ))
         }
+        Some("open_chat") => {
+            return Err(l.t(
+                "OpenChat is selected. Select Chats in KakaoTalk and retry setup.",
+                "오픈채팅이 선택되어 있습니다. 카카오톡에서 채팅을 선택한 뒤 설정을 다시 시도하세요.",
+            ))
+        }
+        Some("unknown_tab") => {
+            return Err(l.t(
+                "Cannot identify the regular chat list. Select Chats in KakaoTalk. This version may not be supported yet.",
+                "일반 채팅 목록을 확인할 수 없습니다. 카카오톡에서 채팅을 선택하세요. 이 버전은 아직 지원되지 않을 수 있습니다.",
+            ))
+        }
         Some("inspection_failed") => return Err(failed),
         Some("ready") => {}
         _ => return Err(unknown),

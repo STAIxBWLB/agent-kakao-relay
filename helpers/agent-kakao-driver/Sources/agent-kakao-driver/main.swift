@@ -16,7 +16,7 @@
 //   agent-kakao-driver scroll-bottom <window title>
 //   agent-kakao-driver close <window title>
 //   agent-kakao-driver close-strays
-//   agent-kakao-driver tab [window title]
+//   agent-kakao-driver tab   -> {"tab":"chats"|"open_chat"|"other"|"unknown"}
 //   agent-kakao-driver press-chats [window title]
 //   agent-kakao-driver open <window title> [--kind direct|group]
 //   agent-kakao-driver read <window title> --limit N [--keep-window] [--pin-photos]
@@ -1067,10 +1067,12 @@ func commandCloseStrays() {
     emit(["closed": closed, "search_cleared": true])
 }
 
-/// The main window's own static texts — the labels the Chats-tab guard reads.
-func commandTab(_ args: Args) {
-    let window = requireWindow(args.title(default: "KakaoTalk"), in: kakaoElement())
-    emit(["labels": mainLabels(window)])
+/// A passive check. Never return window titles, labels or raw errors.
+func commandTab() {
+    guard AXIsProcessTrusted(), let running = runningKakao() else { fail("inspection_failed") }
+    let app = appElement(running, timeout: nativeMessagingTimeout)
+    guard let tab = tabReader.setupWindowInfo(app: app).tabReply else { fail("inspection_failed") }
+    emit(["tab": tab.rawValue])
 }
 
 func commandPressChats(_ args: Args) {
@@ -1168,12 +1170,22 @@ func rowKindOf(_ row: AXUIElement) -> RowKind? {
     return rowKind(labels)
 }
 
-/// The main window's own static texts: the labels `tab` prints and the
-/// Chats-tab check reads.
-func mainLabels(_ window: AXUIElement) -> [String] {
-    children(window)
-        .filter { role($0) == "AXStaticText" }
-        .compactMap { text($0, "AXValue") ?? text($0, "AXTitle") }
+let tabReader = TabReader<AXUIElement>(read: strictAttrs, decodeElement: { axElement($0) }) { attrs in
+    guard let box = frame(attrs) else { return nil }
+    return CGRect(x: box.x, y: box.y, width: box.w, height: box.h)
+}
+
+/// On the two-button layout use the table whose role was checked. On the
+/// old layout retain the existing table lookup after checking the label.
+func regularList(in main: AXUIElement, scanMs: Int? = nil) -> AXUIElement? {
+    let result = tabReader.inspect(window: main)
+    guard result.info.tab == .chats else {
+        let reason = result.info.tab == .openChat
+            ? "OpenChat is selected. Select Chats in KakaoTalk."
+            : "Cannot confirm the regular Chats list. Select Chats in KakaoTalk and check the app version."
+        fail("[REFUSED] " + reason + (scanMs.map { " (scan \($0) ms)" } ?? ""))
+    }
+    return result.table ?? firstTable(in: main)
 }
 
 func tableRows(_ table: AXUIElement) -> [AXUIElement] {
@@ -1303,6 +1315,7 @@ func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
         requireFrontmost(running)
     }
     let (running, app, main) = ensureMainWindow()
+    _ = regularList(in: main)
     AXUIElementPerformAction(main, "AXRaise" as CFString)
     // Launched by `ensureMainWindow`: this is the first activation call.
     let start = activated ?? DispatchTime.now().uptimeNanoseconds
@@ -1317,10 +1330,7 @@ func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
         dismissed = true
     }
     // On another tab a 1:1 title can match a friend row.
-    guard onChatsTab(mainLabels(main)) else {
-        fail("[REFUSED] main window is not on the Chats tab")
-    }
-    guard var table = firstTable(in: main) else {
+    guard var table = regularList(in: main) else {
         // After a search was dismissed, UI input has happened: final.
         fail(
             (dismissed ? "[REFUSED]" : "[WINDOW_NOT_READY]")
@@ -1339,10 +1349,7 @@ func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
             // table is another list (a 1:1 title can match a friend row):
             // final, as the first check. No table reads no rows, which
             // `planChatList` refuses. After the first pass, so with its time.
-            guard onChatsTab(mainLabels(main)) else {
-                fail("[REFUSED] main window is not on the Chats tab (scan \(scan.ms) ms)")
-            }
-            let found = firstTable(in: main)
+            let found = regularList(in: main, scanMs: scan.ms)
             if let found { table = found }
             rows = found.map(tableRows) ?? []
             return timed(&scan.passes) { scanChatList(rows, title: title, kind: kind) }
@@ -1361,6 +1368,7 @@ func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
             "[SEARCH_MISS] no chat-list row is titled '\(title)'"
                 + (kind.map { " (\($0.rawValue))" } ?? "") + " (\(rows.count) rows, \(tally))")
     case .existing:
+        _ = regularList(in: main, scanMs: scan.ms)
         room = finishOpen(
             window(titled: title, in: app), title: title, strategy: "existing", openedFromRow: false,
             tried: ["existing"], scan: scan, kind: kind, app: app, running: running)
@@ -1461,6 +1469,10 @@ func openBySelecting(
     }
     let target = rows[index]
     var returnPosted = false
+    func stillOnList() -> Bool {
+        let result = tabReader.inspect(window: main)
+        return result.info.tab == .chats && (result.table.map { CFEqual($0, table) } ?? true)
+    }
     func snapshot() -> InputSnapshot {
         let focused = axElement(attribute(app, "AXFocusedUIElement"))
         // A selected row outside the cached list maps to -1, never the target.
@@ -1470,7 +1482,7 @@ func openBySelecting(
         let front = kakaoFrontmost(running)
         return InputSnapshot(
             kakaoFrontmost: front, keyWindowIsMain: isKeyWindow(main, of: app),
-            onChatsTab: onChatsTab(mainLabels(main)),
+            onChatsTab: stillOnList(),
             focusOnTable: focused.map { CFEqual($0, table) } ?? false, targetRow: index,
             targetRowTitle: rowTitle(target).read.title, selectedRows: selected,
             titledWindowPresent: window(titled: title, in: app) != nil, returnPosted: returnPosted,
@@ -1497,10 +1509,14 @@ func openBySelecting(
         }
     }
 
+    guard stillOnList() else {
+        fail("[REFUSED] regular Chats list changed before focus (scan \(scan.ms) ms)")
+    }
     AXUIElementSetAttributeValue(table, "AXFocused" as CFString, kCFBooleanTrue)
     _ = waitFor(1) { passes(.select) }
     if let late = guardInput(.select) { return late }
     if AXUIElementSetAttributeValue(target, "AXSelected" as CFString, kCFBooleanTrue) != .success {
+        if let late = guardInput(.select) { return late }
         AXUIElementSetAttributeValue(table, "AXSelectedRows" as CFString, [target] as CFArray)
     }
     _ = waitFor(1) { passes(.returnKey) }
@@ -1623,7 +1639,8 @@ func commandSend(_ args: Args) {
         activate(running)
         requireFrontmost(running)
     }
-    let (_, mainApp, _) = ensureMainWindow()
+    let (_, mainApp, main) = ensureMainWindow()
+    _ = regularList(in: main)
     var closed = false
     closing: while true {
         switch sendWindowStep(titled: titledWindows(title, in: mainApp).count, closed: closed) {
@@ -2202,10 +2219,10 @@ func commandPermissions() {
 }
 
 // Only after confirmation. Inspect the installed version of the running
-// app and the actual Chats label, not the user's system language.
+// app and the selected chat list. The matching label or button gives the language.
 func commandSetupInfo() {
     let running = runningKakao()
-    var info = setupInfo(running: running != nil, mainLabels: nil)
+    var info = (reason: SetupInfoReason.notRunning, language: "unknown")
     var reply: [String: Any] = ["os_major": ProcessInfo.processInfo.operatingSystemVersion.majorVersion]
     if let running {
         let bundle = running.bundleURL.flatMap { Bundle(url: $0) }
@@ -2215,7 +2232,8 @@ func commandSetupInfo() {
             activate(running)
             let app = appElement(running, timeout: nativeMessagingTimeout)
             info = waitForSetupInfo(waitFor: waitFor) {
-                setupWindowInfo(app: app, read: strictAttrs)
+                let result = tabReader.setupWindowInfo(app: app)
+                return (result.reason, result.language)
             }
         } else {
             info.reason = .inspectionFailed
@@ -2449,12 +2467,12 @@ func saveSnapshot(
 /// per-row items carry the room title, its preview, and its date/unread
 /// labels, and recognizing which is which happens in Rust where it can be
 /// unit-tested against fixtures. Unlike `read` this has
-/// no window to open, so the main window must already exist (the Rust side
-/// ensures the Chats tab first) and `--keep-window` does not apply.
+/// no window to open. Recheck the list here in case it changed after
+/// the relay's guard.
 func commandChats(_ args: Args) {
     let limit = max(1, args.limit ?? 200)
     let (_, _, main) = ensureMainWindow()
-    guard let table = firstTable(in: main) else {
+    guard let table = regularList(in: main) else {
         fail("[WINDOW_NOT_READY] no chat-list table in the main window")
     }
     let rows = Array(children(table).prefix(limit))
@@ -2483,7 +2501,7 @@ case "download-photo": commandDownloadPhoto(args)
 case "scroll-bottom": commandScrollBottom(args)
 case "close": commandClose(args)
 case "close-strays": commandCloseStrays()
-case "tab": commandTab(args)
+case "tab": commandTab()
 case "press-chats": commandPressChats(args)
 case "open": commandOpen(args)
 case "read": commandRead(args)

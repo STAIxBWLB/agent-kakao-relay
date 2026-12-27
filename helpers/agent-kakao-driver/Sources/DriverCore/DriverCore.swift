@@ -4,6 +4,7 @@
 // nothing here touches the accessibility API, so `swift test` covers it.
 
 import CryptoKit
+import CoreGraphics
 import Foundation
 
 /// KakaoTalk reports Korean titles in either normalization form and the relay
@@ -130,28 +131,174 @@ public func rowKind(_ labels: [String]) -> RowKind? {
     return next.map(isUnreadCount) == true ? .group : .direct
 }
 
-/// Whether the main window is on the Chats tab: its own static texts carry
-/// the tab label (`kakao_window::on_chats_tab`). On another tab a 1:1 title
-/// can match a friend row.
-public func onChatsTab(_ mainLabels: [String]) -> Bool {
-    mainLabels.contains { $0 == "Chats" || $0 == "채팅" }
+/// Strict AX reads omit unsupported attributes and noValue. A null slot
+/// means the same thing. Keep a failed request or invalid value distinct.
+enum TabAttribute<Value> {
+    case present(Value), absent, failed
+
+    var value: Value? {
+        if case .present(let value) = self { return value }
+        return nil
+    }
+
+    var didFail: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
+extension TabAttribute: Equatable where Value: Equatable {}
+
+/// The one boundary for setup and the regular-list guard. The AX shell
+/// supplies strict reads and decodes native point and size boxes.
+public struct TabReader<Element> {
+    private let strictRead: (Element, [String]) -> [String: AnyObject]?
+    private let decodeElement: (AnyObject) -> Element?
+    private let decodeFrame: ([String: AnyObject]) -> CGRect?
+
+    public init(
+        read: @escaping (Element, [String]) -> [String: AnyObject]?,
+        decodeElement: @escaping (AnyObject) -> Element?,
+        decodeFrame: @escaping ([String: AnyObject]) -> CGRect?
+    ) {
+        self.strictRead = read
+        self.decodeElement = decodeElement
+        self.decodeFrame = decodeFrame
+    }
+
+    private func read<T>(
+        _ element: Element, _ keys: [String], decode: ([String: AnyObject]) -> T?
+    ) -> TabAttribute<T> {
+        guard let attrs = strictRead(element, keys) else { return .failed }
+        for key in keys {
+            guard let value = attrs[key], !(value is NSNull) else { return .absent }
+        }
+        guard let value = decode(attrs) else { return .failed }
+        return .present(value)
+    }
+
+    func attribute<T>(_ element: Element, _ key: String, as _: T.Type) -> TabAttribute<T> {
+        read(element, [key]) { $0[key] as? T }
+    }
+
+    // A generic array cast alone cannot check a Core Foundation type ID.
+    // Never discard a malformed child that could hide a header or marker.
+    func elements(_ element: Element, _ key: String) -> TabAttribute<[Element]> {
+        read(element, [key]) { attrs in
+            guard let raw = attrs[key] as? [AnyObject] else { return nil }
+            let children = raw.compactMap(decodeElement)
+            return children.count == raw.count ? children : nil
+        }
+    }
+
+    func bounds(_ element: Element) -> TabAttribute<CGRect> {
+        read(element, ["AXPosition", "AXSize"]) { attrs in
+            guard let rect = decodeFrame(attrs),
+                rect.origin.x.isFinite, rect.origin.y.isFinite,
+                rect.size.width.isFinite, rect.size.height.isFinite,
+                rect.size.width > 0, rect.size.height > 0
+            else { return nil }
+            return rect
+        }
+    }
+}
+
+public enum ChatTab: String {
+    case chats, openChat = "open_chat", other, unknown
 }
 
 public enum SetupInfoReason: String {
     case notRunning = "not_running"
     case noMainWindow = "no_main_window"
     case chatsLabelNotFound = "chats_label_not_found"
+    case openChat = "open_chat"
+    case unknownTab = "unknown_tab"
     case inspectionFailed = "inspection_failed"
     case ready
 }
 
-/// A missing window and a window without the exact label require different
-/// next steps. Never pass the observed labels to the caller.
-public func setupInfo(running: Bool, mainLabels: [String]?) -> (reason: SetupInfoReason, language: String) {
-    guard running else { return (.notRunning, "unknown") }
-    guard let labels = mainLabels else { return (.noMainWindow, "unknown") }
-    guard onChatsTab(labels) else { return (.chatsLabelNotFound, "unknown") }
-    return (.ready, labels.contains("채팅") ? "ko" : "en")
+public struct TabInspection {
+    public let tab: ChatTab
+    public let language: String
+    public let reason: SetupInfoReason
+
+    static let failed = TabInspection(tab: .unknown, language: "unknown", reason: .inspectionFailed)
+
+    /// A missing window or failed read warrants another observation. Only
+    /// a completed inspection can report an unrecognized layout.
+    public var tabReply: ChatTab? {
+        switch reason {
+        case .notRunning, .noMainWindow, .inspectionFailed: return nil
+        case .ready, .openChat, .chatsLabelNotFound, .unknownTab: return tab
+        }
+    }
+}
+
+struct TabChild {
+    let role: TabAttribute<String>
+    var label: TabAttribute<String> = .absent
+    var description: TabAttribute<String> = .absent
+    var frame: TabAttribute<CGRect> = .absent
+
+    var isOpenHeader: Bool {
+        role.value == "AXButton" && (description.value == "OpenChat" || description.value == "오픈채팅")
+    }
+
+    var isChatsHeader: Bool {
+        role.value == "AXButton" && (description.value == "Chats" || description.value == "채팅")
+    }
+}
+
+/// Only direct children identify the header. A failed role or button
+/// description could hide an OpenChat button and invalidate the old rule.
+func chatTab(children: [TabChild], firstListRole: TabAttribute<String>) -> TabInspection {
+    guard !children.contains(where: {
+        $0.role.didFail || ($0.role.value == "AXButton" && $0.description.didFail)
+    }) else { return .failed }
+
+    let open = children.filter(\.isOpenHeader)
+    if open.isEmpty {
+        let labels = children.filter { $0.role.value == "AXStaticText" }.map(\.label)
+        let text = labels.compactMap(\.value)
+        if text.contains("Chats") || text.contains("채팅") {
+            return TabInspection(tab: .chats, language: text.contains("채팅") ? "ko" : "en", reason: .ready)
+        }
+        if labels.contains(where: \.didFail) { return .failed }
+        let other = text.contains { ["Friends", "친구", "More", "더보기"].contains($0) }
+        return TabInspection(tab: other ? .other : .unknown, language: "unknown", reason: .chatsLabelNotFound)
+    }
+
+    let chats = children.filter(\.isChatsHeader)
+    let language = chats.count == 1 ? (chats[0].description.value == "채팅" ? "ko" : "en") : "unknown"
+    let unknown = TabInspection(tab: .unknown, language: language, reason: .unknownTab)
+    guard chats.count == 1, open.count == 1 else { return unknown }
+    let images = children.filter { $0.role.value == "AXImage" }
+    if firstListRole.didFail || chats[0].frame.didFail || open[0].frame.didFail
+        || images.contains(where: { $0.frame.didFail })
+    {
+        return TabInspection(tab: .unknown, language: language, reason: .inspectionFailed)
+    }
+    guard firstListRole.value == "AXTable", let regular = chats[0].frame.value,
+        let other = open[0].frame.value
+    else { return unknown }
+
+    // A small unread dot at the left edge is not the selection marker.
+    // The two lists share the same buttons and table. Only the marker moves.
+    var selected: ChatTab?
+    for image in images {
+        guard let box = image.frame.value else { return unknown }
+        func overlaps(_ button: CGRect) -> Bool {
+            box.minY < button.maxY && box.maxY > button.minY && box.height >= button.height / 2
+        }
+        guard overlaps(regular), overlaps(other) else { continue }
+        let onChats = abs(box.minX - regular.maxX) <= 4
+        let onOpen = abs(box.minX - other.maxX) <= 4
+        guard onChats || onOpen else { continue }
+        guard onChats != onOpen, selected == nil else { return unknown }
+        selected = onChats ? .chats : .openChat
+    }
+    guard let selected else { return unknown }
+    return TabInspection(tab: selected, language: language, reason: selected == .chats ? .ready : .openChat)
 }
 
 /// The app may still be rendering after activation. Only a positive match
@@ -177,54 +324,78 @@ public func validatedProbeAttributes(_ attrs: [String: AnyObject]) -> [String: A
     return attrs
 }
 
-/// A failed read leaves the answer open unless another readable element
-/// establishes an exact match. Never combine observations across retries.
-public func setupWindowInfo<Element>(
-    app: Element, read strictRead: (Element, [String]) -> [String: AnyObject]?
-) -> (reason: SetupInfoReason, language: String) {
-    func read(_ element: Element, _ keys: [String]) -> [String: AnyObject]? {
-        guard let attrs = strictRead(element, keys) else { return nil }
-        // AX multi-attribute reads can represent unsupported attributes as
-        // CFNull. Omit those slots before validating the remaining labels
-        // so a missing AXValue still allows the AXTitle fallback.
-        return validatedProbeAttributes(attrs.filter { !($0.value is NSNull) })
+extension TabReader {
+    /// Search only the first scroll area's own children, without reading any
+    /// rows. Keep the table handle so the caller can use the list we verified.
+    private func firstList(in scroll: Element) -> (TabAttribute<String>, Element?) {
+        let children = elements(scroll, "AXChildren")
+        if children.didFail { return (.failed, nil) }
+        for child in children.value ?? [] {
+            let role = attribute(child, "AXRole", as: String.self)
+            if role.didFail { return (.failed, nil) }
+            if let name = role.value, ["AXTable", "AXOutline", "AXList"].contains(name) {
+                return (role, name == "AXTable" ? child : nil)
+            }
+        }
+        return (.absent, nil)
     }
 
-    let failed = (SetupInfoReason.inspectionFailed, "unknown")
-    guard let windows: [Element] = elementList(read(app, ["AXWindows"]), key: "AXWindows") else { return failed }
-    var incomplete = false
-    for window in windows {
-        guard let attrs = read(window, ["AXTitle", "AXSubrole"]) else {
-            incomplete = true
-            continue
+    public func inspect(window: Element) -> (info: TabInspection, table: Element?) {
+        let children = self.elements(window, "AXChildren")
+        if children.didFail { return (.failed, nil) }
+        let elements = children.value ?? []
+        var summary = elements.map { element in
+            let role = attribute(element, "AXRole", as: String.self)
+            var child = TabChild(role: role)
+            if role.value == "AXButton" {
+                child.description = attribute(element, "AXDescription", as: String.self)
+            }
+            return child
         }
-        // Match mainWindow(in:) exactly. The broader status probe can also
-        // use an identifier, which is not sufficient for guided setup.
-        guard attrs["AXTitle"] as? String == "KakaoTalk", attrs["AXSubrole"] as? String == "AXStandardWindow"
-        else { continue }
-        guard let children: [Element] = elementList(read(window, ["AXChildren"]), key: "AXChildren")
-        else { return failed }
-        var labels: [String] = []
-        for child in children {
-            guard let attrs = read(child, ["AXRole"]) else {
-                incomplete = true
-                continue
+
+        var list: TabAttribute<String> = .absent
+        var table: Element?
+        if summary.contains(where: \.isOpenHeader) {
+            for (index, child) in summary.enumerated()
+            where child.isChatsHeader || child.isOpenHeader || child.role.value == "AXImage" {
+                summary[index].frame = bounds(elements[index])
             }
-            guard attrs["AXRole"] as? String == "AXStaticText" else { continue }
-            guard let text = read(child, ["AXValue", "AXTitle"]) else {
-                incomplete = true
-                continue
+            if let index = summary.firstIndex(where: { $0.role.value == "AXScrollArea" }) {
+                (list, table) = firstList(in: elements[index])
             }
-            if let value = text["AXValue"] as? String, !value.isEmpty {
-                labels.append(value)
-            } else if let title = text["AXTitle"] as? String, !title.isEmpty {
-                labels.append(title)
+        } else {
+            for index in summary.indices where summary[index].role.value == "AXStaticText" {
+                let value = attribute(elements[index], "AXValue", as: String.self)
+                // An unread value might mask a different title. Only a
+                // genuinely absent or empty value permits the title fallback.
+                if value.didFail || value.value?.isEmpty == false {
+                    summary[index].label = value
+                } else {
+                    summary[index].label = attribute(elements[index], "AXTitle", as: String.self)
+                }
             }
         }
-        let info = setupInfo(running: true, mainLabels: labels)
-        return incomplete && info.reason != .ready ? failed : info
+        let info = chatTab(children: summary, firstListRole: list)
+        return (info, info.tab == .chats ? table : nil)
     }
-    return incomplete ? failed : setupInfo(running: true, mainLabels: nil)
+
+    /// Setup and the tab command share this lookup and never expose labels.
+    public func setupWindowInfo(app: Element) -> TabInspection {
+        let windows = elements(app, "AXWindows")
+        if windows.didFail { return .failed }
+        var incomplete = false
+        for window in windows.value ?? [] {
+            let title = attribute(window, "AXTitle", as: String.self)
+            if title.didFail { incomplete = true }
+            guard title.value == "KakaoTalk" else { continue }
+            let subrole = attribute(window, "AXSubrole", as: String.self)
+            if subrole.didFail { incomplete = true }
+            guard subrole.value == "AXStandardWindow" else { continue }
+            let info = inspect(window: window).info
+            return incomplete && info.tab == .unknown ? .failed : info
+        }
+        return incomplete ? .failed : TabInspection(tab: .unknown, language: "unknown", reason: .noMainWindow)
+    }
 }
 
 /// What `open` does once the chat list is scanned.
@@ -502,7 +673,7 @@ public func rowReadable(_ items: [(role: String, text: String)]) -> Bool {
 public struct InputSnapshot: Equatable {
     public var kakaoFrontmost: Bool
     public var keyWindowIsMain: Bool
-    /// The main window is on the Chats tab (`onChatsTab`).
+    /// The regular chat list was confirmed again before this input.
     public var onChatsTab: Bool
     public var focusOnTable: Bool
     /// The row picked, and its title read again now: the list reorders when
@@ -567,6 +738,7 @@ public enum InputDecision: Equatable {
 public func guardedInput(
     _ input: ChatListInput, _ snapshot: InputSnapshot, title: String, kind: RowKind? = nil
 ) -> InputDecision {
+    if !snapshot.onChatsTab { return .refuse("main window is not on the Chats tab") }
     if snapshot.titledWindowPresent {
         if snapshot.titleShared {
             return .refuse("a window titled '\(normalizedTitle(title))' is open and another row shares the title")
@@ -578,7 +750,6 @@ public func guardedInput(
     }
     if !snapshot.kakaoFrontmost { return .refuse(notFrontmostReason(focused: snapshot.focusedApp)) }
     if !snapshot.keyWindowIsMain { return .refuse("the key window is not the KakaoTalk main window") }
-    if !snapshot.onChatsTab { return .refuse("main window is not on the Chats tab") }
     if !snapshot.focusOnTable { return .refuse("focus is not on the chat list") }
     if snapshot.targetRowTitle.map(normalizedTitle) != normalizedTitle(title) {
         return .refuse("the target row is not titled exactly '\(normalizedTitle(title))'")
