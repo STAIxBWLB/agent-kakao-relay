@@ -1,0 +1,36 @@
+{
+  "chat":"Sample thread",
+  "transcript":{"x":40,"y":0,"w":640,"h":600},
+  "rows":[
+    {"index":0,"frame":{"x":40,"y":0,"w":640,"h":36},"items":[
+      {"role":"AXButton","description":"Wednesday, September 9, 2026","frame":{"x":240,"y":4,"w":240,"h":28}}
+    ]},
+    {"index":1,"frame":{"x":40,"y":36,"w":640,"h":60},"items":[
+      {"role":"AXStaticText","value":"Sender A"},
+      {"role":"AXTextArea","value":"Earlier","frame":{"x":88,"y":68,"w":78,"h":16}},
+      {"role":"AXStaticText","value":"5:30 PM","frame":{"x":180,"y":68,"w":52,"h":16}}
+    ]},
+    {"index":2,"frame":{"x":40,"y":96,"w":640,"h":36},"items":[
+      {"role":"AXCell"},
+      {"role":"AXButton","description":"Thursday, September 10, 2026","frame":{"x":235,"y":100,"w":250,"h":28}}
+    ]},
+    {"index":3,"frame":{"x":50,"y":132,"w":620,"h":32},"items":[
+      {"role":"AXButton","description":"A marker across the row","frame":{"x":50,"y":132,"w":620,"h":32}}
+    ]},
+    {"index":4,"frame":{"x":40,"y":164,"w":640,"h":60},"items":[
+      {"role":"AXStaticText","value":"Sender B"},
+      {"role":"AXTextArea","value":"First","frame":{"x":88,"y":194,"w":52,"h":16}}
+    ]},
+    {"index":5,"frame":{"x":40,"y":224,"w":640,"h":32},"items":[
+      {"role":"AXButton","description":"Another marker across the row","frame":{"x":38,"y":224,"w":644,"h":32}}
+    ]},
+    {"index":6,"frame":{"x":40,"y":256,"w":640,"h":36},"items":[
+      {"role":"AXTextArea","value":"Second","frame":{"x":88,"y":266,"w":82,"h":16}},
+      {"role":"AXStaticText","value":"9:15 AM","frame":{"x":184,"y":266,"w":52,"h":16}}
+    ]},
+    {"index":7,"frame":{"x":40,"y":292,"w":640,"h":148},"items":[
+      {"role":"AXImage","description":"A blue circle","frame":{"x":88,"y":300,"w":168,"h":128}},
+      {"role":"AXStaticText","value":"9:16 AM","frame":{"x":270,"y":408,"w":52,"h":16}}
+    ]}
+  ]
+}
