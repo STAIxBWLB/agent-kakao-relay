@@ -190,9 +190,15 @@ fn setup_reports_safe_environment_failures_before_opening_a_room() {
             ("Show the main window", "기본 창을 여세요"),
         ),
         (
-            with("reason", json!("chats_label_not_found")),
+            json!({
+                "reason":"chats_label_not_found", "os_major":27,
+                "app_version":"26.11.0", "ui_language":"unknown", "labels":["private-label"]
+            }),
             "",
-            ("Select the Chats tab", "채팅 탭을 선택하세요"),
+            (
+                "Open the Chats tab. If it is already open, this KakaoTalk version may not be supported yet.",
+                "채팅 탭을 여세요. 이미 열려 있다면 이 카카오톡 버전은 아직 지원되지 않을 수 있습니다.",
+            ),
         ),
         (
             with("os_major", json!(12)),

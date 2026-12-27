@@ -330,8 +330,8 @@ fn setup_environment(l: Language) -> Result<(), &'static str> {
         }
         Some("chats_label_not_found") => {
             return Err(l.t(
-                "Chats label not found. Select the Chats tab in English or Korean and retry.",
-                "채팅 표시를 찾지 못했습니다. 한국어나 영어 화면에서 채팅 탭을 선택하세요.",
+                "Chats label not found. Open the Chats tab. If it is already open, this KakaoTalk version may not be supported yet.",
+                "채팅 표시를 찾지 못했습니다. 채팅 탭을 여세요. 이미 열려 있다면 이 카카오톡 버전은 아직 지원되지 않을 수 있습니다.",
             ))
         }
         Some("inspection_failed") => return Err(failed),
