@@ -35,7 +35,8 @@
 //! re-sent. Malformed or unknown requests go to `done/` as failed — no
 //! infinite retry.
 
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -52,48 +53,26 @@ const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 // Allow room for that and the result, but bound reads from both stores.
 const MAX_RECORD_BYTES: u64 = 8 * MAX_REQUEST_BYTES;
 
-struct QueueLock(File);
+fn try_queue_lock(state_dir: &Path) -> Result<Option<state::StateLock>, String> {
+    use std::sync::{LazyLock, Mutex};
 
-impl Drop for QueueLock {
-    fn drop(&mut self) {
-        // A concurrent spawn can still hold a descriptor between fork and
-        // exec. End the lock with this pass instead of waiting for last close.
-        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    // Report a busy interval once for each state folder. A successful
+    // acquisition makes the next contention visible again.
+    static BUSY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    let lock = state::try_state_lock(state_dir, "send-queue.lock", "send queue")?;
+    let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    if lock.is_some() {
+        busy.remove(state_dir);
+    } else if busy.insert(state_dir.to_owned()) {
+        state::log_line(
+            state_dir,
+            "send queue is already processing in another pass or relay. Leave pending requests in place and wait for the next pass.",
+        );
     }
+    Ok(lock)
 }
 
-/// The lock file is stable and intentionally never removed: unlinking it
-/// could let two processes lock different inodes at the same path.
-fn try_queue_lock(state_dir: &Path) -> Result<Option<QueueLock>, String> {
-    crate::atomic_file::create_private_dir_all(state_dir)
-        .map_err(|error| format!("cannot create state dir: {error}"))?;
-    let path = state_dir.join("send-queue.lock");
-    let fd = rustix::fs::open(
-        &path,
-        rustix::fs::OFlags::RDWR
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )
-    .map_err(|error| format!("cannot open send queue lock: {error}"))?;
-    let file = File::from(fd);
-    if !file
-        .metadata()
-        .map_err(|error| format!("cannot inspect send queue lock: {error}"))?
-        .is_file()
-    {
-        return Err("send queue lock is not a regular file".into());
-    }
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(QueueLock(file))),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(format!("cannot lock send queue: {error}")),
-    }
-}
-
-fn queue_lock_or_log(state_dir: &Path) -> Option<QueueLock> {
+fn queue_lock_or_log(state_dir: &Path) -> Option<state::StateLock> {
     match try_queue_lock(state_dir) {
         Ok(lock) => lock,
         Err(error) => {
@@ -2723,6 +2702,38 @@ esac
         assert_eq!(fx.done("restricted").unwrap()["result"]["ok"], false);
         assert!(!path.exists());
         assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn busy_queue_is_logged_once_per_state_folder_until_reacquired() {
+        let one = Fixture::new(true);
+        let two = Fixture::new(true);
+        let pass = |fx: &Fixture| {
+            assert_eq!(
+                queue_pass(fx, &MockSender::new(), Ok(false), fresh_chats()),
+                (0, 0)
+            );
+        };
+        let lines = |fx: &Fixture| {
+            fs::read_to_string(fx.state_dir.join("relay.log"))
+                .unwrap_or_default()
+                .matches("send queue is already processing")
+                .count()
+        };
+        let held = try_queue_lock(&one.state_dir).unwrap().unwrap();
+        let _other = try_queue_lock(&two.state_dir).unwrap().unwrap();
+        pass(&one);
+        pass(&two);
+        pass(&one);
+        assert_eq!((lines(&one), lines(&two)), (1, 1));
+        let log = fs::read_to_string(one.state_dir.join("relay.log")).unwrap();
+        assert!(log.contains("pending requests") && log.contains("next pass"));
+        drop(held);
+        pass(&one);
+        let _again = try_queue_lock(&one.state_dir).unwrap().unwrap();
+        pass(&one);
+        pass(&two);
+        assert_eq!((lines(&one), lines(&two)), (2, 1));
     }
 
     #[test]
