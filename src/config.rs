@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SYNC_ROOT: &str = "~/kakao-relay-data";
+/// Only for an explicit first-run choice. Omitted keys in older profiles
+/// must continue using their original data folder.
+pub const SETUP_SYNC_ROOT: &str = "~/Documents/agent-kakao-relay";
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 300;
 pub const MIN_POLL_INTERVAL_SECONDS: u64 = 60;
@@ -21,6 +24,8 @@ pub const DEFAULT_FILES_PER_CYCLE_LIMIT: u32 = 30;
 pub const DEFAULT_FILES_MAX_PAGES: u32 = 5;
 pub const DEFAULT_FILES_HELPER: &str = "auto";
 pub const DEFAULT_FILES_ROOM_TIME_BUDGET_SECS: u64 = 120;
+
+pub(crate) const CONFIG_CHANGED: &str = "Config changed on disk. Reload the relay";
 
 /// The one log line for a config that still has the removed `kmsg:` block:
 /// `self_chat` is migrated, every other `kmsg.*` key is ignored.
@@ -426,7 +431,7 @@ impl Config {
         if serde_yaml::to_value(&disk).map_err(|e| e.to_string())?
             != serde_yaml::to_value(self).map_err(|e| e.to_string())?
         {
-            return Err("Config changed on disk. Reload the relay".into());
+            return Err(CONFIG_CHANGED.into());
         }
         Ok(())
     }

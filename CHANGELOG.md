@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use `akakao permissions` for a passive report of the current invocation's grants, `akakao setup` to confirm one room and its destination, `akakao status --lang en|ko` for a localized status summary and `akakao uninstall` to remove an owned installation while keeping collected files.
+- `setup.sh` installs the programs and command link only. It no longer installs KakaoTalk, registers a LaunchAgent, runs `doctor` or accepts `--with-pmset`. Guided setup asks separately about login startup.
+- After confirmation, setup can upgrade a verified relay and driver together while preserving configuration, state and UI credentials. Stop the relay first. Setup leaves the service stopped.
+
 - Resuming immediately after a pause lets the relay retry a daily run that stopped early. A day stays claimed once every enabled room has been attempted. If the relay cannot record a daily claim, it logs the error once and retries after one minute, doubling the delay up to 15 minutes. A schedule refresh preserves queued manual requests.
 - Collection and offline recovery now distinguish messages whose sender or text contains `|` even when the old IDs were identical. Existing files keep their IDs. Messages without a pipe in either field keep the same ID rule.
 
@@ -15,7 +19,7 @@
 - Collection state errors leave the send queue on its own schedule. When the queue is busy, the relay logs the reason once until it can acquire the queue lock again.
 - Only one repair can run per store. A second repair stops immediately, even if the messages path ends in `..`. Repairs recheck the copies they keep. If you saved an older `--plan` command, repeat the dry run and use the new command it prints.
 - When nothing needs to move, repairs create no quarantine folder or report. If a quarantine path would exceed the system limit, the repair stops before writing and names the longest target. Choose a shorter `--quarantine` folder and run the preview again.
-- Start fresh profiles with no rooms, downloads or sends. Setup leaves config creation to the daemon. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
+- Starting the daemon without guided setup creates a profile with no rooms, downloads or sends. Existing room lists are preserved. Downloads now require `files_allowed: true` for each enabled room as well as `files.enabled: true`, including after upgrade.
 - **Breaking change for local API clients.** All `/api/*` calls require a bearer token and a local Host. Writes also require the matching HTTP Origin. Update existing scripts using the [local access example](README.md#local-access). The daemon generates a private credential when none was configured.
 - Both startup and `doctor --config-only` reject non-loopback UI addresses.
 - Recheck room consent before dispatching queued sends. Restrict permissions on newly created relay data and new downloads.

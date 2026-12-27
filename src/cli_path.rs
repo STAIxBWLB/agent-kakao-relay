@@ -6,6 +6,12 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+/// On macOS current_exe can name the akakao link. Driver lookup and
+/// LaunchAgent ownership must agree on the program behind that link.
+pub fn relay_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe()?.canonicalize()
+}
+
 /// Locations to probe in addition to the inherited PATH.
 pub fn extra_path_dirs() -> Vec<PathBuf> {
     let mut out = vec![

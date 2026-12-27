@@ -44,6 +44,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::atomic_file::rename_new;
 use crate::cli_views::shown;
 use crate::kakao::{
     canonical_time_key, is_unread_count, normalize_hash_input, strip_unread_prefix,
@@ -632,13 +633,6 @@ fn quarantine_target(root: &Path, path: &Path, quarantine_dir: &Path) -> Result<
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", shown(path), shown(root)))?;
     Ok(quarantine_dir.join(relative))
-}
-
-/// Rename that fails when `to` exists, in one step, so no writer can put a
-/// file there between a check and the move.
-fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
 }
 
 /// Move one file, checking what was moved rather than what was there before:

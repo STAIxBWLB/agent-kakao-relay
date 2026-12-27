@@ -23,6 +23,8 @@
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
 //   agent-kakao-driver probe [--activate]
+//   agent-kakao-driver permissions
+//   agent-kakao-driver setup-info
 //   agent-kakao-driver status [--snapshot-dir DIR]
 //   agent-kakao-driver send <window title> [--kind direct|group] < text
 //   agent-kakao-driver send-image ...
@@ -168,6 +170,7 @@
 
 import AppKit
 import ApplicationServices
+import CoreServices
 import DriverCore
 import Foundation
 
@@ -2010,6 +2013,49 @@ func commandCheck() {
     emit(["trusted": AXIsProcessTrusted()])
 }
 
+// No event is sent. A stopped target or a decision that needs a dialog
+// tells us nothing about consent. Never call the activating status path.
+func automationGrant() -> String {
+    let identifier = "com.apple.systemevents"
+    guard !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty
+    else { return "unknown" }
+    let target = NSAppleEventDescriptor(bundleIdentifier: identifier)
+    let wildcard = AEEventClass(typeWildCard)
+    switch AEDeterminePermissionToAutomateTarget(target.aeDesc, wildcard, wildcard, false) {
+    case noErr: return "granted"
+    case OSStatus(errAEEventNotPermitted): return "denied"
+    default: return "unknown"
+    }
+}
+
+func commandPermissions() {
+    emit([
+        "accessibility": AXIsProcessTrusted() ? "granted" : "denied",
+        "automation": automationGrant(),
+    ])
+}
+
+// Only after confirmation. Inspect the installed version of the running
+// app and the actual Chats label, not the user's system language.
+func commandSetupInfo() {
+    guard AXIsProcessTrusted(), let running = runningKakao(),
+        let url = running.bundleURL, let bundle = Bundle(url: url),
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    else { fail("Open KakaoTalk and check Accessibility") }
+    activate(running)
+    let app = appElement(running, timeout: nativeMessagingTimeout)
+    var language = "unknown"
+    _ = waitFor(3) {
+        guard let main = mainWindow(in: app) else { return false }
+        let labels = mainLabels(main)
+        if labels.contains("Chats") { language = "en" }
+        if labels.contains("채팅") { language = "ko" }
+        return language != "unknown"
+    }
+    let os = ProcessInfo.processInfo.operatingSystemVersion
+    emit(["os_major": os.majorVersion, "app_version": version, "ui_language": language])
+}
+
 // MARK: - status
 
 func probeAttrs(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
@@ -2273,6 +2319,8 @@ case "read": commandRead(args)
 case "chats": commandChats(args)
 case "check": commandCheck()
 case "probe": commandProbe(allowActivation: CommandLine.arguments.dropFirst(2).elementsEqual(["--activate"]))
+case "permissions": commandPermissions()
+case "setup-info": commandSetupInfo()
 case "status": commandStatus(args)
 case "send": commandSend(args)
 case "expand": commandExpand(CommandLine.arguments)
@@ -2281,6 +2329,6 @@ case "send-image": fail("[UNSUPPORTED] send-image is not implemented; no image s
 default:
     fail(
         "unknown command \"\(args.command)\"; expected rows, press-save, scroll-bottom, close, "
-            + "close-strays, tab, press-chats, open, read, chats, check, probe, status, "
+            + "close-strays, tab, press-chats, open, read, chats, check, probe, permissions, setup-info, status, "
             + "send, send-image or expand")
 }

@@ -9,6 +9,12 @@ use std::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+/// Publish a fresh file or folder without replacing concurrent work.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
 /// Check the opened handle, not an earlier path lookup. A FIFO on the
 /// shared bus must not hang the worker and a symlink must not redirect it.
 pub fn open_regular(path: &Path) -> std::io::Result<fs::File> {

@@ -1,0 +1,16 @@
+ agent-kakao-relay Help: permissions
+
+▸ Usage
+  agent-kakao-relay permissions
+
+▸ Description
+  Checks the driver in this launch context without prompting, opening apps or
+  writing files. A terminal result cannot confirm the login service's grants.
+
+▸ Flags (3)
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  agent-kakao-relay permissions

@@ -1,0 +1,17 @@
+ agent-kakao-relay Help: setup
+
+▸ Usage
+  agent-kakao-relay setup [--lang en|ko]
+
+▸ Description
+  Choose a new folder and a room. Confirm before reading the room and saving one
+  message. This can mark messages as read. Login startup is optional.
+
+▸ Flags (4)
+  --lang en|ko               Use English or Korean prompts
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  agent-kakao-relay setup --lang en

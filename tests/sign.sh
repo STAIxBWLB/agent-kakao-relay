@@ -65,9 +65,16 @@ mkdir -p "$mock" "$driver" "$root/target/release"
 cp deploy/setup.sh "$test_deploy/"
 cp helpers/agent-kakao-driver/build.sh "$driver/"
 touch "$driver/Package.swift" "$root/Cargo.toml"
-for cmd in bash cat chmod cp dirname head id ln mkdir readlink sed; do
+for cmd in bash cat chmod cmp cp dirname head id ln mkdir mktemp perl readlink rm rmdir sed shasum; do
   ln -s "$(command -v "$cmd")" "$mock/$cmd"
 done
+ln -s "$(command -v mv)" "$mock/real-mv"
+cat > "$mock/mv" <<'MOVE'
+#!/bin/bash
+if [[ "$1" == "$HOME"/.agent-kakao-relay/.akakao-install.*/bin && -f "$HOME/fail-publish" ]]; then exit 1; fi
+exec real-mv "$@"
+MOVE
+chmod +x "$mock/mv"
 cat > "$mock/stub" <<'STUB'
 #!/bin/bash
 set -eu
@@ -118,6 +125,7 @@ cp "$driver/target/agent-kakao-driver" "$root/target/release/"
 cat > "$test_deploy/sign.sh" <<'SIGN'
 #!/bin/bash
 echo "sign ${1##*/} ${2:-$(cat "$(dirname "$0")/service-id")}" >> "$HOME/calls"
+if [[ -f "$HOME/fail-sign" && "${1##*/}" == agent-kakao-driver ]]; then exit 1; fi
 SIGN
 chmod +x "$test_deploy/sign.sh"
 label="$test_identity"
@@ -144,23 +152,160 @@ for kind in file symlink dangling; do
   rm "$link"
 done
 [[ "$(cat deploy/service-id)" == "$label" ]] || exit 1
-for pass in first repeat; do
-  : > "$HOME/calls"
-  expect_exit 0 "$test_deploy/setup.sh"
-  grep -Fxq "agent-kakao-relay install" "$HOME/calls"
-  [[ "$(readlink "$link")" == "$bin/agent-kakao-relay" ]] || exit 1
-  grep -Fxq "sign agent-kakao-relay $label" "$HOME/calls"
-  grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
-  grep -Fxq "launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/$label.plist" "$HOME/calls"
-  [[ -d "$HOME/test-bus/outbox/pending" ]] || exit 1
-done
-# Even an old bundle containing the example must not seed its rooms or
-# start a second relay to create the config.
+# A legacy profile without a receipt is never silently adopted.
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+grep -q 'installed.sha256' "$root/output"
+[[ "$(cat "$bin/agent-kakao-driver")" == original ]] || exit 1
+[[ ! -d "$HOME/test-bus" ]] || exit 1
+mv "$HOME/.agent-kakao-relay" "$root/previous"
 cp config.example.yaml "$test_deploy/config.example.yaml"
-rm "$HOME/.agent-kakao-relay/config.yaml"
 : > "$HOME/calls"
-expect_exit 0 "$test_deploy/setup.sh"
-[[ ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
-[[ -d "$HOME/kakao-relay-data/messages" ]] || exit 1
-if grep -Fxq "agent-kakao-relay " "$HOME/calls"; then exit 1; fi
-echo "sign.sh: synthetic signing, setup and driver checks passed"
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+[[ ! -s "$HOME/calls" && ! -e "$HOME/.agent-kakao-relay" && ! -L "$link" ]] || exit 1
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ "$(readlink "$link")" == "$bin/agent-kakao-relay" ]] || exit 1
+grep -Fxq "sign agent-kakao-relay $label" "$HOME/calls"
+grep -Fxq "sign agent-kakao-driver $label.driver" "$HOME/calls"
+if grep -Eq '^(brew|open|launchctl|xattr) |^agent-kakao-relay (install|doctor|setup)?$' "$HOME/calls"; then exit 1; fi
+[[ -f "$bin/installed.sha256" && ! -e "$HOME/.agent-kakao-relay/config.yaml" ]] || exit 1
+[[ ! -e "$HOME/.agent-kakao-relay/state" && ! -e "$HOME/Documents" ]] || exit 1
+profile="$HOME/.agent-kakao-relay"
+relay=agent-kakao-relay
+helper=agent-kakao-driver
+receipt="$bin/installed.sha256"
+mkdir "$profile/state" "$root/old"
+echo 'sync_root: ~/example' > "$profile/config.yaml"
+printf 'sample' > "$profile/ui.token"
+printf '{"sample":true}' > "$profile/state/dedupe.json"
+printf 'keep unrelated profile file\n' > "$profile/keep.dat"
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
+  cp "$profile/$file" "$root/old/${file##*/}"
+done
+# Keep hard links outside the profile to detect even a byte-identical replacement.
+for file in "$relay" "$helper" installed.sha256; do ln "$bin/$file" "$root/old/$file"; done
+unchanged() {
+  for file in "$relay" "$helper" installed.sha256; do
+    [[ "$bin/$file" -ef "$root/old/$file" ]] || exit 1
+  done
+  (cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - installed.sha256)
+}
+expect_exit 0 "$test_deploy/setup.sh" <<< 예
+grep -q 'Already installed' "$root/output"
+unchanged
+
+# Change both staged programs. Cancellation must precede any build or signing.
+echo '# new build' >> "$root/target/release/$relay"
+echo 'new driver' > "$HOME/swift-bin/$helper"
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+unchanged
+[[ ! -s "$HOME/calls" ]]
+
+# Do not replace a busy installation, other files, links or a modified binary.
+(
+  exec 8< "$receipt"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die' <&8
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  grep -q 'busy' "$root/output"
+)
+touch "$bin/.other"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$bin/.other"
+for file in "$relay" "$helper" installed.sha256; do
+  mv "$bin/$file" "$root/actual"
+  ln -s "$root/actual" "$bin/$file"
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  [[ -L "$bin/$file" ]]
+  rm "$bin/$file"
+  mv "$root/actual" "$bin/$file"
+done
+mv "$bin/$helper" "$root/actual"
+cp "$HOME/swift-bin/$helper" "$bin/$helper"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+cmp "$HOME/swift-bin/$helper" "$bin/$helper"
+mv "$root/actual" "$bin/$helper"
+unchanged
+
+touch "$HOME/fail-sign"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$HOME/fail-sign"
+unchanged
+
+# A prior interruption leaves an explicit recovery point, even with no bin.
+mv "$bin" "$profile/bin.previous"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+grep -q 'bin.previous' "$root/output"
+mv "$profile/bin.previous" "$bin"
+unchanged
+# A failed second rename restores the complete old directory.
+touch "$HOME/fail-publish"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+rm "$HOME/fail-publish"
+unchanged
+[[ ! -e "$profile/bin.previous" ]]
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+grep -q 'Upgraded' "$root/output"
+cmp "$root/target/release/$relay" "$bin/$relay"
+cmp "$HOME/swift-bin/$helper" "$bin/$helper"
+(cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - installed.sha256)
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
+  cmp "$profile/$file" "$root/old/${file##*/}"
+done
+[[ "$(readlink "$link")" == "$bin/$relay" && ! -e "$profile/bin.previous" ]]
+if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
+
+# A missing command link is repairable only for a verified installed pair,
+# and repair requires explicit consent without rebuilding or signing.
+cp "$bin/$relay" "$root/verified-relay"
+cp "$bin/$helper" "$root/verified-driver"
+cp "$receipt" "$root/verified-receipt"
+rm "$link"
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< no
+[[ ! -e "$link" && ! -L "$link" && ! -s "$HOME/calls" ]] || exit 1
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" && ! -s "$HOME/calls" ]] || exit 1
+cmp "$root/verified-relay" "$bin/$relay"
+cmp "$root/verified-driver" "$bin/$helper"
+cmp "$root/verified-receipt" "$receipt"
+
+# A missing link does not authorize adoption of a program that fails receipt verification.
+rm "$link"
+(
+  exec 8< "$receipt"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die' <&8
+  expect_exit 1 "$test_deploy/setup.sh" <<< yes
+  grep -q 'busy' "$root/output"
+  [[ ! -e "$link" && ! -L "$link" ]]
+)
+echo tampered > "$bin/$helper"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ ! -e "$link" && ! -L "$link" ]] || exit 1
+cp "$root/verified-driver" "$bin/$helper"
+cmp "$root/verified-receipt" "$receipt"
+
+# Never overwrite a different command, including a dangling symlink.
+echo keep-this-file > "$link"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ "$(cat "$link")" == keep-this-file ]] || exit 1
+rm "$link"
+ln -s "$root/not-installed" "$link"
+expect_exit 1 "$test_deploy/setup.sh" <<< yes
+[[ -L "$link" && "$(readlink "$link")" == "$root/not-installed" ]] || exit 1
+rm "$link"
+
+# A kept profile with neither bin nor bin.previous gets a fresh pair in bin;
+# existing config, UI token and local state remain byte-for-byte intact.
+mv "$bin" "$root/missing-bin"
+[[ ! -e "$bin" && ! -L "$bin" && ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]] || exit 1
+: > "$HOME/calls"
+expect_exit 0 "$test_deploy/setup.sh" <<< yes
+[[ -x "$bin/$relay" && -x "$bin/$helper" && -f "$receipt" ]] || exit 1
+for file in config.yaml ui.token state/dedupe.json keep.dat; do
+  cmp "$profile/$file" "$root/old/${file##*/}"
+done
+[[ -L "$link" && "$(readlink "$link")" == "$bin/$relay" ]]
+(cd "$bin" && shasum -a 256 "$relay" "$helper" | cmp - "$receipt")
+[[ ! -e "$profile/bin.previous" && ! -L "$profile/bin.previous" ]]
+if grep -Eq '^(launchctl|open) ' "$HOME/calls"; then exit 1; fi
+echo "sign.sh: synthetic signing, setup, upgrade and recovery checks passed"

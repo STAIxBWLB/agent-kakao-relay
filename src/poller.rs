@@ -272,6 +272,31 @@ fn envelope_path_for_id(
         .join(format!("{hhmmss}-{}.json", kakao::id_prefix(id)))
 }
 
+/// Use the same dated occurrence numbers as a normal cycle, including
+/// preceding duplicates. Setup never expands previews or downloads files.
+pub fn setup_sample(
+    output: &kakao::ReadOutput,
+    title: &str,
+    slug: &str,
+    limit: u32,
+) -> Option<kakao::Envelope> {
+    // Publishing a preview would make the first cycle skip its expansion.
+    // Number the entire read before selecting the newest complete message.
+    filing::filing_plan(
+        &output.messages,
+        limit as usize,
+        title,
+        slug,
+        &state::now_kst(),
+        &output.engine,
+        &mut DedupeStore::default(),
+    )
+    .into_iter()
+    .zip(&output.messages)
+    .rfind(|(_, raw)| raw.long_preview_row.is_none())
+    .map(|(row, _)| row.envelope)
+}
+
 pub fn write_envelope(
     sync_root: &Path,
     envelope: &kakao::Envelope,
@@ -1916,6 +1941,11 @@ fn load_config(
     match Config::load(path) {
         Ok(config) => {
             *backoff = BlockBackoff::default();
+            // A fresh snapshot resolves a failed under-lock config recheck
+            // even if the next collection is hours away.
+            if runtime.collection_error.as_deref() == Some(crate::config::CONFIG_CHANGED) {
+                runtime.collection_error = None;
+            }
             if config_blocked(runtime) {
                 match runtime.block_under_config.take() {
                     Some(earlier) => note_block(state_dir, runtime, &earlier),
@@ -5569,14 +5599,25 @@ esac
                 let rt = std::sync::Arc::new(std::sync::RwLock::new(RuntimeInfo::default()));
                 let report = run_cycle(&snapshot, &client, dir, &rt, cycle);
                 assert!(report.collection_blocked && report.rooms.is_empty());
-                let rt = rt.read().unwrap();
-                let why = rt.collection_error.as_deref().unwrap();
+                let mut rt = rt.write().unwrap();
+                let mut backoff = BlockBackoff::default();
+                let why = rt.collection_error.clone().unwrap();
                 if pending {
                     assert_eq!(why, crate::room_rename::BLOCK);
-                    assert_eq!(rt.block_logged.as_deref(), Some(why));
+                    assert_eq!(rt.block_logged.as_deref(), Some(why.as_str()));
                 } else {
                     assert!(why.contains("Config changed"));
+                    std::fs::write(&path, "chats: [").unwrap();
+                    assert!(load_config(&path, &mut backoff, dir, &mut rt).is_err());
+                    assert_eq!(rt.collection_error.as_deref(), Some(why.as_str()));
+                    renamed.save(&path).unwrap();
                 }
+                let loaded = load_config(&path, &mut backoff, dir, &mut rt).unwrap();
+                assert_eq!(loaded.chats[0].name, "Current");
+                assert_eq!(
+                    rt.collection_error.as_deref(),
+                    pending.then_some(crate::room_rename::BLOCK)
+                );
                 assert!(driver_args(&driver).is_empty());
                 assert!(!dir.join("dedupe.json").exists());
             }
@@ -9454,6 +9495,76 @@ esac
         );
         let closed = closed.take();
         (report, closed)
+    }
+
+    #[test]
+    fn setup_sample_leaves_the_latest_preview_for_the_first_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, driver) = long_rig(dir, &[LONG_ROOM]);
+        let mut dump: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/native/long-message.json")).unwrap();
+        let rows = dump["rows"].as_array_mut().unwrap();
+        rows.truncate(2);
+        // Two identical complete messages precede the preview. Setup must
+        // choose the second occurrence with its normal cycle ID.
+        let body = rows[0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["role"] == "AXTextArea")
+            .unwrap();
+        body["value"] = serde_json::json!("Complete reply");
+        rows.insert(1, rows[0].clone());
+        rows[1]["index"] = 1.into();
+        rows[2]["index"] = 2.into();
+        std::fs::write(
+            format!("{}.read.{LONG_ROOM}", driver.display()),
+            dump.to_string(),
+        )
+        .unwrap();
+        let read = client
+            .read_native(LONG_ROOM, config.read_limit, false, None)
+            .unwrap();
+        assert_eq!(read.messages.len(), 3);
+        assert_eq!(read.messages[2].long_preview_row, Some(2));
+        let root = config.sync_root();
+        let slug = &build_slug_map(&config, &root).unwrap()[LONG_ROOM];
+        let sample = setup_sample(&read, LONG_ROOM, slug, config.read_limit).unwrap();
+        let saved = write_envelope(&root, &sample).unwrap();
+        let original = std::fs::read(&saved).unwrap();
+        assert_eq!(expand_calls(&driver), 0);
+
+        let preview = long_envelope(&config, 1);
+        let full = format!(
+            "{} and the final paragraph.",
+            preview.message.text.trim_end_matches('…')
+        );
+        set_expand_seq(&driver, &[expanded(&full)]);
+        let mut runtime = RuntimeInfo::default();
+        let (first, _) = long_cycle(dir, &config, &client, &mut runtime);
+        assert_eq!(expand_calls(&driver), 1);
+        assert_eq!(first.new_messages, 2);
+        let whole = filed_at(&preview, &config).unwrap();
+        assert_eq!(whole["message"]["text"], full);
+        assert!(whole["message"].get("text_truncated").is_none());
+        let second = kakao::build_envelope(
+            LONG_ROOM,
+            slug,
+            &read.messages[1],
+            &state::now_kst(),
+            2,
+            kakao::ENGINE_NATIVE,
+        );
+        assert_eq!(sample.message.id, second.message.id);
+        assert_eq!(std::fs::read(saved).unwrap(), original);
+        assert_eq!(
+            long_cycle(dir, &config, &client, &mut runtime)
+                .0
+                .new_messages,
+            0
+        );
+        assert_eq!(expand_calls(&driver), 1);
     }
 
     /// Files off: the first long message

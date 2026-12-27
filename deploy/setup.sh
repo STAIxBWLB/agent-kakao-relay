@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-# setup.sh: agent-kakao-relay installer (idempotent)
-#
-# 한 번 실행하면 relay 바이너리 설치, KakaoTalk 설치, 데이터 폴더
-# 생성, launchd 등록까지 끝난다. GUI 권한/로그인 단계는 스크립트가 열어주는
-# 화면에서 직접 승인해야 한다.
-#
-# 첫 실행 시 데몬이 방 목록이 비어 있는 설정을 만듭니다. 기존 설정은 유지합니다.
-#
-# 사용: ./setup.sh [--with-pmset]
-#   --with-pmset  sudo pmset으로 절전 해제까지 적용 (암호 입력 필요)
+# Install the programs only. The relay handles consent for data and startup.
+# 이 단계는 프로그램만 설치합니다. 방 수집과 로그인 등록은 따로 동의합니다.
 
 set -euo pipefail
 umask 077
@@ -17,19 +9,17 @@ BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$HOME/.agent-kakao-relay"
 BIN_DIR="$INSTALL_DIR/bin"
 BIN="$BIN_DIR/agent-kakao-relay"
-CONFIG="$INSTALL_DIR/config.yaml"
 SERVICE_ID="$(cat "$BUNDLE_DIR/service-id")"
 [[ -n "$SERVICE_ID" ]] || { printf '%s\n' "The service-id file is empty. Restore it before setup." >&2; exit 78; }
-PLIST="$HOME/Library/LaunchAgents/$SERVICE_ID.plist"
 ARCH="$(uname -m)"
 
 log()  { printf '\033[1;34m[setup]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[주의]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[실패]\033[0m %s\n' "$*" >&2; exit 1; }
 
-[[ "$(uname -s)" == "Darwin" ]] || die "macOS 전용 스크립트입니다."
+[[ "$(uname -s)" == "Darwin" ]] || die "macOS required / macOS 전용입니다."
+[[ $# == 0 ]] || die "Usage / 사용법: ./setup.sh"
 
-# Refuse conflicts before Homebrew, installation or signing changes the Mac.
+# Refuse conflicts before installation or signing changes the Mac.
 AKAKAO_LINK="$HOME/.local/bin/akakao"
 check_akakao_link() {
   if [[ -L "$AKAKAO_LINK" ]]; then
@@ -41,43 +31,117 @@ check_akakao_link() {
 }
 check_akakao_link
 
-# 1. Homebrew
-if ! command -v brew >/dev/null 2>&1; then
-  die "Homebrew가 없습니다. https://brew.sh 안내로 설치 후 다시 실행하세요:
-  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
-fi
-log "Homebrew 확인: $(brew --version | head -1)"
+next_steps() {
+  log "Run / 실행: $AKAKAO_LINK permissions"
+  log "Choose a room and data folder / 방 및 저장 경로 선택: $AKAKAO_LINK setup --lang en"
+  log "한국어 안내: $AKAKAO_LINK setup --lang ko"
+}
+previous="$INSTALL_DIR/bin.previous"
+verify_install() {
+  local file
+  [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" ]] ||
+    die "Check the profile owner and directory links / 프로필 소유자와 링크를 확인하세요."
+  if [[ -e "$previous" || -L "$previous" ]]; then
+    die "Interrupted upgrade. Check bin.previous and follow README recovery steps / 이전 설치 폴더를 확인하고 README에 따라 복구하세요."
+  fi
+  [[ ! -L "$BIN_DIR" && -d "$BIN_DIR" && -O "$BIN_DIR" ]] ||
+    die "Check the bin folder and its owner / bin 폴더와 소유자를 확인하세요."
+  [[ ! -L "$BIN_DIR/installed.sha256" && -f "$BIN_DIR/installed.sha256" ]] ||
+    die "Missing bin/installed.sha256. Back up the profile and follow README upgrade steps / 설치 기록이 없습니다. 프로필을 백업하고 README를 확인하세요."
+  for file in "$BIN" "$BIN_DIR/agent-kakao-driver" "$BIN_DIR/installed.sha256"; do
+    [[ ! -L "$file" && -f "$file" && -O "$file" ]] ||
+      die "Check program and receipt ownership and links / 프로그램과 설치 기록의 소유자 및 링크를 확인하세요."
+  done
+  # Never remove unrelated files when retiring the old directory.
+  (shopt -s dotglob nullglob; files=("$BIN_DIR"/*); [[ ${#files[@]} == 3 ]]) ||
+    die "Move unrelated files out of bin first / bin 안의 다른 파일을 먼저 옮기세요."
+  [[ -x "$BIN" && -x "$BIN_DIR/agent-kakao-driver" ]] &&
+    (cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver | cmp -s - installed.sha256) ||
+    die "Check program permissions and hashes against installed.sha256 / 프로그램 실행 권한과 installed.sha256에 기록된 해시를 확인하세요."
+}
 
-# 2. KakaoTalk
-if ! ls /Applications/KakaoTalk.app >/dev/null 2>&1; then
-  log "KakaoTalk 설치 (brew cask)"
-  brew install --cask kakaotalk || warn "KakaoTalk cask 설치 실패. 수동 설치 필요"
+upgrade=false
+recover_profile=false
+restore_link=false
+if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+  if [[ ! -e "$BIN_DIR" && ! -L "$BIN_DIR" && ! -e "$previous" && ! -L "$previous" ]]; then
+    [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" ]] ||
+      die "Check the profile owner and directory links / 프로필 소유자와 링크를 확인하세요."
+    recover_profile=true
+    log "The profile has no bin directory. Install a new pair and keep its other files? / 프로필에 bin 폴더가 없습니다. 다른 파일을 유지하고 새 실행 파일을 설치할까요?"
+  else
+    verify_install
+    upgrade=true
+    if [[ ! -e "$AKAKAO_LINK" && ! -L "$AKAKAO_LINK" ]]; then
+      restore_link=true
+      log "The installed pair and receipt verify. Restore the missing akakao link? / 설치한 프로그램과 기록이 확인되었습니다. 없는 akakao 링크를 복구할까요?"
+    else
+      log "Stop the relay and its login job first. Upgrade both programs? No service will be started or restarted."
+      log "릴레이와 로그인 작업을 먼저 중지하세요. 두 프로그램을 업데이트할까요? 서비스를 시작하거나 재시작하지 않습니다."
+    fi
+  fi
 else
-  log "KakaoTalk 확인"
+  log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
+fi
+log "Source builds use a local signing identity in your login keychain / 소스 빌드는 로그인 키체인의 로컬 서명 인증서를 사용합니다."
+log "Type yes to confirm / 동의하면 예를 입력하세요."
+if ! IFS= read -r consent || [[ "$consent" != yes && "$consent" != 예 ]]; then
+  log "Cancelled / 취소했습니다."
+  exit 0
 fi
 
-# 3. relay 바이너리
-mkdir -p "$BIN_DIR" "$INSTALL_DIR/state"
+# The daemon, onboarding and uninstall lock the receipt. The shell keeps
+# both open file descriptions locked through the directory replacement.
+lock_receipt() {
+  perl -MFcntl=:flock -e '
+    flock(STDIN, LOCK_EX | LOCK_NB) or exit 1;
+    my @opened = stat STDIN;
+    my @current = lstat $ARGV[0];
+    exit 1 unless @current && $opened[0] == $current[0] && $opened[1] == $current[1];
+  ' "$1" || die "Installation busy or changed. Stop the relay and retry / 설치 중이거나 변경됐습니다. 릴레이를 중지하고 다시 시도하세요."
+}
+stage_parent="$HOME"
+if $upgrade; then
+  exec 9< "$BIN_DIR/installed.sha256"
+  lock_receipt "$BIN_DIR/installed.sha256" <&9
+  stage_parent="$INSTALL_DIR"
+fi
+
+if $restore_link; then
+  # Hold the receipt lock while rechecking and restoring only an absent link.
+  verify_install
+  check_akakao_link
+  if [[ ! -e "$AKAKAO_LINK" && ! -L "$AKAKAO_LINK" ]]; then
+    mkdir -p "$(dirname "$AKAKAO_LINK")"
+    ln -s "$BIN" "$AKAKAO_LINK" || die "Could not restore the akakao link / akakao 링크를 복구하지 못했습니다."
+  fi
+  next_steps
+  exit 0
+fi
+
+# Stage both programs and the receipt before changing the profile.
+stage="$(mktemp -d "$stage_parent/.akakao-install.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+BIN_DIR="$stage/bin"
+BIN="$BIN_DIR/agent-kakao-relay"
+mkdir "$BIN_DIR"
 if [[ -x "$BUNDLE_DIR/bin/agent-kakao-relay-$ARCH" ]]; then
-  log "번들 바이너리 설치 ($ARCH)"
+  log "Bundle / 번들 ($ARCH)"
   cp "$BUNDLE_DIR/bin/agent-kakao-relay-$ARCH" "$BIN"
   chmod +x "$BIN"
 elif command -v cargo >/dev/null 2>&1 && [[ -f "$BUNDLE_DIR/../Cargo.toml" ]]; then
-  log "소스 빌드 (cargo)"
+  log "Building from source / 소스 빌드 (cargo)"
   (cd "$BUNDLE_DIR/.." && cargo build --release)
   cp "$BUNDLE_DIR/../target/release/agent-kakao-relay" "$BIN"
 else
-  die "설치할 바이너리가 없습니다. bin/agent-kakao-relay-$ARCH 가 번들에 없고 cargo도 없습니다.
+  die "Install Rust first. 설치할 바이너리가 없습니다. bin/agent-kakao-relay-$ARCH 가 번들에 없고 cargo도 없습니다.
   Clone this repository and run cargo build --release from its root."
 fi
-# Gatekeeper quarantine 제거 (다른 맥에서 복사해 온 경우)
-xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
-
 # Use the same local signing identity for both executables.
 "$BUNDLE_DIR/sign.sh" "$BIN"
 
 "$BIN" --help >/dev/null 2>&1 || die "바이너리 실행 실패. Gatekeeper에 막혔다면: 시스템 설정 > 개인정보 보호 및 보안에서 허용"
-log "relay 바이너리: $BIN"
+log "Relay ready / 릴레이 준비 완료"
 
 # 3b. agent-kakao-driver (유일한 리더: 상태/채팅 목록/읽기/보내기가 전부 이 드라이버
 # 경유. 드라이버가 없으면 모든 수집이 막히므로 설치 실패는 치명적이다).
@@ -91,75 +155,59 @@ if command -v swift >/dev/null 2>&1 && [[ -f "$DRIVER_DIR/Package.swift" ]]; the
   "$DRIVER_DIR/build.sh" --no-install
   cp "$DRIVER_DIR/target/agent-kakao-driver" "$BIN_DIR/agent-kakao-driver"
   "$BUNDLE_DIR/sign.sh" "$BIN_DIR/agent-kakao-driver" "$SERVICE_ID.driver"
-  log "agent-kakao-driver 설치: $BIN_DIR/agent-kakao-driver (Accessibility 권한을 relay와 별도로 한 번 허용해야 한다)"
+  log "Driver ready / 드라이버 준비 완료"
 else
-  die "agent-kakao-driver를 빌드할 수 없습니다. 드라이버는 유일한 리더라 없으면 수집이 전부 멈춥니다. xcode-select --install 로 Xcode command line tools를 설치한 뒤 setup.sh를 다시 실행하세요."
+  die "Install Swift and Xcode command line tools. agent-kakao-driver를 빌드할 수 없습니다. 드라이버는 유일한 리더라 없으면 수집이 전부 멈춥니다. xcode-select --install 로 Xcode command line tools를 설치한 뒤 setup.sh를 다시 실행하세요."
 fi
 
-# Recheck after the build. Never force a link over another command.
+for program in "$BIN" "$BIN_DIR/agent-kakao-driver"; do
+  [[ -f "$program" && ! -L "$program" && -x "$program" ]] ||
+    die "Check staged program permissions / 준비한 실행 파일의 권한을 확인하세요."
+done
+(cd "$BIN_DIR" && shasum -a 256 agent-kakao-relay agent-kakao-driver > installed.sha256)
+# Refuse a profile or link created by another process during the build.
+BIN_DIR="$INSTALL_DIR/bin"
+BIN="$BIN_DIR/agent-kakao-relay"
 check_akakao_link
-if [[ ! -L "$AKAKAO_LINK" ]]; then
-  mkdir -p "$(dirname "$AKAKAO_LINK")"
-  ln -s "$BIN" "$AKAKAO_LINK"
-fi
-log "akakao link: $AKAKAO_LINK"
+upgrade_install() {
+  verify_install
+  if cmp -s "$stage/bin/installed.sha256" "$BIN_DIR/installed.sha256"; then
+    log "Already installed. No changes / 이미 설치되어 있습니다. 변경 사항이 없습니다."
+    return
+  fi
+  lock_receipt "$BIN_DIR/installed.sha256" <&9
+  exec 8< "$stage/bin/installed.sha256"
+  lock_receipt "$stage/bin/installed.sha256" <&8
+  # Each rename moves a complete pair with its receipt. The old directory
+  # stays outside the disposable stage until the new pair is in place.
+  mv "$BIN_DIR" "$previous"
+  if ! mv "$stage/bin" "$BIN_DIR"; then
+    if [[ ! -e "$BIN_DIR" && ! -L "$BIN_DIR" ]]; then
+      mv "$previous" "$BIN_DIR" || die "Restore bin.previous as bin / bin.previous를 bin으로 복구하세요."
+    fi
+    die "Upgrade failed. Check bin before retrying / 업데이트 실패. bin 폴더를 확인하세요."
+  fi
+  rm "$previous/agent-kakao-relay" "$previous/agent-kakao-driver" "$previous/installed.sha256"
+  rmdir "$previous"
+  log "Upgraded. Start the relay when ready / 업데이트했습니다. 준비되면 릴레이를 시작하세요."
+}
 
-# 4. Only the daemon seeds a missing config. Never start a second relay to
-# write it or copy rooms from the documentation example.
-BUS_ROOT=""
-if [[ -f "$CONFIG" ]]; then
-  log "기존 config 유지: $CONFIG"
-  BUS_ROOT="$(sed -n 's/^sync_root:[[:space:]]*//p' "$CONFIG" | head -1 \
-  | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")"
+if $upgrade; then
+  upgrade_install
 else
-  log "첫 실행 시 빈 방 목록으로 시작합니다: $CONFIG"
+  if $recover_profile; then
+    [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" &&
+       ! -e "$BIN_DIR" && ! -L "$BIN_DIR" && ! -e "$previous" && ! -L "$previous" ]] ||
+      die "Profile changed during setup. Keep it and review its files / 설치 중 프로필이 바뀌었습니다. 파일을 보존하고 확인하세요."
+  else
+    [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] ||
+      die "Profile appeared during setup. Keep it and review its files / 설치 중 프로필이 생겼습니다. 파일을 보존하고 확인하세요."
+    mkdir "$INSTALL_DIR"
+  fi
+  mv "$stage/bin" "$BIN_DIR"
+  if [[ ! -L "$AKAKAO_LINK" ]]; then
+    mkdir -p "$(dirname "$AKAKAO_LINK")"
+    ln -s "$BIN" "$AKAKAO_LINK"
+  fi
 fi
-
-# 5. 데이터 폴더
-[[ -n "$BUS_ROOT" ]] || BUS_ROOT="$HOME/kakao-relay-data"
-# shellcheck disable=SC2088  # the literal ~ from the config is what is compared
-if [[ "$BUS_ROOT" == "~" || "$BUS_ROOT" == "~/"* ]]; then BUS_ROOT="$HOME${BUS_ROOT:1}"; fi
-mkdir -p "$BUS_ROOT/status" "$BUS_ROOT/rooms" "$BUS_ROOT/messages" \
-         "$BUS_ROOT/media/_incoming" \
-         "$BUS_ROOT/outbox/pending" "$BUS_ROOT/outbox/attachments" "$BUS_ROOT/outbox/done"
-log "데이터 폴더: $BUS_ROOT"
-
-# 6. launchd 등록
-"$BIN" install >/dev/null
-if launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
-  log "launchd 등록 (bootstrap): $SERVICE_ID"
-else
-  launchctl unload "$PLIST" 2>/dev/null || true
-  launchctl load "$PLIST"
-  log "launchd 등록 (load): $SERVICE_ID"
-fi
-
-# 7. 절전 해제 (옵션)
-if [[ "${1:-}" == "--with-pmset" ]]; then
-  log "pmset 적용: sleep 0, displaysleep 15, powernap off"
-  sudo pmset -a sleep 0 displaysleep 15 powernap 0
-else
-  warn "절전 해제는 수동 단계입니다: sudo pmset -a sleep 0 displaysleep 15 (또는 --with-pmset)"
-fi
-
-# 8. Accessibility 안내 화면 열기
-log "Accessibility 설정 화면을 엽니다. agent-kakao-relay, agent-kakao-driver (또는 터미널)을 허용하세요."
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" || true
-
-cat <<EOF
-
-================================================================
-다음 GUI 단계를 완료하세요 (README.ko.md 참조):
-  1. Accessibility: agent-kakao-relay, agent-kakao-driver 허용 (지금 열린 화면)
-  2. KakaoTalk 실행 -> 로그인 (주의: 다른 맥의 카카오톡은 로그아웃될 수 있음)
-  3. 파일 수집을 켤 때만: KakaoTalk의 다운로드 폴더와 config의
-     files.download_dir를 같은 폴더로 지정하고 files.enabled와 방별 files_allowed 활성화
-  4. http://127.0.0.1:8787 에서 ~/.agent-kakao-relay/ui.token 파일 또는 설정에
-     지정한 토큰을 입력한 뒤 관리 방 선택 또는 정확한 이름 검증 후 추가
-================================================================
-EOF
-
-# 9. 자가 점검 (doctor): Accessibility/Automation 프롬프트가 지금 뜬다.
-# 위 1번 화면이 열려 있고 사람이 맥 앞에 있는 지금이 승인하기 가장 좋은 순간이다.
-log "doctor 점검 실행 중 (권한 프롬프트가 뜨면 지금 허용하세요)..."
-"$BIN" doctor || warn "doctor가 문제를 보고했습니다. 권한 문제이거나 KakaoTalk 상태(로그인 화면, 실행 안 됨)일 수 있으니 위 출력의 Attention 항목과 'KakaoTalk' 줄을 확인하고, 권한을 허용하거나 로그인한 뒤 재실행: $BIN doctor"
+next_steps
