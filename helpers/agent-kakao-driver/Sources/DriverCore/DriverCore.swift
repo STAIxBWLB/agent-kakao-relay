@@ -465,13 +465,15 @@ public func titleIsPart(_ rows: [RowRead], title: String) -> Bool {
 }
 
 /// Whether a window titled `windowTitle` can be the window of the room
-/// listed as `title`: the same title, none, or one part of it (measured on
-/// KakaoTalk 26.11). This only narrows a choice made on other evidence; the
-/// same part is often another room's whole title. nil, a title that could not
-/// be read, never fits: it could be any window's, the main one included.
+/// listed as `title`: the same title or one part of it (measured on KakaoTalk
+/// 26.11). This only narrows a choice made on other evidence; the same part is
+/// often another room's whole title. An empty title never fits: it names no
+/// room, and the start screen of an open chat has it. Neither does nil, a
+/// title that could not be read: it could be any window's, the main one
+/// included.
 public func windowTitleFits(_ windowTitle: String?, title: String) -> Bool {
-    guard let shown = windowTitle.map(normalizedTitle) else { return false }
-    return shown.isEmpty || shown == normalizedTitle(title) || titleParts(title).contains(shown)
+    guard let shown = windowTitle.map(normalizedTitle), !shown.isEmpty else { return false }
+    return shown == normalizedTitle(title) || titleParts(title).contains(shown)
 }
 
 /// One KakaoTalk window as read after `open` posted Return.
@@ -508,8 +510,11 @@ public func windowAfterReturn(_ windows: [WindowAfterReturn], title: String) -> 
     let new = chats.filter { windows[$0].isNew }
     if new.count > 1 { return .refuse("\(new.count) windows opened") }
     guard let found = new.first ?? chats.first(where: { windows[$0].isKey }) else { return .nothingYet }
-    guard windows[found].title != nil else { return .nothingYet }
-    guard windowTitleFits(windows[found].title, title: title) else {
+    guard let shown = windows[found].title else { return .nothingYet }
+    if normalizedTitle(shown).isEmpty {
+        return .refuse("the window that opened has no title; an open chat without a conversation looks like this")
+    }
+    guard windowTitleFits(shown, title: title) else {
         return .refuse("the window that opened has another room's title")
     }
     return .window(found)

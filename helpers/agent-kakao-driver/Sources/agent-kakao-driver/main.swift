@@ -44,7 +44,7 @@
 // `open` ties a window to the room only by its own Return on the one matching
 // row: the single chat window that appears after it, else the chat window
 // that becomes the key window; its title must be the row's, one of the row's
-// comma-separated parts or empty, and hold for a second. More than one new
+// comma-separated parts, and hold for a second. More than one new
 // window or any other title is `[REFUSED]`, and nothing more is posted. Opening
 // a room can also make KakaoTalk rename its chat-list row (seen on groups not
 // opened for a long time); that refusal names the row's new title. A
@@ -1706,7 +1706,7 @@ func openBySelecting(
 }
 
 /// How long a window accepted on other evidence than its title must keep that
-/// title: a title still being filled in would otherwise pass as empty.
+/// title: a title still being filled in would otherwise pass as one part of it.
 let titleSettleSeconds = 1.0
 
 // MARK: - send

@@ -1736,11 +1736,11 @@ let longHash = sha256Hex(longPreview)
 
 @Test func aWindowTitleFitsTheListTitleItCanBelongTo() {
     let title = "Alpha Kim, Beta Lee"
-    for shown in ["Beta Lee", "Alpha Kim", "", "Alpha  Kim, Beta Lee "] {
+    for shown in ["Beta Lee", "Alpha Kim", "Alpha  Kim, Beta Lee "] {
         #expect(windowTitleFits(shown, title: title), "\(shown)")
     }
     #expect(!windowTitleFits(nil, title: title), "a title that could not be read")
-    for shown in ["Beta", "Lee", "Kim, Beta", "Gamma Park", "Alpha Kim, Beta Lee, Gamma Park"] {
+    for shown in ["", " ", "Beta", "Lee", "Kim, Beta", "Gamma Park", "Alpha Kim, Beta Lee, Gamma Park"] {
         #expect(!windowTitleFits(shown, title: title), "\(shown)")
     }
     #expect(!windowTitleFits("Beta Lee", title: "Beta"))
@@ -1767,7 +1767,6 @@ let longHash = sha256Hex(longPreview)
     // Another room's window with the fitting title was there and stays behind.
     #expect(windowAfterReturn([main, other], title: title) == .nothingYet)
     #expect(windowAfterReturn([main, other, window("Beta Lee", new: true)], title: title) == .window(2))
-    #expect(windowAfterReturn([main, other, window("", new: true)], title: title) == .window(2))
     // A failed title read is not an empty title: a new window, or the main
     // window still key after the Return, is not the room's on that evidence.
     #expect(windowAfterReturn([main, other, window(nil, new: true)], title: title) == .nothingYet)
@@ -1780,6 +1779,8 @@ let longHash = sha256Hex(longPreview)
     for windows in [
         [main, window("Gamma Park", new: true)],
         [mainBehind, window("Gamma Park", key: true)],
+        [main, other, window("", new: true)],
+        [mainBehind, window(" ", key: true)],
         [main, window("Beta Lee", new: true), window("Beta Lee", new: true)],
     ] {
         guard case .refuse = windowAfterReturn(windows, title: title) else {
