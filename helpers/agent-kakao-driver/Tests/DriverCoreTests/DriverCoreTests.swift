@@ -1784,6 +1784,13 @@ let longHash = sha256Hex(longPreview)
     }
 }
 
+@Test func aRoomRenamedWhileOpeningIsNamedInTheRefusal() {
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "New Name, Sam")?.contains("'New Name, Sam'") == true)
+    #expect(renamedRefusal(title: "Room", rowTitle: "Room") == nil)
+    #expect(renamedRefusal(title: "Room", rowTitle: nil) == nil)
+    #expect(renamedRefusal(title: "Room", rowTitle: "") == nil)
+}
+
 @Test func aWindowNumberNeedsOneWindowWithTheFrame() {
     let frame = CGRect(x: 100, y: 80, width: 760, height: 900)
     let near = frame.offsetBy(dx: 0.5, dy: -0.5)

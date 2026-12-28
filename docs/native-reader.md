@@ -22,6 +22,7 @@ cargo run --example native_extract -- fixtures/native/korean-times.json
 - A room is addressed by its exact title, compared in Unicode NFC. If two rows have the title, the driver refuses with `[AMBIGUOUS]` unless `--kind direct` or `--kind group` leaves one.
 - KakaoTalk can title a room's window differently from its chat-list row. The window of a two-person group can show one of the names or no title. When the title does not single out the window, `open` returns its number as `window`. The relay passes that number to the room's later commands as `--window N` until the next `open`. The room keeps its chat-list title everywhere else.
 - `open` accepts such a window only as the result of its own Return on the one matching row. The window is the single chat window that appears, or else the one that becomes the key window. Its title must be the row's title, one comma-separated part of it or empty, and must stay the same for one second. Any other result is `[REFUSED]`.
+- Opening a group that has not been opened for a long time can make KakaoTalk rename its chat-list row. `open` then refuses and names the new title when the window shows it at once. When the rename comes later, the next command reports a missing window or row. Configure the room again under its new title.
 - An open window whose title is also part of another row's title is not trusted by title alone. `open` then selects the row.
 - `send` still requires a window with the exact room title and refuses these rooms with `[REFUSED]`.
 

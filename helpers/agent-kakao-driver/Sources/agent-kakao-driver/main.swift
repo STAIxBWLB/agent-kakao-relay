@@ -45,7 +45,9 @@
 // row: the single chat window that appears after it, else the chat window
 // that becomes the key window; its title must be the row's, one of the row's
 // comma-separated parts or empty, and hold for a second. More than one new
-// window or any other title is `[REFUSED]`, and nothing more is posted. A
+// window or any other title is `[REFUSED]`, and nothing more is posted. Opening
+// a room can also make KakaoTalk rename its chat-list row (seen on groups not
+// opened for a long time); that refusal names the row's new title. A
 // window that was already open is taken by title alone only when it has the
 // exact title and that title is not one part of another row's.
 // `send` takes no `--window` and still needs the exact window title.
@@ -1693,7 +1695,9 @@ func openBySelecting(
                 "[REFUSED] the window opened for '\(title)' does not have that title; sending needs it (scan \(scan.ms) ms)")
         }
     }
-    if case .refuse(let reason) = outcome { fail("[REFUSED] \(reason) ('\(title)', scan \(scan.ms) ms)") }
+    if case .refuse(let reason) = outcome {
+        fail("[REFUSED] \(renamedRefusal(title: title, rowTitle: rowTitle(target).read.title) ?? reason) ('\(title)', scan \(scan.ms) ms)")
+    }
     fail("[WINDOW_NOT_READY] chat window for '\(title)' did not open (scan \(scan.ms) ms)")
 }
 

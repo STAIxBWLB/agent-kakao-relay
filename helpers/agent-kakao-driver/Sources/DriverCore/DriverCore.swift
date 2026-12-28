@@ -512,6 +512,14 @@ public func windowAfterReturn(_ windows: [WindowAfterReturn], title: String) -> 
     return .window(found)
 }
 
+/// Why the opened window's title does not fit when KakaoTalk renamed the
+/// room's own row as it opened; nil when the row still has `title` or cannot
+/// be read.
+public func renamedRefusal(title: String, rowTitle: String?) -> String? {
+    guard let now = rowTitle.map(normalizedTitle), !now.isEmpty, now != normalizedTitle(title) else { return nil }
+    return "KakaoTalk renamed the room in the chat list when it opened; its title is now '\(now)'"
+}
+
 /// Same frame to the point: Accessibility and the window server report a
 /// window's frame in the same coordinates.
 public func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
