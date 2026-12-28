@@ -441,7 +441,94 @@ public func planOpen(
     if windowPresent && titled.count > 1 {
         return .ambiguous("a window titled \(named) is open and another chat-list row shares the title")
     }
-    return windowPresent ? .existing : .listSelect(row: row)
+    // A window titled like this may belong to a room whose title only
+    // contains this one: no adoption by title, the row decides.
+    return windowPresent && !titleIsPart(rows, title: title) ? .existing : .listSelect(row: row)
+}
+
+/// The `, `-separated parts of a chat-list title, normalized; one part when
+/// the title has no separator.
+func titleParts(_ title: String) -> [String] {
+    normalizedTitle(title).components(separatedBy: ", ")
+}
+
+/// Whether `title` is one part of another row's title. KakaoTalk 26.11 may
+/// title the window of the room listed as `X, Y` just `Y`, so a window
+/// titled `Y` is then no proof of the room listed as `Y`.
+public func titleIsPart(_ rows: [RowRead], title: String) -> Bool {
+    let wanted = normalizedTitle(title)
+    return rows.contains { row in
+        guard let other = row.title else { return false }
+        let parts = titleParts(other)
+        return parts.count > 1 && parts.contains(wanted)
+    }
+}
+
+/// Whether a window titled `windowTitle` can be the window of the room
+/// listed as `title`: the same title, none, or one part of it (measured on
+/// KakaoTalk 26.11). This only narrows a choice made on other evidence; the
+/// same part is often another room's whole title.
+public func windowTitleFits(_ windowTitle: String?, title: String) -> Bool {
+    let shown = normalizedTitle(windowTitle ?? "")
+    return shown.isEmpty || shown == normalizedTitle(title) || titleParts(title).contains(shown)
+}
+
+/// One KakaoTalk window as read after `open` posted Return.
+public struct WindowAfterReturn: Equatable {
+    public var title: String?
+    /// A standard window other than the main window.
+    public var isChat: Bool
+    /// Not in the window list read right before the Return.
+    public var isNew: Bool
+    public var isKey: Bool
+
+    public init(title: String?, isChat: Bool, isNew: Bool, isKey: Bool) {
+        self.title = title
+        self.isChat = isChat
+        self.isNew = isNew
+        self.isKey = isKey
+    }
+}
+
+public enum ReturnOutcome: Equatable {
+    /// Nothing opened and no chat window became key yet.
+    case nothingYet
+    case window(Int)
+    case refuse(String)
+}
+
+/// The window the Return on the room's row led to: the one new chat window,
+/// or, with none, the chat window that is key now (the main window was key
+/// right before the Return, so the Return brought it forward). Its title must
+/// also fit the room's.
+public func windowAfterReturn(_ windows: [WindowAfterReturn], title: String) -> ReturnOutcome {
+    let chats = windows.indices.filter { windows[$0].isChat }
+    let new = chats.filter { windows[$0].isNew }
+    if new.count > 1 { return .refuse("\(new.count) windows opened") }
+    guard let found = new.first ?? chats.first(where: { windows[$0].isKey }) else { return .nothingYet }
+    guard windowTitleFits(windows[found].title, title: title) else {
+        return .refuse("the window that opened has another room's title")
+    }
+    return .window(found)
+}
+
+/// Same frame to the point: Accessibility and the window server report a
+/// window's frame in the same coordinates.
+public func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+    abs(a.minX - b.minX) <= 1 && abs(a.minY - b.minY) <= 1
+        && abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1
+}
+
+/// The number of the one window-server window with `frame`. When several
+/// share it, the one not in `known` (the numbers read before it opened); nil
+/// when that is not exactly one either.
+public func windowNumber(
+    _ windows: [(number: Int, frame: CGRect)], frame: CGRect, known: Set<Int>
+) -> Int? {
+    let same = windows.filter { sameFrame($0.frame, frame) }.map(\.number)
+    if same.count == 1 { return same[0] }
+    let new = same.filter { !known.contains($0) }
+    return new.count == 1 ? new[0] : nil
 }
 
 /// The rows `planOpen` counts: titled exactly `title` and, with a `kind`,
@@ -1502,6 +1589,8 @@ public struct ExpandRequest: Equatable {
     public var limit: Int
     public var rowsSHA256: String
     public var previewSHA256: String
+    /// `open`'s window number, for a room whose window has another title.
+    public var window: Int?
 }
 
 public struct ArgumentError: Error, Equatable {
@@ -1510,15 +1599,15 @@ public struct ArgumentError: Error, Equatable {
 
 /// Parse `expand`'s arguments: one room title, `--index` (0 or more),
 /// `--limit` (1 or more, the read's), `--rows-sha256` (the read's
-/// `rows_sha256`) and `--preview-sha256`, both 64 lowercase hex digits,
-/// each once.
+/// `rows_sha256`) and `--preview-sha256`, both 64 lowercase hex digits, and
+/// optionally `--window` (`open`'s window number), each once.
 public func parseExpandArguments(_ arguments: [String]) -> Result<ExpandRequest, ArgumentError> {
-    let usage = "expand needs <room> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX"
+    let usage = "expand needs <room> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX [--window N]"
     var positional: [String] = []
     var values: [String: String] = [:]
     var rest = arguments.makeIterator()
     while let argument = rest.next() {
-        guard ["--index", "--limit", "--rows-sha256", "--preview-sha256"].contains(argument) else {
+        guard ["--index", "--limit", "--rows-sha256", "--preview-sha256", "--window"].contains(argument) else {
             positional.append(argument)
             continue
         }
@@ -1536,8 +1625,14 @@ public func parseExpandArguments(_ arguments: [String]) -> Result<ExpandRequest,
     guard hex(rows), hex(hash) else {
         return .failure(ArgumentError(message: "\(usage) (each hash must be 64 lowercase hex digits)"))
     }
+    let window = values["--window"].flatMap(Int.init)
+    guard values["--window"] == nil || window != nil else {
+        return .failure(ArgumentError(message: "\(usage) (--window must be a number)"))
+    }
     return .success(
-        ExpandRequest(title: title, index: index, limit: limit, rowsSHA256: rows, previewSHA256: hash))
+        ExpandRequest(
+            title: title, index: index, limit: limit, rowsSHA256: rows, previewSHA256: hash,
+            window: window))
 }
 
 /// Why `expand` may not press: the room window is not exactly one

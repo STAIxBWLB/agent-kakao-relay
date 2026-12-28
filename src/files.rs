@@ -34,11 +34,12 @@
 //!
 //! `Save As` opens a panel and is never pressed.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use jiff::civil::Date;
@@ -2405,8 +2406,69 @@ pub(crate) fn run_driver(
     run_driver_with_input(binary, args, None, timeout)
 }
 
+/// The window each room's last `open` named, by driver and room. KakaoTalk can
+/// title a room's window differently from its chat-list row, so `open` then
+/// answers with the window's number and every later command for the room
+/// carries it (`--window`).
+static ROOM_WINDOWS: Mutex<BTreeMap<(PathBuf, String), u64>> = Mutex::new(BTreeMap::new());
+
+/// The subcommands that act on the window `open` left for a room. `send` opens
+/// the room itself and takes no window.
+const WINDOW_COMMANDS: [&str; 7] = [
+    "read",
+    "rows",
+    "scroll-bottom",
+    "press-save",
+    "download-photo",
+    "expand",
+    "close",
+];
+
+fn room_windows() -> MutexGuard<'static, BTreeMap<(PathBuf, String), u64>> {
+    ROOM_WINDOWS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// `run_driver` with text for `send` or a file target for `press-save` on stdin.
+/// The one place that runs the driver, so it also keeps `ROOM_WINDOWS`: an
+/// `open` replaces the room's entry, and no entry means the title is enough.
 pub(crate) fn run_driver_with_input(
+    binary: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let (Some(&command), Some(&room)) = (args.first(), args.get(1)) else {
+        return run_driver_command(binary, args, input, timeout);
+    };
+    let key = (binary.to_path_buf(), room.to_string());
+    if command == "open" {
+        room_windows().remove(&key);
+        let reply = run_driver_command(binary, args, input, timeout)?;
+        #[derive(Deserialize)]
+        struct Opened {
+            window: Option<u64>,
+        }
+        if let Ok(Opened {
+            window: Some(window),
+        }) = serde_json::from_str(&reply)
+        {
+            room_windows().insert(key, window);
+        }
+        return Ok(reply);
+    }
+    let window = WINDOW_COMMANDS
+        .contains(&command)
+        .then(|| room_windows().get(&key).copied())
+        .flatten()
+        .map(|window| window.to_string());
+    let Some(window) = window else {
+        return run_driver_command(binary, args, input, timeout);
+    };
+    let args = [args, &["--window", window.as_str()]].concat();
+    run_driver_command(binary, &args, input, timeout)
+}
+
+fn run_driver_command(
     binary: &Path,
     args: &[&str],
     input: Option<&[u8]>,
@@ -8623,6 +8685,59 @@ esac
                 "scroll-bottom 방",
                 "press-save 방 v2:7",
                 "close 방",
+            ]
+        );
+    }
+
+    /// The window number `open` returns goes to that room's later commands
+    /// only, until its next `open`.
+    #[cfg(unix)]
+    #[test]
+    fn a_rooms_commands_carry_the_window_its_open_named() {
+        let temp = TempDir::new().unwrap();
+        let binary = fake_helper(
+            temp.path(),
+            "fake-axhelper",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.args"
+if [ "$1" = open ] && [ -e "$0.named" ]; then
+  printf '{"ok":true,"window":42}\n'
+else
+  printf '{"ok":true}\n'
+fi
+"#,
+        );
+        let named = temp.path().join("fake-axhelper.named");
+        let run = |args: &[&str]| run_driver(&binary, args, HELPER_TIMEOUT).unwrap();
+        let ui = AxHelperUi {
+            binary: binary.clone(),
+            snapshot_dir: None,
+            accept_nonfriend_warning: false,
+        };
+
+        fs::write(&named, "").unwrap();
+        run(&["open", "Alpha Kim, Beta Lee"]);
+        run(&["read", "Alpha Kim, Beta Lee", "--limit", "5"]);
+        ui.scroll_to_bottom("Alpha Kim, Beta Lee").unwrap();
+        ui.scroll_to_bottom("Beta Lee").unwrap();
+        run(&["send", "Alpha Kim, Beta Lee"]);
+        ui.close_window("Alpha Kim, Beta Lee").unwrap();
+        fs::remove_file(&named).unwrap();
+        run(&["open", "Alpha Kim, Beta Lee"]);
+        ui.close_window("Alpha Kim, Beta Lee").unwrap();
+
+        let args = fs::read_to_string(binary.with_extension("args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                "open Alpha Kim, Beta Lee",
+                "read Alpha Kim, Beta Lee --limit 5 --window 42",
+                "scroll-bottom Alpha Kim, Beta Lee --window 42",
+                "scroll-bottom Beta Lee",
+                "send Alpha Kim, Beta Lee",
+                "close Alpha Kim, Beta Lee --window 42",
+                "open Alpha Kim, Beta Lee",
+                "close Alpha Kim, Beta Lee",
             ]
         );
     }

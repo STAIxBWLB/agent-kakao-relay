@@ -31,6 +31,25 @@
 //   agent-kakao-driver send-image ...
 //   agent-kakao-driver expand <window title> --index N --limit N --rows-sha256 HEX --preview-sha256 HEX
 //
+// A room is named by its chat-list title, but KakaoTalk may title its window
+// differently: a two-person group can show one of the names, or nothing. When
+// the title does not single out the window, `open` adds "window":N, the
+// WindowServer number of the room's window, and `rows`, `press-save`,
+// `scroll-bottom`, `close`, `read`, `download-photo` and `expand` take it as
+// `--window N`. With it, "the window titled exactly the room" below is the
+// one standard window, not the main window, whose frame is that window's now
+// (a number has no public link to an accessibility element) and whose title
+// still fits the room's as for `open` below; none, or more than one, is
+// refused. `read` then prints the given title as "chat".
+// `open` ties a window to the room only by its own Return on the one matching
+// row: the single chat window that appears after it, else the chat window
+// that becomes the key window; its title must be the row's, one of the row's
+// comma-separated parts or empty, and hold for a second. More than one new
+// window or any other title is `[REFUSED]`, and nothing more is posted. A
+// window that was already open is taken by title alone only when it has the
+// exact title and that title is not one part of another row's.
+// `send` takes no `--window` and still needs the exact window title.
+//
 // `open <title> [--kind direct|group]` prints {"ok":true,"title":..,
 // "opened":bool,"strategy":..,"tried":[..],"unreadable_rows":N,"rescans":N,
 // "scan_ms":N,"passes_ms":[N,..],"list_rows":N,"activation_ms":N[,"kind":..]}
@@ -209,6 +228,8 @@ struct Args {
     let snapshotDir: String?
     /// `press-save`: answer the observed non-friend download warning.
     let acceptNonfriendWarning: Bool
+    /// `open`'s window number, for a room whose window has another title.
+    let window: Int?
     /// `send`, test only: seconds to sleep right before the last guard read
     /// before the press.
     let pauseBeforePress: Double?
@@ -223,6 +244,7 @@ struct Args {
         var kind: String?
         var snapshotDir: String?
         var acceptNonfriendWarning = false
+        var window: Int?
         var pauseBeforePress: Double?
         var rest = leading.remaining.makeIterator()
         while let arg = rest.next() {
@@ -235,6 +257,11 @@ struct Args {
                 guard let dir = rest.next() else { fail("--snapshot-dir needs a directory") }
                 snapshotDir = dir
             case "--accept-nonfriend-warning": acceptNonfriendWarning = true
+            case "--window":
+                guard let number = rest.next().flatMap(Int.init) else {
+                    fail("[REFUSED] --window needs a window number")
+                }
+                window = number
             case "--pause-before-press":
                 guard let seconds = rest.next().flatMap(Double.init), seconds >= 0 else {
                     fail("--pause-before-press needs a number of seconds")
@@ -246,7 +273,8 @@ struct Args {
         return Args(
             command: command, positional: positional, last: last, limit: limit,
             keepWindow: keepWindow, kind: kind, snapshotDir: snapshotDir,
-            acceptNonfriendWarning: acceptNonfriendWarning, pauseBeforePress: pauseBeforePress)
+            acceptNonfriendWarning: acceptNonfriendWarning, window: window,
+            pauseBeforePress: pauseBeforePress)
     }
 
     /// `--kind`, for `open` and `send`.
@@ -387,6 +415,10 @@ func boxedValue(_ value: AnyObject?, _ type: AXValueType) -> AXValue? {
     return AXValueGetType(boxed) == type ? boxed : nil
 }
 
+extension Frame {
+    var rect: CGRect { CGRect(x: x, y: y, width: w, height: h) }
+}
+
 func frame(_ attrs: [String: AnyObject]) -> Frame? {
     var origin = CGPoint.zero
     var size = CGSize.zero
@@ -501,6 +533,50 @@ func mainWindow(in app: AXUIElement) -> AXUIElement? {
     elements(app, "AXWindows").first {
         text($0, "AXTitle") == "KakaoTalk" && isStandardWindow($0)
     }
+}
+
+/// KakaoTalk's on-screen windows as the window server lists them: number and
+/// frame, which need no Screen Recording permission.
+func serverWindows(of app: AXUIElement) -> [(number: Int, frame: CGRect)] {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(app, &pid) == .success else { return [] }
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    return list.compactMap { info in
+        guard info[kCGWindowOwnerPID as String] as? Int == Int(pid),
+            info[kCGWindowLayer as String] as? Int == 0,
+            let number = info[kCGWindowNumber as String] as? Int,
+            let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds)
+        else { return nil }
+        return (number, frame)
+    }
+}
+
+/// A standard window that is not the main one.
+func isChatWindow(_ element: AXUIElement) -> Bool {
+    isStandardWindow(element) && text(element, "AXTitle") != "KakaoTalk"
+}
+
+/// The windows among `windows` that are the room's: those titled exactly
+/// `title`, or with `number` (from `open`) the chat windows with that
+/// window's frame and a title that fits. Callers act only on exactly one.
+func roomWindows(
+    _ title: String, number: Int?, among windows: [AXUIElement], in app: AXUIElement
+) -> [AXUIElement] {
+    guard let number else {
+        let wanted = nfc(title)
+        return windows.filter { nfc(text($0, "AXTitle") ?? "") == wanted }
+    }
+    guard let wanted = serverWindows(of: app).first(where: { $0.number == number })?.frame else { return [] }
+    return windows.filter { window in
+        isChatWindow(window) && windowTitleFits(text(window, "AXTitle"), title: title)
+            && frame(window).map { sameFrame($0.rect, wanted) } ?? false
+    }
+}
+
+func roomWindows(_ title: String, number: Int?, in app: AXUIElement) -> [AXUIElement] {
+    roomWindows(title, number: number, among: elements(app, "AXWindows"), in: app)
 }
 
 func requireWindow(_ title: String, in app: AXUIElement) -> AXUIElement {
@@ -625,7 +701,15 @@ func rowInfo(_ row: AXUIElement) -> RowInfo {
 // MARK: - Subcommands
 
 func commandRows(_ args: Args) {
-    let window = requireWindow(args.title(), in: kakaoElement())
+    let app = kakaoElement()
+    let window: AXUIElement
+    if args.window == nil {
+        window = requireWindow(args.title(), in: app)
+    } else {
+        let found = roomWindows(args.title(), number: args.window, in: app)
+        if let problem = roomWindowRefusal(found.map(windowSummary)) { fail(problem) }
+        window = found[0]
+    }
     let table = messageTable(window)
     let transcript = firstDescendant(of: window, role: "AXScrollArea").flatMap { frame($0) }
     let roots = children(table).filter { role($0) == "AXRow" }
@@ -678,7 +762,7 @@ func commandPressSave(_ args: Args) {
     // window the press opens apart from the ones already there. The
     // Save goes only to the one standard window titled exactly the room.
     let before = elements(app, "AXWindows")
-    let titled = before.filter { nfc(text($0, "AXTitle") ?? "") == title }
+    let titled = roomWindows(title, number: args.window, among: before, in: app)
     if let problem = roomWindowRefusal(titled.map(windowSummary)) {
         fail("[REFUSED] \(problem) ('\(title)')")
     }
@@ -872,8 +956,8 @@ func commandScrollBottom(_ args: Args) {
     let running = kakaoApp()
     // KakaoTalk's AX window list reads empty while it is not frontmost.
     activate(running)
-    _ = waitFor(1) { !titledWindows(title, in: app).isEmpty }
-    let windows = titledWindows(title, in: app)
+    _ = waitFor(1) { !roomWindows(title, number: args.window, in: app).isEmpty }
+    let windows = roomWindows(title, number: args.window, in: app)
     let front = kakaoFrontmost(running)
     if let problem = scrollRefusal(
         windows.map(windowSummary), kakaoFrontmost: front,
@@ -961,11 +1045,15 @@ func pressClose(_ window: AXUIElement) -> Bool {
 /// own sheet counts here: a dialog elsewhere would leave every later room's
 /// window open, and closing another room's window cannot reach it; the
 /// relay skips closing a room still awaiting a confirmation.
-func closeWindow(titled title: String, in app: AXUIElement) -> (closed: Int, error: String?) {
+func closeWindow(titled title: String, number: Int? = nil, in app: AXUIElement) -> (closed: Int, error: String?) {
     if nfc(title) == "KakaoTalk" {
         return (0, "refusing to close KakaoTalk's main window")
     }
-    guard let target = window(titled: title, in: app) else { return (0, nil) }
+    let found = roomWindows(title, number: number, in: app)
+    guard let target = found.first else { return (0, nil) }
+    if number != nil && found.count > 1 {
+        return (0, "[REFUSED] \(found.count) windows match the room's ('\(title)')")
+    }
     guard isStandardWindow(target) else {
         return (0, "refusing to close non-standard KakaoTalk window \"\(title)\"")
     }
@@ -976,14 +1064,14 @@ func closeWindow(titled title: String, in app: AXUIElement) -> (closed: Int, err
         return (0, "window \"\(title)\" has no close button")
     }
     for _ in 0..<10 {
-        if window(titled: title, in: app) == nil { return (1, nil) }
+        if !elements(app, "AXWindows").contains(where: { CFEqual($0, target) }) { return (1, nil) }
         usleep(200_000)
     }
     return (0, "window \"\(title)\" is still open after pressing its close button")
 }
 
 func commandClose(_ args: Args) {
-    let result = closeWindow(titled: args.title(), in: kakaoElement())
+    let result = closeWindow(titled: args.title(), number: args.window, in: kakaoElement())
     if let problem = result.error { fail(problem) }
     emit(["ok": true, "closed": result.closed])
 }
@@ -1227,6 +1315,8 @@ let minimumChatSize = CGSize(width: 760, height: 900)
 struct OpenedRoom {
     let chat: AXUIElement?
     let title: String
+    /// The window's number, when its title alone does not single it out.
+    var number: Int?
     let strategy: String
     /// The window appeared after this call's Return on the room's row (not
     /// an adopted `existing` window, nor one that appeared before any input).
@@ -1282,12 +1372,13 @@ func timed<T>(_ passes: inout [Int], _ pass: () -> T) -> T {
 }
 
 /// The title KakaoTalk shows on the room's window, else the one asked for.
+/// With a number, the chat-list title: the window's own differs.
 func windowTitle(_ room: OpenedRoom) -> String {
-    nfc(room.chat.flatMap { text($0, "AXTitle") } ?? room.title)
+    room.number == nil ? nfc(room.chat.flatMap { text($0, "AXTitle") } ?? room.title) : room.title
 }
 
 func commandOpen(_ args: Args) {
-    let room = openRoom(title: nfc(args.title()), kind: args.roomKind())
+    let room = openRoom(title: nfc(args.title()), kind: args.roomKind(), exactTitleOnly: false)
     var reply: [String: Any] = [
         "ok": true, "title": windowTitle(room), "opened": room.strategy != "existing",
         "strategy": room.strategy, "tried": room.tried, "unreadable_rows": room.scan.unreadable,
@@ -1295,6 +1386,7 @@ func commandOpen(_ args: Args) {
         "list_rows": room.scan.listRows, "activation_ms": room.activationMs,
     ]
     if let kind = room.kind { reply["kind"] = kind.rawValue }
+    if let number = room.number { reply["window"] = number }
     emit(reply)
 }
 
@@ -1304,8 +1396,10 @@ func commandOpen(_ args: Args) {
 /// list holds exactly one row titled exactly so. Search is never
 /// used: its field does not filter the list, so the old search-and-click path
 /// could not reach a row off screen. Refusals and failures exit
-/// here; `send` goes on with the window returned.
-func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
+/// here; `send` goes on with the window returned. `exactTitleOnly` (`send`)
+/// accepts only a window titled exactly the room; otherwise a window with
+/// another title is accepted on `windowAfterReturn`'s evidence and numbered.
+func openRoom(title: String, kind: RowKind?, exactTitleOnly: Bool) -> OpenedRoom {
     // KakaoTalk's AX window list reads empty while it is not frontmost, so
     // the focus check comes before the main-window lookup too.
     var activated: UInt64?
@@ -1375,7 +1469,8 @@ func openRoom(title: String, kind: RowKind?) -> OpenedRoom {
     case .listSelect(let index):
         room = openBySelecting(
             table: table, main: main, app: app, running: running, title: title, kind: kind,
-            scannedRow: index, titleShared: titleIsShared(pass.reads, title: title), scan: scan)
+            scannedRow: index, titleShared: titleIsShared(pass.reads, title: title),
+            titlePart: titleIsPart(pass.reads, title: title), exactTitleOnly: exactTitleOnly, scan: scan)
     }
     room.activationMs = activationMs
     return room
@@ -1424,7 +1519,8 @@ func scanChatList(_ rows: [AXUIElement], title: String, kind: RowKind?) -> ChatL
 /// out only when `guardedInput` passes on a snapshot read right before it.
 func openBySelecting(
     table: AXUIElement, main: AXUIElement, app: AXUIElement, running: NSRunningApplication,
-    title: String, kind: RowKind?, scannedRow: Int, titleShared: Bool, scan: ScanStats
+    title: String, kind: RowKind?, scannedRow: Int, titleShared: Bool, titlePart: Bool,
+    exactTitleOnly: Bool, scan: ScanStats
 ) -> OpenedRoom {
     let tried = ["existing", "list_select"]
     // The whole-list scan takes seconds (15 to 30 s for a list of over
@@ -1441,6 +1537,7 @@ func openBySelecting(
     var index = scannedRow
     var scan = scan
     var titleShared = titleShared
+    var titlePart = titlePart
     let stillThere =
         scannedRow < rows.count && rowTitle(rows[scannedRow]).read == .title(wanted)
         // A failed kind read is retried once, as the scan does.
@@ -1466,7 +1563,11 @@ func openBySelecting(
         index = again
         // From the pass this plan used: a same-titled row may show up only now.
         titleShared = titleIsShared(pass.reads, title: title)
+        titlePart = titleIsPart(pass.reads, title: title)
     }
+    // A window titled like the room proves nothing when the title is also a
+    // part of another room's; the Return on the row then decides alone.
+    let trustTitle = exactTitleOnly || !titlePart
     let target = rows[index]
     var returnPosted = false
     func stillOnList() -> Bool {
@@ -1485,7 +1586,7 @@ func openBySelecting(
             onChatsTab: stillOnList(),
             focusOnTable: focused.map { CFEqual($0, table) } ?? false, targetRow: index,
             targetRowTitle: rowTitle(target).read.title, selectedRows: selected,
-            titledWindowPresent: window(titled: title, in: app) != nil, returnPosted: returnPosted,
+            titledWindowPresent: trustTitle && window(titled: title, in: app) != nil, returnPosted: returnPosted,
             targetKind: kind == nil ? nil : rowKindOf(target), titleShared: titleShared,
             focusedApp: front ? nil : focusedAppDescription())
     }
@@ -1524,23 +1625,81 @@ func openBySelecting(
     guard let source = CGEventSource(stateID: .combinedSessionState) else {
         fail("cannot create a keyboard event source (scan \(scan.ms) ms)")
     }
+    let before = elements(app, "AXWindows")
+    let knownNumbers = Set(serverWindows(of: app).map(\.number))
     for down in [true, false] {
         CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: down)?  // Return
             .postToPid(running.processIdentifier)
     }
     returnPosted = true
-    // No further input from here: the window appears or the step fails. No
-    // window with the title existed right before the Return, so the one that
-    // appears is the target's even when another row shares the title.
+    // No further input from here: the window appears or the step fails. When
+    // the title is trusted, no window with it existed right before the
+    // Return, so the one that appears is the target's even when another row
+    // shares the title.
     var chat: AXUIElement?
-    if waitFor(3, { chat = window(titled: title, in: app); return chat != nil }) {
-        return finish(chat, "list_select", fromRow: true)
+    let titled = { () -> Bool in
+        chat = trustTitle ? window(titled: title, in: app) : nil
+        return chat != nil
     }
-    if waitFor(1, { chat = window(titled: title, in: app); return chat != nil }) {
-        return finish(chat, "late", fromRow: true)
+    // Else the window this Return opened or brought forward, once it has kept
+    // its title for `titleSettleSeconds`.
+    var outcome = ReturnOutcome.nothingYet
+    var candidate: (window: AXUIElement, title: String?, isNew: Bool, since: Date)?
+    func settled() -> Bool {
+        let windows = elements(app, "AXWindows")
+        let reads = windows.map { window in
+            WindowAfterReturn(
+                title: text(window, "AXTitle"), isChat: isChatWindow(window),
+                isNew: !before.contains { CFEqual($0, window) }, isKey: isKeyWindow(window, of: app))
+        }
+        outcome = windowAfterReturn(reads, title: title)
+        guard case .window(let index) = outcome else {
+            candidate = nil
+            return false
+        }
+        if let held = candidate, CFEqual(held.window, windows[index]), held.title == reads[index].title {
+            return Date().timeIntervalSince(held.since) >= titleSettleSeconds
+        }
+        candidate = (windows[index], reads[index].title, reads[index].isNew, Date())
+        return false
     }
+    let opened = { titled() || (!exactTitleOnly && settled()) }
+    let inTime = waitFor(3, opened)
+    if inTime || waitFor(1 + (exactTitleOnly ? 0 : titleSettleSeconds), opened) {
+        if chat != nil { return finish(chat, inTime ? "list_select" : "late", fromRow: true) }
+        if let candidate {
+            var room = finish(
+                candidate.window, candidate.isNew ? "list_select" : "existing", fromRow: candidate.isNew)
+            if nfc(candidate.title ?? "") == title && titledWindows(title, in: app).count == 1 { return room }
+            // The resize may still be on its way to the window server.
+            let numbered = waitFor(1) {
+                room.number = frame(candidate.window).flatMap {
+                    windowNumber(serverWindows(of: app), frame: $0.rect, known: knownNumbers)
+                }
+                return room.number != nil
+                    && roomWindows(title, number: room.number, in: app).elementsEqual(
+                        [candidate.window], by: { CFEqual($0, $1) })
+            }
+            guard numbered else {
+                fail("[REFUSED] the window opened for '\(title)' cannot be told apart from another (scan \(scan.ms) ms)")
+            }
+            return room
+        }
+    }
+    if exactTitleOnly {
+        _ = settled()
+        if case .window = outcome {
+            fail(
+                "[REFUSED] the window opened for '\(title)' does not have that title; sending needs it (scan \(scan.ms) ms)")
+        }
+    }
+    if case .refuse(let reason) = outcome { fail("[REFUSED] \(reason) ('\(title)', scan \(scan.ms) ms)") }
     fail("[WINDOW_NOT_READY] chat window for '\(title)' did not open (scan \(scan.ms) ms)")
 }
+
+/// How long a window accepted on other evidence than its title must keep that
+/// title: a title still being filled in would otherwise pass as empty.
+let titleSettleSeconds = 1.0
 
 // MARK: - send
 
@@ -1614,8 +1773,7 @@ func transcriptTexts(_ rows: ArraySlice<AXUIElement>) -> [TranscriptText] {
 
 /// The chat windows titled exactly `title` (NFC, as `window(titled:)`).
 func titledWindows(_ title: String, in app: AXUIElement) -> [AXUIElement] {
-    let wanted = nfc(title)
-    return elements(app, "AXWindows").filter { nfc(text($0, "AXTitle") ?? "") == wanted }
+    roomWindows(title, number: nil, in: app)
 }
 
 /// `send <title> [--kind direct|group]`, the text on stdin: close a
@@ -1656,7 +1814,7 @@ func commandSend(_ args: Args) {
         }
     }
 
-    let room = openRoom(title: title, kind: kind)
+    let room = openRoom(title: title, kind: kind, exactTitleOnly: true)
     let (app, running) = (room.app, room.running)
     if let problem = openedWindowRefusal(
         openedFromRow: room.openedFromRow, titled: titledWindows(title, in: app).count)
@@ -1867,8 +2025,12 @@ func commandRead(_ args: Args) {
     let title = nfc(args.title())
     let limit = max(1, args.limit ?? 30)
     let app = kakaoElement(timeout: nativeMessagingTimeout)
-    guard let chat = window(titled: title, in: app) else {
-        fail("[WINDOW_NOT_READY] no window titled '\(title)'")
+    let found = roomWindows(title, number: args.window, in: app)
+    guard let chat = found.first, args.window == nil || found.count == 1 else {
+        fail(
+            args.window == nil
+                ? "[WINDOW_NOT_READY] no window titled '\(title)'"
+                : "[WINDOW_NOT_READY] \(found.count) windows match the one opened for '\(title)'")
     }
     guard var scroll = firstDescendant(of: chat, role: "AXScrollArea"),
         var table = firstDescendant(of: scroll, role: "AXTable")
@@ -1901,8 +2063,9 @@ func commandRead(_ args: Args) {
 
     var payload: [String: Any] = [
         // NFC on the way out: the relay compares this against the configured
-        // room name to catch a wrong-room open.
-        "chat": nfc(text(chat, "AXTitle") ?? title),
+        // room name to catch a wrong-room open. With `--window` the title was
+        // checked by `open` on the chat-list row; the window's own differs.
+        "chat": args.window == nil ? nfc(text(chat, "AXTitle") ?? title) : title,
         "fetched_at": iso8601.string(from: Date()),
         "rows": dump.rows,
         "viewport_rows": dump.viewportRows,
@@ -1930,7 +2093,7 @@ func commandRead(_ args: Args) {
     }
     emit(payload)
 
-    if !args.keepWindow, let problem = closeWindow(titled: title, in: app).error {
+    if !args.keepWindow, let problem = closeWindow(titled: title, number: args.window, in: app).error {
         note(problem)
     }
 }
@@ -1967,7 +2130,7 @@ func commandDownloadPhoto(_ args: Args) {
         fail("[REFUSED] KakaoTalk must be frontmost")
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
-    let titled = titledWindows(title, in: app)
+    let titled = roomWindows(title, number: args.window, in: app)
     guard roomWindowRefusal(titled.map(windowSummary)) == nil, let window = titled.first,
         isKeyWindow(window, of: app), dialogGuard(window, in: app) == nil,
         let area = firstDescendant(of: window, role: "AXScrollArea"),
@@ -1987,9 +2150,10 @@ func commandDownloadPhoto(_ args: Args) {
         Array(current.suffix(readRowCount(limit: limit))).elementsEqual(rows, by: { CFEqual($0, $1) })
     else { fail("[REFUSED] photo transcript changed since the read") }
 
+    let shownTitle = text(window, "AXTitle")
     func safe() -> Bool {
         kakaoFrontmost(running) && isKeyWindow(window, of: app)
-            && nfc(text(window, "AXTitle") ?? "") == title && dialogGuard(window, in: app) == nil
+            && text(window, "AXTitle") == shownTitle && dialogGuard(window, in: app) == nil
     }
     // Limit menu discovery to this bubble and the app's focused menu.
     func menus() -> [AXUIElement]? {
@@ -2101,7 +2265,9 @@ func commandExpand(_ argv: [String]) {
     }
     let title = nfc(request.title)
     let app = kakaoElement()
-    let titledIn = { (windows: [AXUIElement]) in windows.filter { nfc(text($0, "AXTitle") ?? "") == title } }
+    let titledIn = { (windows: [AXUIElement]) in
+        roomWindows(title, number: request.window, among: windows, in: app)
+    }
     let titled = titledIn(elements(app, "AXWindows"))
     if let problem = roomWindowRefusal(titled.map(windowSummary)) {
         fail("[REFUSED] \(problem) ('\(title)')")
