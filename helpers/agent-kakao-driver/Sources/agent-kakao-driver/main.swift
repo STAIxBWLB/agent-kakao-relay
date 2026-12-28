@@ -2158,10 +2158,10 @@ func commandDownloadPhoto(_ args: Args) {
         Array(current.suffix(readRowCount(limit: limit))).elementsEqual(rows, by: { CFEqual($0, $1) })
     else { fail("[REFUSED] photo transcript changed since the read") }
 
-    let shownTitle = text(window, "AXTitle")
+    guard let shownTitle = readWindowTitle(window) else { fail("[REFUSED] the room window's title cannot be read") }
     func safe() -> Bool {
         kakaoFrontmost(running) && isKeyWindow(window, of: app)
-            && text(window, "AXTitle") == shownTitle && dialogGuard(window, in: app) == nil
+            && readWindowTitle(window) == shownTitle && dialogGuard(window, in: app) == nil
     }
     // Limit menu discovery to this bubble and the app's focused menu.
     func menus() -> [AXUIElement]? {
