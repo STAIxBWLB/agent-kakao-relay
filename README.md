@@ -56,7 +56,7 @@ Reviewed on 2026-12-27. These sources leave open whether a private archive of yo
 - KakaoTalk for Mac, signed in, on a logged-in and unlocked desktop. CI does not run KakaoTalk, so a new KakaoTalk version can break reading.
 - To build: a Rust toolchain, and Swift 5.9 or later (Xcode or its command line tools). Node.js is needed only for the web page tests.
 
-KakaoTalk 26.7.0 is in use. On 26.11.0, only the English window layout has been inspected. Collection on that version is unconfirmed, and the Korean interface is untested. The automatic answer to one file warning works only in English (see [Files](#files)).
+KakaoTalk 26.11.0 is the latest version tested. With the English interface, guided setup and message collection worked on one Mac (see [the tested setup](#passive-permission-report-and-verification-limits)). Sending, file downloads and photo downloads have not been tested on that version, and the Korean interface is untested. Earlier use was on 26.7.0. The automatic answer to one file warning works only in English (see [Files](#files)).
 
 ## How data flows
 
@@ -146,7 +146,15 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
 
-**Verified support matrix.** No OS, CPU and KakaoTalk language combination has yet been verified end to end for this setup. Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
+**Verified support matrix.** One combination has been checked, in an existing macOS account that had already granted both permissions.
+
+| macOS | CPU | KakaoTalk | Interface | Build | Started from |
+| --- | --- | --- | --- | --- | --- |
+| 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0-rc.3, signed and notarized | Terminal |
+
+Installation, guided setup, room registration through the local API, manual collection of two rooms and removal passed. A repeated collection stored no duplicates, and removal kept every collected file. Login startup, a run at the scheduled time and the dashboard in a browser were not part of this check.
+
+Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
 
 ### Upgrading an existing installation
 
