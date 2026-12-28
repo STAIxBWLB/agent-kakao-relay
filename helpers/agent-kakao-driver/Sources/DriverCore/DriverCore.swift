@@ -467,14 +467,16 @@ public func titleIsPart(_ rows: [RowRead], title: String) -> Bool {
 /// Whether a window titled `windowTitle` can be the window of the room
 /// listed as `title`: the same title, none, or one part of it (measured on
 /// KakaoTalk 26.11). This only narrows a choice made on other evidence; the
-/// same part is often another room's whole title.
+/// same part is often another room's whole title. nil, a title that could not
+/// be read, never fits: it could be any window's, the main one included.
 public func windowTitleFits(_ windowTitle: String?, title: String) -> Bool {
-    let shown = normalizedTitle(windowTitle ?? "")
+    guard let shown = windowTitle.map(normalizedTitle) else { return false }
     return shown.isEmpty || shown == normalizedTitle(title) || titleParts(title).contains(shown)
 }
 
 /// One KakaoTalk window as read after `open` posted Return.
 public struct WindowAfterReturn: Equatable {
+    /// Empty when the window has no title, nil when the read failed.
     public var title: String?
     /// A standard window other than the main window.
     public var isChat: Bool
@@ -500,12 +502,13 @@ public enum ReturnOutcome: Equatable {
 /// The window the Return on the room's row led to: the one new chat window,
 /// or, with none, the chat window that is key now (the main window was key
 /// right before the Return, so the Return brought it forward). Its title must
-/// also fit the room's.
+/// also fit the room's; until that title can be read there is no window yet.
 public func windowAfterReturn(_ windows: [WindowAfterReturn], title: String) -> ReturnOutcome {
     let chats = windows.indices.filter { windows[$0].isChat }
     let new = chats.filter { windows[$0].isNew }
     if new.count > 1 { return .refuse("\(new.count) windows opened") }
     guard let found = new.first ?? chats.first(where: { windows[$0].isKey }) else { return .nothingYet }
+    guard windows[found].title != nil else { return .nothingYet }
     guard windowTitleFits(windows[found].title, title: title) else {
         return .refuse("the window that opened has another room's title")
     }

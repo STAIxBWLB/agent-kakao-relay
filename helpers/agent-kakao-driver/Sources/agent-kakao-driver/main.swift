@@ -555,9 +555,10 @@ func serverWindows(of app: AXUIElement) -> [(number: Int, frame: CGRect)] {
     }
 }
 
-/// A standard window that is not the main one.
-func isChatWindow(_ element: AXUIElement) -> Bool {
-    isStandardWindow(element) && text(element, "AXTitle") != "KakaoTalk"
+/// A window's title: empty when it has none, nil when it cannot be read.
+/// `text` returns nil for both.
+func readWindowTitle(_ window: AXUIElement) -> String? {
+    attribute(window, "AXTitle") as? String
 }
 
 /// The windows among `windows` that are the room's: those titled exactly
@@ -572,7 +573,8 @@ func roomWindows(
     }
     guard let wanted = serverWindows(of: app).first(where: { $0.number == number })?.frame else { return [] }
     return windows.filter { window in
-        isChatWindow(window) && windowTitleFits(text(window, "AXTitle"), title: title)
+        let shown = readWindowTitle(window)
+        return isStandardWindow(window) && shown != "KakaoTalk" && windowTitleFits(shown, title: title)
             && frame(window).map { sameFrame($0.rect, wanted) } ?? false
     }
 }
@@ -1650,8 +1652,10 @@ func openBySelecting(
     func settled() -> Bool {
         let windows = elements(app, "AXWindows")
         let reads = windows.map { window in
-            WindowAfterReturn(
-                title: text(window, "AXTitle"), isChat: isChatWindow(window),
+            let shown = readWindowTitle(window)
+            return WindowAfterReturn(
+                title: shown,
+                isChat: isStandardWindow(window) && !CFEqual(window, main) && shown != "KakaoTalk",
                 isNew: !before.contains { CFEqual($0, window) }, isKey: isKeyWindow(window, of: app))
         }
         outcome = windowAfterReturn(reads, title: title)
