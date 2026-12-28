@@ -1055,7 +1055,7 @@ func closeWindow(titled title: String, number: Int? = nil, in app: AXUIElement) 
     }
     let found = roomWindows(title, number: number, in: app)
     guard let target = found.first else { return (0, nil) }
-    if number != nil && found.count > 1 {
+    if found.count > 1 {
         return (0, "[REFUSED] \(found.count) windows match the room's ('\(title)')")
     }
     guard isStandardWindow(target) else {
@@ -1674,6 +1674,12 @@ func openBySelecting(
     if inTime || waitFor(1 + (exactTitleOnly ? 0 : titleSettleSeconds), opened) {
         if chat != nil { return finish(chat, inTime ? "list_select" : "late", fromRow: true) }
         if let candidate {
+            // The new title can fit the old one as a part of it, so the row
+            // is read again before this window counts as the room's.
+            let row = rowTitle(target).read.title ?? rowTitle(target).read.title
+            if let reason = renamedRefusal(title: title, rowTitle: row, windowTitle: candidate.title) {
+                fail("[REFUSED] \(reason) ('\(title)', scan \(scan.ms) ms)")
+            }
             var room = finish(
                 candidate.window, candidate.isNew ? "list_select" : "existing", fromRow: candidate.isNew)
             if nfc(candidate.title ?? "") == title && titledWindows(title, in: app).count == 1 { return room }

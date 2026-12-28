@@ -1795,6 +1795,11 @@ let longHash = sha256Hex(longPreview)
     #expect(renamedRefusal(title: "Room", rowTitle: "Room") == nil)
     #expect(renamedRefusal(title: "Room", rowTitle: nil) == nil)
     #expect(renamedRefusal(title: "Room", rowTitle: "") == nil)
+    // The new title is a part of the old one, so the window fits both.
+    #expect(windowTitleFits("Sam", title: "Old Name, Sam"))
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Sam", windowTitle: "Sam")?.contains("'Sam'") == true)
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Old Name, Sam", windowTitle: "Sam") == nil)
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Another Room", windowTitle: "Sam") == nil)
 }
 
 @Test func aWindowNumberNeedsOneWindowWithTheFrame() {

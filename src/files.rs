@@ -2430,7 +2430,9 @@ fn room_windows() -> MutexGuard<'static, BTreeMap<(PathBuf, String), u64>> {
 
 /// `run_driver` with text for `send` or a file target for `press-save` on stdin.
 /// The one place that runs the driver, so it also keeps `ROOM_WINDOWS`: an
-/// `open` replaces the room's entry, and no entry means the title is enough.
+/// `open` that succeeds replaces the room's entry, and no entry means the
+/// title is enough. One that fails keeps it: the clean-up `close` after it
+/// must not go by a title another room's window can have.
 pub(crate) fn run_driver_with_input(
     binary: &Path,
     args: &[&str],
@@ -2442,18 +2444,17 @@ pub(crate) fn run_driver_with_input(
     };
     let key = (binary.to_path_buf(), room.to_string());
     if command == "open" {
-        room_windows().remove(&key);
         let reply = run_driver_command(binary, args, input, timeout)?;
         #[derive(Deserialize)]
         struct Opened {
             window: Option<u64>,
         }
-        if let Ok(Opened {
-            window: Some(window),
-        }) = serde_json::from_str(&reply)
-        {
-            room_windows().insert(key, window);
-        }
+        match serde_json::from_str(&reply) {
+            Ok(Opened {
+                window: Some(window),
+            }) => room_windows().insert(key, window),
+            _ => room_windows().remove(&key),
+        };
         return Ok(reply);
     }
     let window = WINDOW_COMMANDS
@@ -8690,7 +8691,7 @@ esac
     }
 
     /// The window number `open` returns goes to that room's later commands
-    /// only, until its next `open`.
+    /// only, until its next successful `open`.
     #[cfg(unix)]
     #[test]
     fn a_rooms_commands_carry_the_window_its_open_named() {
@@ -8700,7 +8701,10 @@ esac
             "fake-axhelper",
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
-if [ "$1" = open ] && [ -e "$0.named" ]; then
+if [ "$1" = open ] && [ -e "$0.refused" ]; then
+  printf '{"error":"[REFUSED] the row moved"}\n'
+  exit 1
+elif [ "$1" = open ] && [ -e "$0.named" ]; then
   printf '{"ok":true,"window":42}\n'
 else
   printf '{"ok":true}\n'
@@ -8721,7 +8725,11 @@ fi
         ui.scroll_to_bottom("Alpha Kim, Beta Lee").unwrap();
         ui.scroll_to_bottom("Beta Lee").unwrap();
         run(&["send", "Alpha Kim, Beta Lee"]);
+        let refused = temp.path().join("fake-axhelper.refused");
+        fs::write(&refused, "").unwrap();
+        run_driver(&binary, &["open", "Alpha Kim, Beta Lee"], HELPER_TIMEOUT).unwrap_err();
         ui.close_window("Alpha Kim, Beta Lee").unwrap();
+        fs::remove_file(&refused).unwrap();
         fs::remove_file(&named).unwrap();
         run(&["open", "Alpha Kim, Beta Lee"]);
         ui.close_window("Alpha Kim, Beta Lee").unwrap();
@@ -8735,6 +8743,7 @@ fi
                 "scroll-bottom Alpha Kim, Beta Lee --window 42",
                 "scroll-bottom Beta Lee",
                 "send Alpha Kim, Beta Lee",
+                "open Alpha Kim, Beta Lee",
                 "close Alpha Kim, Beta Lee --window 42",
                 "open Alpha Kim, Beta Lee",
                 "close Alpha Kim, Beta Lee",

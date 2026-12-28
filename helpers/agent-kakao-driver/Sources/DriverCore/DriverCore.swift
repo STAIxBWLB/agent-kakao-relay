@@ -520,11 +520,13 @@ public func windowAfterReturn(_ windows: [WindowAfterReturn], title: String) -> 
     return .window(found)
 }
 
-/// Why the opened window's title does not fit when KakaoTalk renamed the
-/// room's own row as it opened; nil when the row still has `title` or cannot
-/// be read.
-public func renamedRefusal(title: String, rowTitle: String?) -> String? {
+/// Why the opened window is not the room's when KakaoTalk renamed the room's
+/// own row as it opened; nil when the row still has `title` or cannot be read.
+/// `windowTitle` is given for a window that fits `title`: it must then fit the
+/// row's new title too, or the list may only have moved another row there.
+public func renamedRefusal(title: String, rowTitle: String?, windowTitle: String? = nil) -> String? {
     guard let now = rowTitle.map(normalizedTitle), !now.isEmpty, now != normalizedTitle(title) else { return nil }
+    if let windowTitle, !windowTitleFits(windowTitle, title: now) { return nil }
     return "KakaoTalk renamed the room in the chat list when it opened; its title is now '\(now)'"
 }
 
