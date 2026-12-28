@@ -1825,3 +1825,62 @@ let longHash = sha256Hex(longPreview)
     #expect(number(base + ["--window", "x"]) == nil)
     #expect(number(base + ["--window"]) == nil)
 }
+
+// MARK: - Room-kind labels in chat-list titles (#91)
+
+/// A row as KakaoTalk 26.11 exposes it: the value and the shown text.
+private func labelledRead(_ value: String, shown: String) -> RowRead {
+    let labelled = valueHasLabel(value, characters: shown.utf16.count)
+    return .title(normalizedTitle(labelled ? titleWithoutLabel(value, shown: shown) : value))
+}
+
+@Test func aRoomKindLabelIsNotPartOfTheTitle() {
+    #expect(labelledRead("Team Chat, Garden Club", shown: "Garden Club") == .title("Garden Club"))
+    #expect(labelledRead("Open Chat, Alpha, Beta", shown: "Alpha, Beta") == .title("Alpha, Beta"))
+    // The wording plays no part, and an emoji counts in UTF-16 units.
+    #expect(labelledRead("팀 채팅, 정원 모임 🌱", shown: "정원 모임 🌱") == .title("정원 모임 🌱"))
+}
+
+@Test func aRealTitleThatStartsLikeALabelStaysWhole() {
+    let title = "Team Chat, Garden Club"
+    #expect(!valueHasLabel(title, characters: title.utf16.count))
+    #expect(labelledRead(title, shown: title) == .title(title))
+    #expect(
+        planOpen(rows: [labelledRead(title, shown: title)], title: "Garden Club", windowPresent: false)
+            == .searchMiss)
+}
+
+@Test func anUnprovenLabelStaysInTheTitle() {
+    let value = "Team Chat, Garden Club"
+    #expect(!valueHasLabel(value, characters: nil))
+    #expect(!valueHasLabel(value, characters: 0))
+    #expect(titleWithoutLabel(value, shown: nil) == value)
+    #expect(titleWithoutLabel(value, shown: "") == value)
+    #expect(titleWithoutLabel(value, shown: "Club") == value)
+    #expect(titleWithoutLabel(value, shown: "Garden") == value)
+    // Digits alone read as a count: the relay would find no title in them.
+    #expect(titleWithoutLabel("Team Chat, 2026", shown: "2026") == "Team Chat, 2026")
+}
+
+@Test func aPlainAndALabelledRowWithOneTitleNeedTheKind() {
+    let rows = [
+        labelledRead("Garden Club", shown: "Garden Club"),
+        labelledRead("Team Chat, Garden Club", shown: "Garden Club"),
+    ]
+    guard case .ambiguous = planOpen(rows: rows, title: "Garden Club", windowPresent: false) else {
+        Issue.record("two rows with one title must refuse")
+        return
+    }
+    #expect(
+        planOpen(
+            rows: rows, rowKinds: [.direct, .group], title: "Garden Club", kind: .group, windowPresent: false)
+            == .listSelect(row: 1))
+    #expect(titleIsShared(rows, title: "Garden Club"))
+}
+
+@Test func aLabelIsNotATitlePart() {
+    let rows = [labelledRead("Team Chat, Garden Club", shown: "Garden Club")]
+    #expect(!titleIsPart(rows, title: "Garden Club"))
+    #expect(!titleIsPart(rows, title: "Team Chat"))
+    #expect(planOpen(rows: rows, title: "Garden Club", windowPresent: true) == .existing)
+}
