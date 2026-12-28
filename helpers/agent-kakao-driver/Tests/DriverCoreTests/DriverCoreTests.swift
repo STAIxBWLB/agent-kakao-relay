@@ -1731,3 +1731,97 @@ let longHash = sha256Hex(longPreview)
         }
     }
 }
+
+// MARK: - window titles that differ from the chat list
+
+@Test func aWindowTitleFitsTheListTitleItCanBelongTo() {
+    let title = "Alpha Kim, Beta Lee"
+    for shown in ["Beta Lee", "Alpha Kim", "Alpha  Kim, Beta Lee "] {
+        #expect(windowTitleFits(shown, title: title), "\(shown)")
+    }
+    #expect(!windowTitleFits(nil, title: title), "a title that could not be read")
+    for shown in ["", " ", "Beta", "Lee", "Kim, Beta", "Gamma Park", "Alpha Kim, Beta Lee, Gamma Park"] {
+        #expect(!windowTitleFits(shown, title: title), "\(shown)")
+    }
+    #expect(!windowTitleFits("Beta Lee", title: "Beta"))
+}
+
+@Test func aTitleThatIsPartOfAnotherRowsTitleIsNotAdoptedByWindowTitle() {
+    let rows: [RowRead] = [.title("Alpha Kim, Beta Lee"), .title("Beta Lee"), .untitled]
+    #expect(titleIsPart(rows, title: "Beta Lee"))
+    #expect(!titleIsPart(rows, title: "Alpha Kim, Beta Lee"))
+    #expect(!titleIsPart([.title("Beta Lee"), .title("Beta Lee Alumni")], title: "Beta Lee"))
+    #expect(planOpen(rows: rows, title: "Beta Lee", windowPresent: true) == .listSelect(row: 1))
+    #expect(
+        planOpen(rows: [.title("Gamma Park"), .title("Beta Lee")], title: "Beta Lee", windowPresent: true)
+            == .existing)
+}
+
+@Test func theReturnDecidesWhichWindowIsTheRooms() {
+    func window(_ title: String?, chat: Bool = true, new: Bool = false, key: Bool = false) -> WindowAfterReturn {
+        WindowAfterReturn(title: title, isChat: chat, isNew: new, isKey: key)
+    }
+    let title = "Alpha Kim, Beta Lee"
+    let main = window("KakaoTalk", chat: false, key: true)
+    let other = window("Beta Lee")
+    // Another room's window with the fitting title was there and stays behind.
+    #expect(windowAfterReturn([main, other], title: title) == .nothingYet)
+    #expect(windowAfterReturn([main, other, window("Beta Lee", new: true)], title: title) == .window(2))
+    // A failed title read is not an empty title: a new window, or the main
+    // window still key after the Return, is not the room's on that evidence.
+    #expect(windowAfterReturn([main, other, window(nil, new: true)], title: title) == .nothingYet)
+    #expect(windowAfterReturn([window(nil, key: true), other], title: title) == .nothingYet)
+    // Already open: the Return brought it forward.
+    let mainBehind = window("KakaoTalk", chat: false)
+    #expect(windowAfterReturn([mainBehind, other, window("Beta Lee", key: true)], title: title) == .window(2))
+    // A dialog or panel is never the room.
+    #expect(windowAfterReturn([mainBehind, window(nil, chat: false, new: true, key: true)], title: title) == .nothingYet)
+    for windows in [
+        [main, window("Gamma Park", new: true)],
+        [mainBehind, window("Gamma Park", key: true)],
+        [main, other, window("", new: true)],
+        [mainBehind, window(" ", key: true)],
+        [main, window("Beta Lee", new: true), window("Beta Lee", new: true)],
+    ] {
+        guard case .refuse = windowAfterReturn(windows, title: title) else {
+            Issue.record("accepted \(windows)")
+            continue
+        }
+    }
+}
+
+@Test func aRoomRenamedWhileOpeningIsNamedInTheRefusal() {
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "New Name, Sam")?.contains("'New Name, Sam'") == true)
+    #expect(renamedRefusal(title: "Room", rowTitle: "Room") == nil)
+    #expect(renamedRefusal(title: "Room", rowTitle: nil) == nil)
+    #expect(renamedRefusal(title: "Room", rowTitle: "") == nil)
+    // The new title is a part of the old one, so the window fits both.
+    #expect(windowTitleFits("Sam", title: "Old Name, Sam"))
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Sam", windowTitle: "Sam")?.contains("'Sam'") == true)
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Old Name, Sam", windowTitle: "Sam") == nil)
+    #expect(renamedRefusal(title: "Old Name, Sam", rowTitle: "Another Room", windowTitle: "Sam") == nil)
+}
+
+@Test func aWindowNumberNeedsOneWindowWithTheFrame() {
+    let frame = CGRect(x: 100, y: 80, width: 760, height: 900)
+    let near = frame.offsetBy(dx: 0.5, dy: -0.5)
+    let away = frame.offsetBy(dx: 22, dy: 22)
+    #expect(windowNumber([(7, near), (8, away)], frame: frame, known: [7]) == 7)
+    #expect(windowNumber([(8, away)], frame: frame, known: []) == nil)
+    #expect(windowNumber([(7, near), (9, frame)], frame: frame, known: [7]) == 9)
+    #expect(windowNumber([(7, near), (9, frame)], frame: frame, known: [7, 9]) == nil)
+    #expect(windowNumber([(7, near), (9, frame)], frame: frame, known: []) == nil)
+}
+
+@Test func expandTakesAnOptionalWindowNumber() {
+    let hex = String(repeating: "a", count: 64)
+    let base = ["Room", "--index", "1", "--limit", "30", "--rows-sha256", hex, "--preview-sha256", hex]
+    func number(_ arguments: [String]) -> Int?? {
+        guard case .success(let request) = parseExpandArguments(arguments) else { return nil }
+        return .some(request.window)
+    }
+    #expect(number(base) == .some(nil))
+    #expect(number(base + ["--window", "42"]) == .some(42))
+    #expect(number(base + ["--window", "x"]) == nil)
+    #expect(number(base + ["--window"]) == nil)
+}

@@ -2,6 +2,7 @@
 
 ## 0.3.0 (unreleased)
 
+- Read rooms whose KakaoTalk window title differs from the chat list, such as a two-person group that shows only one name. Setup, dashboard registration and collection previously refused these rooms. The driver now identifies the window that its own selection opened, and later commands use that window. Sending to these rooms is still refused. A window without a title, such as the start screen of an open chat, is refused with that reason. When KakaoTalk renames a room as it opens, the driver's refusal gives the new title. The driver no longer closes a window when several match the room. Update both the driver and relay.
 - Read full English and Korean dates from centred separator buttons so messages after a day change no longer inherit the previous day's date or time. Full-width markers leave message runs intact.
 - Setup and the relay now use the driver's regular chat list check. On a two-button header, select Chats manually if OpenChat is active. An uncertain selection blocks room access. A successful `tab` command returns only `chats`, `open_chat`, `other` or `unknown` in the `tab` field. Collection retries failed inspections without pressing the tab again. For each of the six tab errors, the dashboard suggests a next step in Korean above the original message. Update the relay and driver together.
 
