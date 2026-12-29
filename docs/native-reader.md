@@ -51,7 +51,7 @@ A read is `open <title>`, then `read <title> --limit N`, which closes the window
 
 An item has a `role` and, when present, `value`, `title`, `description`, `help` and `frame`. The dump also has fields about its own quality (`ready`, `ready_wait_ms`, `polls`, `framed_rows`, `populated_rows`, `dead_items`, `viewport_rows`, `viewport_readable`) and `rows_sha256`, a hash of the rows that `expand` checks later.
 
-The `chats` command returns the chat list in the same row form, without `chat` and `transcript`.
+The `chats` command returns the chat list in the same row form, without `chat` and `transcript`. Titles come without the room-kind label that KakaoTalk 26.11 adds. A row whose title cannot be confirmed has no items, so it counts as unnamed.
 
 ## Stale dumps
 

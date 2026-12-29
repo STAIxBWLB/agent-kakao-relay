@@ -1186,7 +1186,8 @@ func commandPressChats(_ args: Args) {
 /// (`native::row_title` plus `normalize_ws`): the same walk as `dumpItems`
 /// (row children at depth 1 to 4, never inside a button, link or image), and
 /// the first static text whose label (value, else title, else description)
-/// is not blank, an unread count or a date label; normalized. `untitled`
+/// is not blank, an unread count or a date label, without the room-kind label
+/// KakaoTalk 26.11 adds (`shownTitle`); normalized. `untitled`
 /// when the row has none, `unreadable` when an AX read failed before the
 /// title was found (that row may be anything, a twin too), with the AX
 /// error's short name as `failure`. The walk stops at the title, so scanning
@@ -1206,11 +1207,17 @@ func rowTitle(_ row: AXUIElement) -> (read: RowRead, failure: String?) {
         for element in elements {
             guard
                 let attrs = fetch(
-                    element, ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"])
+                    element,
+                    ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXNumberOfCharacters", "AXChildren"])
             else { return .unreadable }
             let elementRole = attrs["AXRole"] as? String ?? ""
             if elementRole == "AXStaticText", let label = staticLabel(attrs), isRowTitle(label) {
-                return .title(normalizedTitle(label))
+                switch shownTitle(element, attrs, label: label) {
+                case .success(let title): return .title(normalizedTitle(title))
+                case .failure(let error):
+                    failure = error.kind
+                    return .unreadable
+                }
             }
             if opaqueRoles.contains(elementRole) { continue }
             let inner = walk(attrs["AXChildren"] as? [AXUIElement] ?? [], depth: depth + 1)
@@ -1220,6 +1227,28 @@ func rowTitle(_ row: AXUIElement) -> (read: RowRead, failure: String?) {
     }
     guard let attrs = fetch(row, ["AXChildren"]) else { return (.unreadable, failure) }
     return (walk(attrs["AXChildren"] as? [AXUIElement] ?? [], depth: 1), failure)
+}
+
+/// The title a row's static text shows, without the label in its value
+/// (`titleWithoutLabel`). Only a value longer than the shown text costs the
+/// extra read. An app that does not offer the shown text keeps the whole
+/// value; any other failed read is a failure, since the row may be a twin.
+func shownTitle(_ element: AXUIElement, _ attrs: [String: AnyObject], label: String)
+    -> Result<String, AXReadFailure>
+{
+    let characters = attrs["AXNumberOfCharacters"] as? Int
+    var range = CFRange(location: 0, length: characters ?? 0)
+    guard attrs["AXValue"] as? String == label, valueHasLabel(label, characters: characters),
+        let argument = AXValueCreate(.cfRange, &range)
+    else { return .success(label) }
+    var shown: CFTypeRef?
+    let status = AXUIElementCopyParameterizedAttributeValue(
+        element, "AXStringForRange" as CFString, argument, &shown)
+    switch status {
+    case .success: return .success(titleWithoutLabel(label, shown: shown as? String))
+    case .attributeUnsupported, .parameterizedAttributeUnsupported, .noValue: return .success(label)
+    default: return .failure(AXReadFailure(kind: axErrorName(status)))
+    }
 }
 
 /// A static text's label as the `chats` dump reads it: its value, else its
@@ -2661,6 +2690,23 @@ func commandChats(_ args: Args) {
         let attrs = multiAttrs(row, dumpAttributes)
         var items: [[String: Any]] = []
         dumpItems(attrs["AXChildren"] as? [AXUIElement] ?? [], depth: 1, into: &items)
+        // The title as `open` matches it, so no room is registered with the
+        // label. Only a title with a separator can carry one.
+        if let at = items.firstIndex(where: {
+            let item = roleAndText($0)
+            return item.role == "AXStaticText" && isRowTitle(item.text)
+        }) {
+            let text = roleAndText(items[at]).text
+            if text.contains(", ") {
+                if let title = rowTitle(row).read.title ?? rowTitle(row).read.title {
+                    if title != normalizedTitle(text) { items[at]["value"] = title }
+                } else {
+                    // The label may be in there: an empty row counts as
+                    // unnamed and is never offered as a room.
+                    items = []
+                }
+            }
+        }
         var entry: [String: Any] = ["index": index, "items": items]
         if let box = frame(attrs) { entry["frame"] = box.json }
         dumped.append(entry)

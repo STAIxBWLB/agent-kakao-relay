@@ -93,6 +93,24 @@ public func isRowTitle(_ text: String) -> Bool {
         && !looksLikeTimestampOrDate(text)
 }
 
+/// Whether a text shows fewer characters than its Accessibility `value` has.
+/// KakaoTalk 26.11 names the kind of some rooms in the value only: it reads
+/// `Team Chat, X` where the list shows `X`. `characters` is
+/// `AXNumberOfCharacters`, which counts the shown text in UTF-16 units.
+public func valueHasLabel(_ value: String, characters: Int?) -> Bool {
+    characters.map { $0 > 0 && $0 < value.utf16.count } ?? false
+}
+
+/// A chat-list title without that label. The `shown` text is the evidence,
+/// not the label's wording: a room whose own title starts with `Team Chat, `
+/// shows all of it and keeps it. The value stays as it is when it does not
+/// end with the shown text, or when that text alone would not read as a title
+/// (a room titled with digits only).
+public func titleWithoutLabel(_ value: String, shown: String?) -> String {
+    guard let shown, isRowTitle(shown), value.hasSuffix(", " + shown) else { return value }
+    return shown
+}
+
 /// One chat-list row as `open` read it: its title, no title at all (a row of
 /// only count and date labels), or a read that failed (an AX call that
 /// errored or timed out), which may hide anything, a same-titled twin too.
