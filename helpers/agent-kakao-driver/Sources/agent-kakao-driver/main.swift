@@ -2697,10 +2697,14 @@ func commandChats(_ args: Args) {
             return item.role == "AXStaticText" && isRowTitle(item.text)
         }) {
             let text = roleAndText(items[at]).text
-            if text.contains(", "), let title = rowTitle(row).read.title ?? rowTitle(row).read.title,
-                title != normalizedTitle(text)
-            {
-                items[at]["value"] = title
+            if text.contains(", ") {
+                if let title = rowTitle(row).read.title ?? rowTitle(row).read.title {
+                    if title != normalizedTitle(text) { items[at]["value"] = title }
+                } else {
+                    // The label may be in there: an empty row counts as
+                    // unnamed and is never offered as a room.
+                    items = []
+                }
             }
         }
         var entry: [String: Any] = ["index": index, "items": items]
