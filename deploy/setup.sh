@@ -86,6 +86,8 @@ if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
     fi
   fi
 else
+  log "Unofficial tool, not affiliated with Kakao. Using it may get your account restricted. Read Risks in README.md first."
+  log "카카오와 관련 없는 비공식 도구입니다. 사용하면 계정 이용이 제한될 수 있습니다. README.ko.md의 위험 항목을 먼저 읽으세요."
   log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
 fi
 if ! $restore_link; then

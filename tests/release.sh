@@ -283,6 +283,8 @@ refused isolated "$bundle/setup.sh" <<< yes
 cp unsigned/first/agent-kakao-driver "$driver"
 refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
 isolated "$bundle/setup.sh" > "$root/log" <<< yes
+grep -q 'Unofficial tool' "$root/log"
+grep -q '비공식 도구' "$root/log"
 for program in agent-kakao-relay agent-kakao-driver; do
   cmp "unsigned/first/$program" "$root/home/.agent-kakao-relay/bin/$program"
 done

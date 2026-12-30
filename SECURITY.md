@@ -1,12 +1,12 @@
 # Security policy
 
-This project is in early development. Only the current `main` branch gets fixes. There are no releases yet.
+This project is in early development. Fixes go to the current `main` branch and the next release. 0.3.0 is the first release. Release candidates get no fixes.
 
 ## Report a problem
 
 Open [Report a vulnerability](https://github.com/STAIxBWLB/agent-kakao-relay/security/advisories/new) in GitHub's **Security** tab. Sign in to GitHub if the form is unavailable. Keep vulnerability details out of public issues and pull requests.
 
-Say what you did, what happened, what an attacker gains, and which commit you used.
+Say what you did, what happened, what an attacker gains, and which version or commit you used.
 
 **Never attach real KakaoTalk data**, in a private report either: no accessibility dumps, message files, logs, screenshots, room names, person names, filenames, account details, paths, tokens or recovery markers. Rebuild the case with invented names and text. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
 
