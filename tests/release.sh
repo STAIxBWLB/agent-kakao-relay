@@ -205,6 +205,11 @@ sign_pair() {
     APPLE_API_KEY='-----BEGIN PRIVATE KEY-----' APPLE_API_KEY_ID=mock APPLE_API_ISSUER_ID=mock \
     "$@" scripts/sign-macos-release.sh unsigned
 }
+# The unofficial and account-risk notice comes before the install question.
+notice_first() {
+  sed -n 1p "$root/log" | grep -q 'Unofficial tool.*account restricted'
+  sed -n 2p "$root/log" | grep -q '비공식 도구.*계정 이용이 제한될 수'
+}
 refused() {
   if "$@" > "$root/log" 2>&1; then echo "Expected release refusal for $1" >&2; exit 1; fi
 }
@@ -283,8 +288,7 @@ refused isolated "$bundle/setup.sh" <<< yes
 cp unsigned/first/agent-kakao-driver "$driver"
 refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
 isolated "$bundle/setup.sh" > "$root/log" <<< yes
-grep -q 'Unofficial tool' "$root/log"
-grep -q '비공식 도구' "$root/log"
+notice_first
 for program in agent-kakao-relay agent-kakao-driver; do
   cmp "unsigned/first/$program" "$root/home/.agent-kakao-relay/bin/$program"
 done
@@ -337,6 +341,7 @@ refused isolated TEAM=OTHER "$bundle/setup.sh" <<< yes
 [[ ! -e "$profile/bin" && ! -L "$link" ]] || exit 1
 before="$(grep -c '^assess ' "$root/home/events")"
 isolated "$bundle/setup.sh" > "$root/log" <<< yes
+notice_first
 [[ "$(grep -c '^assess ' "$root/home/events")" -eq $((before + 2)) ]] || exit 1
 for program in agent-kakao-relay agent-kakao-driver installed.sha256; do
   cmp "$root/previous/$program" "$profile/bin/$program"

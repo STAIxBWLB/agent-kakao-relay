@@ -438,14 +438,25 @@ fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
     dump["chat"] = json!("Sample Buddy");
     dump["rows"].as_array_mut().unwrap().truncate(2);
     fs::write(home.join("dump"), dump.to_string()).unwrap();
-    for (lang, hint, notice, risk) in [
+    for (lang, hint, notice) in [
         (
             "en",
             "shorter message",
-            "Unofficial tool",
-            "account restricted",
+            [
+                "Unofficial tool",
+                "account restricted",
+                "keep other people's messages is unclear",
+            ],
         ),
-        ("ko", "짧은 메시지", "비공식 도구", "계정 이용이 제한될 수"),
+        (
+            "ko",
+            "짧은 메시지",
+            [
+                "비공식 도구",
+                "계정 이용이 제한될 수",
+                "다른 사람의 메시지를 보관해도 되는지는 확인되지",
+            ],
+        ),
     ] {
         let out = run(
             home,
@@ -458,7 +469,7 @@ fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
         // The notice comes before the first question.
         let stdout = String::from_utf8_lossy(&out.stdout);
         let first = stdout.lines().next().unwrap();
-        assert!(first.contains(notice) && first.contains(risk), "{stdout}");
+        assert!(notice.iter().all(|part| first.contains(part)), "{stdout}");
         assert!(!home.join("Documents/agent-kakao-relay").exists());
         assert!(!home.join(".agent-kakao-relay/config.yaml").exists());
         assert!(!home.join(".agent-kakao-relay/state").exists());

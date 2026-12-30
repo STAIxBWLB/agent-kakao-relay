@@ -61,6 +61,12 @@ verify_install() {
   fi
 }
 
+# Shown before a fresh pair is installed, with or without a kept profile.
+notice() {
+  log "Unofficial tool, not affiliated with Kakao. Using it may get your account restricted. Read Risks in README.md first."
+  log "카카오와 관련 없는 비공식 도구입니다. 사용하면 계정 이용이 제한될 수 있습니다. README.ko.md의 위험 항목을 먼저 읽으세요."
+}
+
 release=false
 if [[ -e "$BUNDLE_DIR/bin" || -L "$BUNDLE_DIR/bin" || -e "$BUNDLE_DIR/team-id" || ! -f "$BUNDLE_DIR/sign.sh" ]]; then
   release=true
@@ -73,6 +79,7 @@ if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
     [[ ! -L "$INSTALL_DIR" && -d "$INSTALL_DIR" && -O "$INSTALL_DIR" ]] ||
       die "Check the profile owner and directory links / 프로필 소유자와 링크를 확인하세요."
     recover_profile=true
+    notice
     log "The profile has no bin directory. Install a new pair and keep its other files? / 프로필에 bin 폴더가 없습니다. 다른 파일을 유지하고 새 실행 파일을 설치할까요?"
   else
     verify_install
@@ -86,8 +93,7 @@ if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
     fi
   fi
 else
-  log "Unofficial tool, not affiliated with Kakao. Using it may get your account restricted. Read Risks in README.md first."
-  log "카카오와 관련 없는 비공식 도구입니다. 사용하면 계정 이용이 제한될 수 있습니다. README.ko.md의 위험 항목을 먼저 읽으세요."
+  notice
   log "Install the relay, driver and akakao link? / 릴레이, 드라이버와 akakao 링크를 설치할까요?"
 fi
 if ! $restore_link; then
