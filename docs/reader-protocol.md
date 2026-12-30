@@ -32,7 +32,7 @@ The helper gets one action and its arguments, reads nothing from standard input 
 | --- | --- | --- |
 | Success | 0 | `{"protocol":"agent-kakao-reader/v1","action":"<action>","result":{...}}` |
 | Refusal | 1 | `{"error":"[TAG] <text>"}` |
-| Unknown action, unknown, repeated or missing argument | 64 | `{"error":"[USAGE] <text>"}` |
+| Unknown action, unknown, repeated or missing argument, or a value outside the limits below | 64 | `{"error":"[USAGE] <text>"}` |
 
 The error text never contains a room title, a name or message text. Extra output, a second line, an unknown field or a missing field makes the answer invalid for the consumer. This also applies inside `dump`.
 
@@ -155,6 +155,7 @@ The helper sees roles, text and frames. In every capture so far, KakaoTalk marks
 - Every read of a room with earlier messages records a gap.
 - One row with a Save button (`AXButton` with the text `Save`, `Save As`, `저장` or `다른 이름으로 저장`) makes the whole read unusable, unless a label has `file_field`.
 - So does one row without a message text, such as a photo or a date line.
+- So does a message run without a time label. KakaoTalk can show the time only at the last message of a run.
 
 These rules are safe but strict. The consumer can look for overlap with messages it has already stored, or skip only the affected row. The helper has no better evidence to send.
 
@@ -193,4 +194,5 @@ These points need a change in agent-channels, whose draft is `achan-kakao-helper
 6. `close` returns `closed`, which is `false` for a window that this helper did not open. Such an answer still confirms the window.
 7. A later `open` can return another `window_id` for the same window.
 8. `[WINDOW_CHANGED]` and `[DUMP_TOO_LARGE]` skip the room. In the draft these two end the cycle.
-9. `chats` has its own line limit.
+9. A dump that is from the future, or whose title, `window_id` or `scan_id` differs from the request or the envelope, ends the cycle. In the draft it fails only that room, and the next room is read.
+10. `chats` has its own line limit.

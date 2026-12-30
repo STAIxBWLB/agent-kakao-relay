@@ -38,7 +38,7 @@ fn option<'a>(case: &'a Value, name: &str) -> Option<&'a str> {
         .find_map(|arg| arg.as_str().unwrap().strip_prefix(name))
 }
 
-/// Whether the action takes exactly these arguments, each once.
+/// Whether the action takes exactly these arguments, each once and within its limits.
 fn supported(case: &Value) -> bool {
     let mut args: Vec<_> = case["args"]
         .as_array()
@@ -55,7 +55,48 @@ fn supported(case: &Value) -> bool {
     args.len() == options.len()
         && options
             .iter()
-            .all(|name| option(case, name).is_some_and(|v| !v.is_empty()))
+            .all(|name| option(case, name).is_some_and(|value| allowed(name, value)))
+}
+
+fn allowed(name: &str, value: &str) -> bool {
+    if name == "--title=" {
+        value.len() <= 256 && !value.trim().is_empty() && !value.contains(char::is_control)
+    } else {
+        (1..=128).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+}
+
+/// Whether the values of a result have the documented types. `read` is checked with its dump.
+fn typed(action: &str, result: &Value) -> bool {
+    let known = |name: &str| result[name].is_boolean();
+    match action {
+        "check" => known("accessibility") && result["version"].is_string(),
+        "status" => {
+            known("running")
+                && ["locked", "protected_dialog"]
+                    .iter()
+                    .all(|name| known(name) || result[*name].is_null())
+        }
+        "chats" => {
+            known("complete")
+                && result["fetched_at"].is_string()
+                && result["rows"].as_array().is_some_and(|rows| {
+                    rows.len() <= 200
+                        && rows.iter().all(|row| {
+                            shaped(row, &["index", "title"], &[])
+                                && row["index"].is_u64()
+                                && row["title"].is_string()
+                        })
+                })
+        }
+        "close" => known("closed"),
+        _ => result["window_id"]
+            .as_str()
+            .is_some_and(|token| allowed("--window=", token)),
+    }
 }
 
 fn sized(frame: &Value) -> bool {
@@ -154,7 +195,8 @@ fn decide_read(file: &Value, case: &Value, result: &Value) -> &'static str {
 
 /// Whether the consumer can convert the rows: all drawn and in order, each with a message
 /// text, and no file, because v1 does not say which label is the filename. Only the last
-/// row may be empty, with the frame of the message area.
+/// row may be empty, with the frame of the message area. The last message has a time,
+/// which an earlier one of its run can leave out.
 fn readable(dump: &Value) -> bool {
     let rows = dump["rows"].as_array().unwrap();
     let any_text = |item: &Value, wanted: fn(&str) -> bool| {
@@ -181,7 +223,19 @@ fn readable(dump: &Value) -> bool {
                 items.iter().any(message)
             }
     };
+    let time = |item: &Value| {
+        item["role"] == "AXStaticText"
+            && any_text(item, |text| {
+                text.lines()
+                    .any(|line| line.starts_with("오전 ") || line.starts_with("오후 "))
+            })
+    };
+    let last = rows
+        .iter()
+        .rev()
+        .find_map(|row| row["items"].as_array().filter(|items| !items.is_empty()));
     dump["ready"] == true
+        && last.is_some_and(|items| items.iter().any(time))
         && sized(&dump["transcript"])
         && rows.len() >= 2
         && rows.iter().enumerate().all(usable)
@@ -238,6 +292,7 @@ fn decide(file: &Value, case: &Value) -> &'static str {
     let result = &answer["result"];
     if answer["protocol"] != PROTOCOL
         || keys(result) != fields(action).iter().copied().collect()
+        || !typed(action, result)
         || option(case, "--window=").is_some_and(|asked| result["window_id"] != asked)
         || result.get("scan_id").is_some_and(|scan| {
             let last = case

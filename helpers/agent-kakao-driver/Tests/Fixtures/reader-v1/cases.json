@@ -214,6 +214,30 @@
       "note": "The answer names a window that was not asked for."
     },
     {
+      "name": "changed-window-in-dump",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.8.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "Only the dump names another window."
+    },
+    {
+      "name": "changed-scan-in-dump",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1000,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "Only the dump has another number."
+    },
+    {
       "name": "stale-scan",
       "args": [
         "read",
@@ -547,6 +571,18 @@
       "note": "A message with this text is not a file."
     },
     {
+      "name": "missing-time",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "The time label of the last message has not appeared."
+    },
+    {
       "name": "clipped-same-minute-duplicate",
       "args": [
         "read",
@@ -642,6 +678,40 @@
       "note": "read needs the window."
     },
     {
+      "name": "title-too-long",
+      "args": [
+        "open",
+        "--title=가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가"
+      ],
+      "exit": 64,
+      "stdout": "{\"error\":\"[USAGE] invalid title\"}\n",
+      "consumer": "end-cycle",
+      "note": "86 characters of 3 bytes are 258 bytes."
+    },
+    {
+      "name": "blank-title",
+      "args": [
+        "open",
+        "--title=  "
+      ],
+      "exit": 64,
+      "stdout": "{\"error\":\"[USAGE] invalid title\"}\n",
+      "consumer": "end-cycle",
+      "note": "A title is never only spaces."
+    },
+    {
+      "name": "invalid-window",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1 4f2a"
+      ],
+      "exit": 64,
+      "stdout": "{\"error\":\"[USAGE] invalid window\"}\n",
+      "consumer": "end-cycle",
+      "note": "A token has no spaces."
+    },
+    {
       "name": "version-mismatch",
       "args": [
         "check"
@@ -670,6 +740,16 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"status\",\"result\":{\"running\":true,\"locked\":null,\"protected_dialog\":null,\"extra\":1}}\n",
       "consumer": "end-cycle",
       "note": "Fails closed."
+    },
+    {
+      "name": "unknown-field-in-list",
+      "args": [
+        "chats"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"chats\",\"result\":{\"fetched_at\":\"2026-01-10T02:45:00.000Z\",\"complete\":true,\"rows\":[{\"index\":0,\"title\":\"Fixture A\",\"extra\":1},{\"index\":1,\"title\":\"Fixture B\"}]}}\n",
+      "consumer": "end-cycle",
+      "note": "A row of the list has a field that is not in the document."
     },
     {
       "name": "unknown-field-in-frame",
