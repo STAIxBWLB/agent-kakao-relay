@@ -17,6 +17,8 @@ cargo run --example native_extract -- fixtures/native/korean-times.json
 
 ## Driver contract
 
+This is the contract between the relay and its own driver. It has no version. [reader-protocol.md](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/docs/reader-protocol.md) is a separate, versioned agreement for other consumers. It is not implemented.
+
 - Each command prints one JSON object on one line. A failure prints `{"error": "..."}` and exits with a non-zero status.
 - A known failure starts with a tag such as `[AMBIGUOUS]` or `[NOT_FRONTMOST]`. A refusal is final for the room in that cycle. The relay does not send the input again.
 - A room is addressed by its exact title, compared in Unicode NFC. If two rows have the title, the driver refuses with `[AMBIGUOUS]` unless `--kind direct` or `--kind group` leaves one.
