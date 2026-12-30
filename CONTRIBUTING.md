@@ -96,7 +96,7 @@ The tests compare documented defaults in both languages, reporting links, issue 
 A maintainer still needs to record the following decisions against the candidate before publication.
 
 - Inspect the actual executables, resources and linked libraries against [the inventory](THIRD_PARTY_NOTICES.md). Check redistribution rights, attribution and any modified files. Include the generated text, both project and vendored licenses, the inventory and the lockfile. Review new third-party code and artwork separately.
-- Check the product name, identifier, setup notice and screenshots in both languages. Use an independent project name, plain text references to the official app and no vendor artwork. Keep the affiliation disclaimer, account risk and uncertainty about personal archiving visible. Hold publication if naming or rights remain unresolved.
+- Check the product name, identifier, setup notice and screenshots in both languages. Use an independent project name, plain text references to the official app and no vendor artwork. Keep the affiliation disclaimer, account risk and uncertainty about personal archiving visible. On 2026-12-30 the owner decided to keep the current names and to publish 0.3.0 without a legal opinion or an answer from Kakao. The README lists what [the policies](README.md#what-the-policies-say) leave open. Hold publication if a new naming or rights question comes up.
 - Complete the [private reporting check](SECURITY.md#private-reporting-check) and record only the result and date. Keep reports and identifying details private.
 
 For changes to message IDs, state or send recovery, run the [synthetic migration and rollback rehearsal](docs/migration.md) before considering a handoff.

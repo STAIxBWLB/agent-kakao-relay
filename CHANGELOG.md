@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0
 
+- The installer and guided setup now say that the tool is unofficial and that using it may get your account restricted. Guided setup adds that it is unclear whether you may keep other people's messages. Neither asks an extra question. Both READMEs quote the clause in KakaoTalk's abnormal use policy about distributing programs.
 - Collect rooms that KakaoTalk 26.11.0 marks as team or open chats. Its Accessibility text puts a label such as `Team Chat, ` before the title, so these rooms were reported as missing. The driver now matches the title shown in the list, and room lists leave the label out.
 - Read rooms whose KakaoTalk window title differs from the chat list, such as a two-person group that shows only one name. Setup, dashboard registration and collection previously refused these rooms. The driver now identifies the window that its own selection opened, and later commands use that window. Sending to these rooms is still refused. A window without a title, such as the start screen of an open chat, is refused with that reason. When KakaoTalk renames a room as it opens, the driver's refusal gives the new title. The driver no longer closes a window when several match the room. Update both the driver and relay.
 - Read full English and Korean dates from centred separator buttons so messages after a day change no longer inherit the previous day's date or time. Full-width markers leave message runs intact.
@@ -19,7 +20,7 @@
 - Match same-name downloads by size, then request time and key. A file stays claimed across remounts, and a replacement at the same path can be saved. File rows use the conversation sender and recognize expiry dates only in complete labels.
 - When the download folder or file state is unreadable, the relay reports the problem and continues collecting messages without pressing Save. Retrying a capture checks the existing manifest in both folder layouts.
 
-- Prepare an Apple silicon release candidate with a prebuilt relay and driver. Source installs keep their local signing identity. Candidate setup verifies both Developer ID signatures and notarization before installation. A release still requires private review, testing on another Mac and a separate publication decision.
+- Provide an Apple silicon archive with a prebuilt relay and driver. Source installs keep their local signing identity. Setup from the archive verifies both Developer ID signatures and notarization before installation.
 - Add experimental single-photo downloads with separate global and room permissions, both off by default. Downloads are linked to the newly filed message. An uncertain action stops collection for review and is never repeated automatically.
 - Use `akakao permissions` for a passive report of the current invocation's grants, `akakao setup` to confirm one room and its destination, `akakao status --lang en|ko` for a localized status summary and `akakao uninstall` to remove an owned installation while keeping collected files.
 - `setup.sh` installs the programs and command link only. It no longer installs KakaoTalk, registers a LaunchAgent, runs `doctor` or accepts `--with-pmset`. Guided setup asks separately about login startup.

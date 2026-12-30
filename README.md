@@ -6,7 +6,7 @@ A relay for macOS that reads the KakaoTalk rooms you choose and writes their mes
 
 > **Unofficial.** This project is not affiliated with, endorsed by or supported by Kakao Corp. KakaoTalk is a trademark of its owner.
 >
-> **Early development, not ready for general use.** There is no release. Guided setup still needs a clean-account trial. Read [Risks](#risks) before you run anything.
+> **Early development, not ready for general use.** 0.3.0 is the first release. Setup and removal have not been tried in a clean macOS account. Read [Risks](#risks) before you run anything.
 
 The Rust service and CLI are built as `agent-kakao-relay`. The Swift Accessibility driver is `agent-kakao-driver`.
 
@@ -43,12 +43,12 @@ This unofficial tool is intended for personal, non-commercial archiving with you
 
 ### What the policies say
 
-Reviewed on 2026-12-27. These sources leave open whether a private archive of your own conversations may retain identifiable participants.
+Reviewed on 2026-12-27, and the abnormal use policy again on 2026-12-30. No legal opinion or answer from Kakao was obtained. These sources leave open whether a private archive of your own conversations may retain identifiable participants.
 
 - [Kakao Integrated Terms, Article 12(1)](https://www.kakao.com/policy/terms?lang=ko&type=ts) restrict copying or distributing service information without consent (item 2) and prohibit collecting, storing or disclosing other users' personal information (item 13). Sender names combined with timestamps and text could identify people even in a local archive.
-- [KakaoTalk's abnormal use policy](https://talksafety.kakao.com/policy/stability/abnormalusage) describes restrictions up to permanent suspension for unauthorized use, including improper collection of personal information and protocol abuse.
+- [KakaoTalk's abnormal use policy](https://talksafety.kakao.com/policy/stability/abnormalusage) describes restrictions up to permanent suspension for unauthorized use, including improper collection of personal information and protocol abuse. It also lists developing a program that abuses KakaoTalk's protocol, API and the like, such as a bot, macro or website, and distributing it to others, paid or free ("카카오톡의 프로토콜・API 등을 악용한 프로그램(봇, 매크로, 웹사이트 등)을 개발・제작하여 이를 유상 또는 무상으로 타인에게 유포・제공하는 행위"). This tool operates the official app through Accessibility and does not call the protocol or API. The policy does not say whether such a tool is covered. The question affects anyone who publishes this tool or passes it on.
 - The [DevTalk response](https://devtalk.kakao.com/t/topic/151892/3) rejects commercial automation that reads the screen and operates Open Chat controls. It does not decide the personal archiving case.
-- [Kakao Developers' trademark rules, Articles 17 and 18](https://developers.kakao.com/terms/ko/site-policies) restrict names, icons and implied affiliation for products built with Kakao platform services. How those rules apply to this Accessibility tool and its use of `kakao` in names remains unresolved. No vendor artwork is included.
+- [Kakao Developers' trademark rules, Articles 17 and 18](https://developers.kakao.com/terms/ko/site-policies) restrict names, icons and implied affiliation for products built with Kakao platform services. How those rules apply to this Accessibility tool and its use of `kakao` in names is unclear. The maintainer decided on 2026-12-30 to keep the current names. No vendor artwork is included.
 
 ## Requirements
 
@@ -108,7 +108,7 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 1. Install the Mac app yourself, sign in and open its Chats tab in English or Korean. Signing in can log out another Mac. Choose the installer for your copy.
 
    - **Source checkout.** Install Rust and the Xcode command line tools. Clone the repository as shown above and run `./deploy/setup.sh` from its root. Source builds use a reusable signing identity in your login keychain.
-   - **Reviewed Apple silicon candidate.** Compare the archive SHA-256 with the reviewed [candidate record](REVIEW.md#release-candidates) before extracting it. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
+   - **Apple silicon release.** Download every file attached to the version on the [Releases page](https://github.com/STAIxBWLB/agent-kakao-relay/releases) into one folder. Run `shasum -a 256 -c SHA256SUMS` there before extracting the archive. Run `./setup.sh` from the extracted `agent-kakao-relay-setup` folder. Both programs are included. The installer verifies the Developer ID team, identifiers and notarization, preserves the signatures and quarantine attributes, and requires no Cargo, Swift or Xcode. Moving from a local signature requires fresh Accessibility and Automation approvals on that Mac.
 
    Type `yes` to install the programs in `~/.agent-kakao-relay/bin` and link `~/.local/bin/akakao`. Declining leaves the installation unchanged. Neither installer starts a service or installs KakaoTalk. For an existing installation, follow the upgrade steps below. After installation, run these commands.
 
@@ -146,13 +146,14 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
 
-**Verified support matrix.** One combination has been checked, in an existing macOS account that had already granted both permissions.
+**Verified support matrix.** Two release candidates have been checked, in existing macOS accounts that had already granted both permissions. The 0.3.0 files themselves have not been through these steps.
 
 | macOS | CPU | KakaoTalk | Interface | Build | Started from |
 | --- | --- | --- | --- | --- | --- |
 | 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0-rc.3, signed and notarized | Terminal |
+| 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0-rc.4, signed and notarized | Terminal |
 
-Installation, guided setup, room registration through the local API, manual collection of two rooms and removal passed. A repeated collection stored no duplicates, and removal kept every collected file. Login startup, a run at the scheduled time and the dashboard in a browser were not part of this check.
+With rc.3, installation, guided setup, room registration through the local API, manual collection of two rooms and removal passed. A repeated collection stored no duplicates, and removal kept every collected file. Login startup, a run at the scheduled time and the dashboard in a browser were not part of this check. With rc.4 on a second Mac, installation, guided setup with one message from one room, and removal passed.
 
 Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
 

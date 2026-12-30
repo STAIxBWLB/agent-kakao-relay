@@ -404,6 +404,10 @@ fn setup(l: Language) -> Result<(), &'static str> {
         Ok(())
     };
     output::line(l.t(
+        "Unofficial tool, not affiliated with Kakao. Using it may get your account restricted. Whether you may keep other people's messages is unclear. Read Risks in README.md first.",
+        "카카오와 관련 없는 비공식 도구입니다. 사용하면 계정 이용이 제한될 수 있습니다. 다른 사람의 메시지를 보관해도 되는지는 확인되지 않았습니다. README.ko.md의 위험 항목을 먼저 읽으세요.",
+    ));
+    output::line(l.t(
         "New data folder (absolute path or ~/..., Enter for default)",
         "새 데이터 폴더(절대 경로 또는 ~/..., 기본값은 Enter)",
     ));
