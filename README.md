@@ -144,18 +144,21 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 {"version":"0.3.0","service_id":"com.staix.agent-kakao-relay","driver_identifier":"com.staix.agent-kakao-relay.driver","program":"agent-kakao-driver","scope":"current_invocation","automation_target":"com.apple.systemevents","accessibility":"granted","automation":"unknown"}
 ```
 
-macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result cannot establish the login service's grants.
+macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result alone cannot establish the login service's grants. On the one Mac where both were compared they matched (see below).
 
-**Verified support matrix.** Two release candidates have been checked, in existing macOS accounts that had already granted both permissions. The 0.3.0 files themselves have not been through these steps.
+**Verified support matrix.** Two release candidates and the published 0.3.0 files have been checked, in existing macOS accounts that had already granted both permissions. The 0.3.0 files were installed as an upgrade. Guided setup and removal have not been repeated with them.
 
 | macOS | CPU | KakaoTalk | Interface | Build | Started from |
 | --- | --- | --- | --- | --- | --- |
 | 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0-rc.3, signed and notarized | Terminal |
 | 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0-rc.4, signed and notarized | Terminal |
+| 27.2.1 | Apple silicon | 26.11.0 | English | 0.3.0, signed and notarized | LaunchAgent |
 
-With rc.3, installation, guided setup, room registration through the local API, manual collection of two rooms and removal passed. A repeated collection stored no duplicates, and removal kept every collected file. Login startup, a run at the scheduled time and the dashboard in a browser were not part of this check. With rc.4 on a second Mac, installation, guided setup with one message from one room, and removal passed.
+With rc.3, installation, guided setup, room registration through the local API, manual collection of two rooms and removal passed. A repeated collection stored no duplicates, and removal kept every collected file. Login startup, a run at the scheduled time and the dashboard in a browser were not part of this check. With rc.4 on a second Mac, installation, guided setup with one message from one room, and removal passed. With 0.3.0, a LaunchAgent that was started by hand after the upgrade completed one scheduled 03:00 collection and read every enabled room.
 
-Automated tests use invented driver replies. A clean-account trial and a comparison of Terminal and LaunchAgent permissions on the same Mac are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
+**Terminal and LaunchAgent permissions.** On the Mac running 0.3.0, the installed program ran `permissions` once from a temporary launchd job and once from a shell in a terminal app. Both reported the same states: Accessibility `granted` with Automation `unknown` while System Events was not running, and both `granted` while it was. The launchd job was a separate one-time run, not the registered relay service. The service's collection shows that it has Accessibility. Its own Automation state was not observed. This is one Mac and one terminal app with both permissions already allowed. It does not show what happens after a denial or before the first grant.
+
+Automated tests use invented driver replies. A clean-account trial, a service start by a real login and removal while the service is registered are pending. Record OS, CPU, app version, UI language, launch context, grant states and pass/fail only. Leave room titles and collected content out of reports.
 
 ### Upgrading an existing installation
 
