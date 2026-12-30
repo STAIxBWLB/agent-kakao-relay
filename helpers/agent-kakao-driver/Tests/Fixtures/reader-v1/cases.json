@@ -1,6 +1,7 @@
 {
   "about": "Invented samples for docs/reader-protocol.md. No real room, person or message.",
   "protocol": "agent-kakao-reader/v1",
+  "helper_version": "1.0.0",
   "cases": [
     {
       "name": "check",
@@ -199,6 +200,30 @@
       "note": "The number is the same as the previous one."
     },
     {
+      "name": "zero-scan",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":0,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":0,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "The number is not positive, also without a previous one."
+    },
+    {
+      "name": "scan-too-large",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"close\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":9007199254740992,\"closed\":true}}\n",
+      "consumer": "end-cycle",
+      "note": "The number is 2^53."
+    },
+    {
       "name": "partial-rendering",
       "args": [
         "read",
@@ -206,9 +231,9 @@
         "--window=k1.4f2a.7.o"
       ],
       "exit": 0,
-      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1005,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1005,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":false,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"items\\\":[{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":75,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"\\\",\\\"value\\\":\\\"\\\"}]},{\\\"index\\\":12,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1005,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1005,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":false,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"items\\\":[{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":75,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"\\\",\\\"value\\\":\\\"\\\"}]},{\\\"index\\\":12,\\\"items\\\":[]},{\\\"index\\\":13,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "retry-room",
-      "note": "The second row is not drawn: no text, no frame and an item without a role."
+      "note": "The second row is not drawn: no text, no frame and an item without a role. The third has no contents yet."
     },
     {
       "name": "ready-without-frame",
@@ -221,6 +246,54 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1007,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1007,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\"},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "retry-room",
       "note": "A helper must send ready as false here. The consumer does not trust it."
+    },
+    {
+      "name": "ready-without-items",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1009,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1009,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":60,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[]},{\\\"index\\\":12,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "Only the last row may be empty, and only with the frame of the message area."
+    },
+    {
+      "name": "no-rows",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1010,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1010,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "There is nothing to store."
+    },
+    {
+      "name": "no-message",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1011,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1011,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "The only row is the empty last one."
+    },
+    {
+      "name": "blank-message",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1012,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1012,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "The message area of the row has no text field at all."
     },
     {
       "name": "locked-screen",
@@ -345,7 +418,33 @@
       "exit": 1,
       "stdout": "{\"error\":\"[NOT_FRONTMOST] another KakaoTalk window has the focus\"}\n",
       "consumer": "restart-once",
-      "note": "KakaoTalk is in front, but the user went to another of its windows."
+      "note": "KakaoTalk is in front, but the user went to another of its windows. The next two cases are possible results of the close."
+    },
+    {
+      "name": "close-after-lost-focus",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"close\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1002,\"closed\":true}}\n",
+      "after": "other-window-focused",
+      "consumer": "restart-once",
+      "note": "The room window has the focus again and the room is closed."
+    },
+    {
+      "name": "close-changed-after-lost-focus",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[WINDOW_CHANGED] the window is gone\"}\n",
+      "after": "other-window-focused",
+      "consumer": "end-cycle",
+      "note": "Without the lost focus this would only skip the room."
     },
     {
       "name": "window-left-open",
@@ -443,6 +542,29 @@
       "note": "The helper has no such option."
     },
     {
+      "name": "repeated-argument",
+      "args": [
+        "open",
+        "--title=Fixture A",
+        "--title=Fixture A"
+      ],
+      "exit": 64,
+      "stdout": "{\"error\":\"[USAGE] repeated argument\"}\n",
+      "consumer": "end-cycle",
+      "note": "An option may be there once."
+    },
+    {
+      "name": "missing-argument",
+      "args": [
+        "read",
+        "--title=Fixture A"
+      ],
+      "exit": 64,
+      "stdout": "{\"error\":\"[USAGE] missing argument\"}\n",
+      "consumer": "end-cycle",
+      "note": "read needs the window."
+    },
+    {
       "name": "version-mismatch",
       "args": [
         "check"
@@ -451,6 +573,16 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v2\",\"action\":\"check\",\"result\":{\"version\":\"1.0.0\",\"accessibility\":true}}\n",
       "consumer": "end-cycle",
       "note": "The name is compared exactly."
+    },
+    {
+      "name": "helper-version-mismatch",
+      "args": [
+        "check"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"check\",\"result\":{\"version\":\"1.0.1\",\"accessibility\":true}}\n",
+      "consumer": "end-cycle",
+      "note": "The protocol matches, but the helper is not the pinned one."
     },
     {
       "name": "unknown-field",

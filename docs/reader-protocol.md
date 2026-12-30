@@ -4,7 +4,7 @@ This is the agreement between a read-only KakaoTalk helper and a consumer that r
 
 **Nothing here is implemented or tried on a real KakaoTalk.** No released program speaks this protocol. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
 
-Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
+Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `helper_version` at the top is the version in the consumer's pin. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
 
 | `consumer` | Meaning |
 | --- | --- |
@@ -21,7 +21,7 @@ Samples for every action and every error tag are in [`cases.json`](../helpers/ag
 - The helper is a separate executable, `agent-kakao-reader`. It has the six actions below and no code path for sending, saving files, pressing Expand or editing. The existing driver has commands with the same names and other output, so the two are never mixed.
 - A separate executable has a cost: it needs its own Accessibility permission, signature and notarization. The permission of the existing driver does not carry over.
 - One executable speaks one protocol version. There is no negotiation. The consumer compares the name exactly and ends the cycle on any difference, before it opens a room.
-- `check` returns the helper's own version, which the consumer compares with its pin.
+- `check` returns the helper's own version, which the consumer compares with its pin. A different version ends the cycle.
 - Any change to an argument, a field, a type or the meaning of a value needs a new protocol name. A new error tag does not, because the consumer treats a tag it does not know as an environment failure.
 
 ## Framing
@@ -129,11 +129,12 @@ KakaoTalk can list an element before it is drawn. In that case:
 
 - `role` is an empty string when it is not known. It is never left out.
 - `frame` of a row or an item is left out when it is not known. It is never `null`.
-- `ready` is `false`. The consumer treats a dump with such a row or item like `ready: false`, whatever `ready` says.
+- `items` is an empty list when the contents of a row have not appeared, for any row.
+- `ready` is `false`. The consumer treats a dump with such a row or item like `ready: false`, whatever `ready` says. A frame without a width or a height counts as not known.
 
 `transcript` is always there. If the message area cannot be read, the answer is `[WINDOW_NOT_READY]`.
 
-Only the last row can have no items. Its frame is then the frame of `transcript`.
+With `ready: true`, only the last row can have no items, and its frame is then the frame of `transcript`. The consumer also needs at least two rows, consecutive `index` values and at least one message with text. It treats any other dump like `ready: false`.
 
 **Quality fields are not sent.** `ready_wait_ms`, `polls`, `framed_rows`, `populated_rows`, `dead_items`, `viewport_rows`, `viewport_readable` and `rows_sha256` stay inside the helper. It sets `ready` to `true` only when the rows in view have frames and text, none of their elements disappeared during the read, and the message area could be read. The consumer must not use a dump with `ready: false`. It may close the room, open it again and read once more.
 
@@ -174,7 +175,7 @@ These rules are safe but strict. The consumer can look for overlap with messages
 
 After `[NOT_FRONTMOST]` from `read`, the consumer closes the room first. If that `close` is refused with any tag, or a `close` itself answers `[NOT_FRONTMOST]`, the window may still be open and the cycle ends without a restart.
 
-A room failure skips that room. An environment failure ends the cycle. An answer that breaks the framing, names another window or does not have a greater `scan_id` also ends it. `[REFUSED]` from `open` means that the one matching row could not be opened safely, for example because the window that appeared could not be tied to the selection.
+A room failure skips that room. An environment failure ends the cycle. An answer that breaks the framing, names another window or has a `scan_id` that is out of range or not greater than the previous one also ends it. `[REFUSED]` from `open` means that the one matching row could not be opened safely, for example because the window that appeared could not be tied to the selection.
 
 ## Pin and signature
 
