@@ -206,9 +206,10 @@ sign_pair() {
     "$@" scripts/sign-macos-release.sh unsigned
 }
 # The unofficial and account-risk notice comes before the install question.
+# Fixed strings: grep 3.7 on Ubuntu 22.04 misses Korean text around ".*".
 notice_first() {
-  sed -n 1p "$root/log" | grep -q 'Unofficial tool.*account restricted'
-  sed -n 2p "$root/log" | grep -q '비공식 도구.*계정 이용이 제한될 수'
+  sed -n 1p "$root/log" | grep -F 'Unofficial tool, not affiliated with Kakao' | grep -Fq 'account restricted'
+  sed -n 2p "$root/log" | grep -F '카카오와 관련 없는 비공식 도구' | grep -Fq '계정 이용이 제한될 수'
 }
 refused() {
   if "$@" > "$root/log" 2>&1; then echo "Expected release refusal for $1" >&2; exit 1; fi

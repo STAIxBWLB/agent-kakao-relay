@@ -443,7 +443,7 @@ fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
             "en",
             "shorter message",
             [
-                "Unofficial tool",
+                "Unofficial tool, not affiliated with Kakao",
                 "account restricted",
                 "keep other people's messages is unclear",
             ],
@@ -452,7 +452,7 @@ fn setup_with_only_previews_leaves_no_profile_data_or_sample() {
             "ko",
             "짧은 메시지",
             [
-                "비공식 도구",
+                "카카오와 관련 없는 비공식 도구",
                 "계정 이용이 제한될 수",
                 "다른 사람의 메시지를 보관해도 되는지는 확인되지",
             ],
