@@ -196,5 +196,5 @@ These points need a change in agent-channels, whose draft is `achan-kakao-helper
 7. A later `open` can return another `window_id` for the same window.
 8. `[WINDOW_CHANGED]` and `[DUMP_TOO_LARGE]` skip the room. In the draft these two end the cycle.
 9. A dump that is from the future, or whose title, `window_id` or `scan_id` differs from the request or the envelope, ends the cycle. In the draft it fails only that room, and the next room is read.
-10. An unknown or missing field inside the dump ends the cycle. In the draft the room is read again. A row or an item that is not drawn yet is not such a case and still leads to a new read.
+10. An unknown or missing field inside the dump ends the cycle. In the draft the room is read again, but a missing `first_minute_complete` is accepted there as not known. A row or an item that is not drawn yet is not such a case and still leads to a new read.
 11. `chats` has its own line limit.
