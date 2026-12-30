@@ -64,6 +64,7 @@
       ],
       "exit": 0,
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"close\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1002,\"closed\":true}}\n",
+      "previous_scan_id": 1001,
       "consumer": "accept",
       "note": "The helper opened this window."
     },
@@ -100,6 +101,17 @@
       "stdout": "{\"error\":\"[NOT_FOUND] no chat list row has this title\"}\n",
       "consumer": "skip-room",
       "note": "The whole list was read."
+    },
+    {
+      "name": "unsafe-open",
+      "args": [
+        "open",
+        "--title=Fixture A"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[REFUSED] the selection changed before the room was opened\"}\n",
+      "consumer": "skip-room",
+      "note": "Final for this cycle."
     },
     {
       "name": "list-unreadable",
@@ -169,8 +181,22 @@
       ],
       "exit": 0,
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "previous_scan_id": 1002,
       "consumer": "end-cycle",
-      "note": "The previous scan_id of this cycle was 1002."
+      "note": "The number is lower than the previous one."
+    },
+    {
+      "name": "repeated-scan",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "previous_scan_id": 1001,
+      "consumer": "end-cycle",
+      "note": "The number is the same as the previous one."
     },
     {
       "name": "partial-rendering",
@@ -180,9 +206,21 @@
         "--window=k1.4f2a.7.o"
       ],
       "exit": 0,
-      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1005,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1005,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":false,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":60,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":75,\\\"w\\\":170,\\\"h\\\":30}}]},{\\\"index\\\":12,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1005,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1005,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":false,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"items\\\":[{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":75,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"\\\",\\\"value\\\":\\\"\\\"}]},{\\\"index\\\":12,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "retry-room",
-      "note": "The rows were not drawn in time."
+      "note": "The second row is not drawn: no text, no frame and an item without a role."
+    },
+    {
+      "name": "ready-without-frame",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1007,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1007,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\"},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "A helper must send ready as false here. The consumer does not trust it."
     },
     {
       "name": "locked-screen",
@@ -193,6 +231,16 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"status\",\"result\":{\"running\":true,\"locked\":true,\"protected_dialog\":null}}\n",
       "consumer": "end-cycle",
       "note": "Only if a trial shows a reliable signal. Until then the value is null."
+    },
+    {
+      "name": "not-running",
+      "args": [
+        "status"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"status\",\"result\":{\"running\":false,\"locked\":null,\"protected_dialog\":null}}\n",
+      "consumer": "end-cycle",
+      "note": "The helper does not start KakaoTalk."
     },
     {
       "name": "missing-permission",
@@ -216,6 +264,17 @@
       "note": "The permission was removed after the check."
     },
     {
+      "name": "app-not-running",
+      "args": [
+        "open",
+        "--title=Fixture A"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[APP_NOT_RUNNING] KakaoTalk is not running\"}\n",
+      "consumer": "end-cycle",
+      "note": "It quit after the status action."
+    },
+    {
       "name": "protected-dialog",
       "args": [
         "open",
@@ -227,6 +286,18 @@
       "note": "The helper does not dismiss it."
     },
     {
+      "name": "window-not-ready",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[WINDOW_NOT_READY] the message area could not be read\"}\n",
+      "consumer": "end-cycle",
+      "note": "There is no dump without a message area."
+    },
+    {
       "name": "not-frontmost",
       "args": [
         "read",
@@ -236,7 +307,45 @@
       "exit": 1,
       "stdout": "{\"error\":\"[NOT_FRONTMOST] another app is in front\"}\n",
       "consumer": "restart-once",
-      "note": "A second time in the same cycle ends it."
+      "note": "The consumer closes the room first. The next two cases are the possible results."
+    },
+    {
+      "name": "close-after-lost-front",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"close\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1002,\"closed\":true}}\n",
+      "after": "not-frontmost",
+      "consumer": "restart-once",
+      "note": "KakaoTalk is in front again and the room is closed."
+    },
+    {
+      "name": "close-not-frontmost",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[NOT_FRONTMOST] another app is in front\"}\n",
+      "after": "not-frontmost",
+      "consumer": "end-cycle",
+      "note": "The room may still be open."
+    },
+    {
+      "name": "other-window-focused",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[NOT_FRONTMOST] another KakaoTalk window has the focus\"}\n",
+      "consumer": "restart-once",
+      "note": "KakaoTalk is in front, but the user went to another of its windows."
     },
     {
       "name": "window-left-open",
@@ -296,6 +405,18 @@
       "stdout": "{\"error\":\"[DUMP_TOO_LARGE] the read is over 1 MiB\"}\n",
       "consumer": "skip-room",
       "note": "Nothing is cut short."
+    },
+    {
+      "name": "timeout",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 1,
+      "stdout": "{\"error\":\"[TIMEOUT] the deadline passed\"}\n",
+      "consumer": "end-cycle",
+      "note": "The helper ends itself before the consumer kills it."
     },
     {
       "name": "unknown-action",

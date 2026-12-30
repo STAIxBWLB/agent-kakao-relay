@@ -4,7 +4,7 @@ This is the agreement between a read-only KakaoTalk helper and a consumer that r
 
 **Nothing here is implemented or tried on a real KakaoTalk.** No released program speaks this protocol. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
 
-Samples for every action and refusal are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it:
+Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
 
 | `consumer` | Meaning |
 | --- | --- |
@@ -12,7 +12,7 @@ Samples for every action and refusal are in [`cases.json`](../helpers/agent-kaka
 | `gap` | Uses the messages. In a room with earlier messages it also records a gap |
 | `retry-room` | Closes the room, opens it and reads once more. A second failure skips the room |
 | `skip-room` | Skips the room for this cycle |
-| `restart-once` | Starts again with `check`, once per cycle |
+| `restart-once` | Closes the room if one is open, then starts again with `check`, once per cycle. If the close is refused, the cycle ends |
 | `end-cycle` | Ends the cycle |
 
 ## Program and version
@@ -70,7 +70,7 @@ In `status`, `locked` and `protected_dialog` are `true`, `false` or `null`. `nul
 - KakaoTalk's own lock screen is not covered. None has been captured, so the helper cannot recognise one.
 - `protected_dialog` is `null` whenever KakaoTalk is not in front, because its windows can read as empty in the background.
 
-The consumer stops on `true` and goes on after `null`. `open` then checks with KakaoTalk in front, and refuses unless it sees the normal chat window without a dialog.
+The consumer stops when `running` is `false` or one of the other two is `true`. It goes on after `null`. `open` then checks with KakaoTalk in front, and refuses unless it sees the normal chat window without a dialog.
 
 **chats** lists the exact strings that `open` accepts. `complete` is `false` when the list was longer than 200 rows or a title could not be read. No consumer needs this action yet, so it can be built last.
 
@@ -81,6 +81,8 @@ The consumer stops on `true` and goes on after `null`. `open` then checks with K
 - Two or more matches: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.
 - The list could not be read to its end: `[LIST_UNREADABLE]`. This is not evidence that the room is missing.
+
+Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus and exactly that row is selected. If the selection has changed, it answers `[REFUSED]`. Before it returns, the room's window must have the focus, also when it was already open.
 
 The title of the room's own window is not compared with `--title`, because group windows can show another name. The helper identifies the window by the selection that opened it. `chat` in the dump repeats the bytes of `--title`.
 
@@ -106,7 +108,9 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 ## Read
 
-`read` checks before and after the capture that KakaoTalk is in front, the window is the one in the token and no dialog covers it. It waits up to 4 seconds for the rows to be drawn. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer refuses a dump that is more than 5 seconds old or from the future.
+`read` checks before and after the capture that KakaoTalk is in front, the window is the one in the token, that window has the focus and no dialog covers it. `close` makes the same checks before it acts. If KakaoTalk is not in front, another of its windows has the focus or the focus cannot be read, the answer is `[NOT_FRONTMOST]`.
+
+`read` waits up to 4 seconds for the rows to be drawn. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer refuses a dump that is more than 5 seconds old or from the future.
 
 `dump` is a string that holds a JSON document, so its bytes can be stored and checked unchanged. The document has exactly these fields:
 
@@ -119,9 +123,17 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 | `transcript` | frame of the message area: `x`, `y`, `w`, `h` |
 | `rows` | list of `index`, `frame` and `items` |
 
-An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. The consumer decides about a role it does not know. An item without a role or a frame is not drawn yet, so `ready` is `false`.
+An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. The consumer decides about a role it does not know.
 
-The last row can have no items. Its frame is then the frame of `transcript`.
+KakaoTalk can list an element before it is drawn. In that case:
+
+- `role` is an empty string when it is not known. It is never left out.
+- `frame` of a row or an item is left out when it is not known. It is never `null`.
+- `ready` is `false`. The consumer treats a dump with such a row or item like `ready: false`, whatever `ready` says.
+
+`transcript` is always there. If the message area cannot be read, the answer is `[WINDOW_NOT_READY]`.
+
+Only the last row can have no items. Its frame is then the frame of `transcript`.
 
 **Quality fields are not sent.** `ready_wait_ms`, `polls`, `framed_rows`, `populated_rows`, `dead_items`, `viewport_rows`, `viewport_readable` and `rows_sha256` stay inside the helper. It sets `ready` to `true` only when the rows in view have frames and text, none of their elements disappeared during the read, and the message area could be read. The consumer must not use a dump with `ready: false`. It may close the room, open it again and read once more.
 
@@ -154,11 +166,13 @@ These rules are safe but strict. The consumer can look for overlap with messages
 | `[AMBIGUOUS]`, `[NOT_FOUND]`, `[REFUSED]` | `open` | Room. Final for this cycle |
 | `[WINDOW_CHANGED]` | `read`, `close` | Room. Skip it for this cycle |
 | `[DUMP_TOO_LARGE]` | `read` | Room. Close it and skip it for this cycle |
-| `[NOT_FRONTMOST]` | `chats`, `open`, `read`, `close` | Environment. The consumer may start again with `check` once per cycle |
+| `[NOT_FRONTMOST]` | `chats`, `open`, `read`, `close` | Environment. The consumer may start again with `check` once per cycle, but only if no room is left open |
 | `[ACCESSIBILITY_DENIED]` | all but `check` and `status` | Environment |
 | `[APP_NOT_RUNNING]`, `[APP_NOT_READY]`, `[WINDOW_NOT_READY]`, `[LIST_UNREADABLE]` | `chats`, `open`, `read`, `close` | Environment |
 | `[WINDOW_LEFT_OPEN]` | `open`, `close` | Environment |
 | `[TIMEOUT]`, `[USAGE]` and any other tag | all | Environment |
+
+After `[NOT_FRONTMOST]` from `read`, the consumer closes the room first. If that `close` is refused with any tag, or a `close` itself answers `[NOT_FRONTMOST]`, the window may still be open and the cycle ends without a restart.
 
 A room failure skips that room. An environment failure ends the cycle. An answer that breaks the framing, names another window or does not have a greater `scan_id` also ends it. `[REFUSED]` from `open` means that the one matching row could not be opened safely, for example because the window that appeared could not be tied to the selection.
 
@@ -177,5 +191,5 @@ These points need a change in agent-channels, whose draft is `achan-kakao-helper
 5. `read` and `close` also take `--title=`.
 6. `close` returns `closed`, which is `false` for a window that this helper did not open. Such an answer still confirms the window.
 7. A later `open` can return another `window_id` for the same window.
-8. `[WINDOW_CHANGED]` and `[DUMP_TOO_LARGE]` skip the room. In the draft, any failure after `open` ends the cycle.
+8. `[WINDOW_CHANGED]` and `[DUMP_TOO_LARGE]` skip the room. In the draft these two end the cycle.
 9. `chats` has its own line limit.
