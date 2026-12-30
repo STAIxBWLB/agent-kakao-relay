@@ -156,6 +156,7 @@ The helper sees roles, text and frames. In every capture so far, KakaoTalk marks
 - One row with a Save button (`AXButton` with the text `Save`, `Save As`, `저장` or `다른 이름으로 저장`) makes the whole read unusable, unless a label has `file_field`.
 - So does one row without a message text, such as a photo or a date line.
 - So does a message run without a time label. KakaoTalk can show the time only at the last message of a run.
+- So do more than 100 messages in one read, or more than 64 items in one row. The helper does not check these two limits.
 
 These rules are safe but strict. The consumer can look for overlap with messages it has already stored, or skip only the affected row. The helper has no better evidence to send.
 
@@ -195,4 +196,5 @@ These points need a change in agent-channels, whose draft is `achan-kakao-helper
 7. A later `open` can return another `window_id` for the same window.
 8. `[WINDOW_CHANGED]` and `[DUMP_TOO_LARGE]` skip the room. In the draft these two end the cycle.
 9. A dump that is from the future, or whose title, `window_id` or `scan_id` differs from the request or the envelope, ends the cycle. In the draft it fails only that room, and the next room is read.
-10. `chats` has its own line limit.
+10. An unknown or missing field inside the dump ends the cycle. In the draft the room is read again, but a missing `first_minute_complete` is accepted there as not known. A row or an item that is not drawn yet is not such a case and still leads to a new read.
+11. `chats` has its own line limit.
