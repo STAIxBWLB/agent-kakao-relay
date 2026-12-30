@@ -68,37 +68,88 @@ fn drawn(part: &Value) -> bool {
     sized(&part["frame"]) && part.get("role").is_none_or(|role| role != "")
 }
 
-fn check_dump(case: &Value, result: &Value) -> Value {
+/// Whether the object has all of the first fields and no field outside both lists.
+fn shaped(value: &Value, needed: &[&str], optional: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        needed.iter().all(|name| object.contains_key(*name))
+            && object
+                .keys()
+                .all(|name| needed.contains(&name.as_str()) || optional.contains(&name.as_str()))
+    })
+}
+
+fn is_frame(value: &Value) -> bool {
+    shaped(value, &["x", "y", "w", "h"], &[])
+        && value.as_object().unwrap().values().all(Value::is_number)
+}
+
+/// v1 never sends `file_field`, so it counts as unknown here.
+fn is_item(item: &Value) -> bool {
+    let texts = ["value", "title", "description", "help"];
+    shaped(
+        item,
+        &["role"],
+        &["value", "title", "description", "help", "frame"],
+    ) && item["role"].is_string()
+        && texts
+            .iter()
+            .all(|name| item.get(name).is_none_or(Value::is_string))
+        && item.get("frame").is_none_or(is_frame)
+}
+
+fn is_row(row: &Value) -> bool {
+    shaped(row, &["index", "items"], &["frame"])
+        && row["index"].is_u64()
+        && row.get("frame").is_none_or(is_frame)
+        && row["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(is_item))
+}
+
+fn is_dump(case: &Value, result: &Value, dump: &Value) -> bool {
+    let fields = [
+        "chat",
+        "fetched_at",
+        "first_minute_complete",
+        "ready",
+        "rows",
+        "scan_id",
+        "transcript",
+        "window_id",
+    ];
+    shaped(dump, &fields, &[])
+        && dump["chat"] == option(case, "--title=").unwrap()
+        && dump["window_id"] == result["window_id"]
+        && dump["scan_id"] == result["scan_id"]
+        && dump["ready"].is_boolean()
+        && dump["first_minute_complete"].is_null()
+        && is_frame(&dump["transcript"])
+        && dump["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(is_row))
+}
+
+/// Milliseconds from the capture to the receipt.
+fn age(file: &Value, case: &Value, dump: &Value) -> i64 {
+    let ms = |time: &Value| {
+        let time: jiff::Timestamp = time.as_str().unwrap().parse().unwrap();
+        time.as_millisecond()
+    };
+    ms(case.get("received_at").unwrap_or(&file["received_at"])) - ms(&dump["fetched_at"])
+}
+
+fn decide_read(file: &Value, case: &Value, result: &Value) -> &'static str {
     let text = result["dump"].as_str().unwrap();
     assert!(text.len() <= 1024 * 1024);
     let dump: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(
-        keys(&dump),
-        BTreeSet::from([
-            "chat",
-            "fetched_at",
-            "first_minute_complete",
-            "ready",
-            "rows",
-            "scan_id",
-            "transcript",
-            "window_id",
-        ])
-    );
-    assert_eq!(dump["chat"], option(case, "--title=").unwrap());
-    assert_eq!(dump["window_id"], result["window_id"]);
-    assert_eq!(dump["scan_id"], result["scan_id"]);
-    assert!(dump["first_minute_complete"].is_null() && dump["transcript"].is_object());
-    let rows = dump["rows"].as_array().unwrap();
-    for row in rows {
-        assert!(row["index"].is_u64());
-        assert!(row.get("frame").is_none_or(Value::is_object));
-        for item in row["items"].as_array().unwrap() {
-            assert!(item["role"].is_string() && item.get("file_field").is_none());
-            assert!(item.get("frame").is_none_or(Value::is_object));
-        }
+    if !is_dump(case, result, &dump) {
+        return "end-cycle";
     }
-    dump
+    match age(file, case, &dump) {
+        ..0 => "end-cycle",
+        0..=5000 if readable(&dump) => "gap",
+        _ => "retry-room",
+    }
 }
 
 /// Whether the consumer can convert the rows: all drawn and in order, each with a message
@@ -106,21 +157,24 @@ fn check_dump(case: &Value, result: &Value) -> Value {
 /// row may be empty, with the frame of the message area.
 fn readable(dump: &Value) -> bool {
     let rows = dump["rows"].as_array().unwrap();
-    let message = |item: &Value| {
-        item["role"] == "AXTextArea"
-            && ["value", "title", "description"].iter().any(|field| {
-                item[field]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty())
+    let any_text = |item: &Value, wanted: fn(&str) -> bool| {
+        ["value", "title", "description"]
+            .iter()
+            .any(|field| item[field].as_str().is_some_and(|text| wanted(text.trim())))
+    };
+    let message =
+        |item: &Value| item["role"] == "AXTextArea" && any_text(item, |text| !text.is_empty());
+    let file_button = |item: &Value| {
+        item["role"] == "AXButton"
+            && any_text(item, |text| {
+                matches!(text, "Save" | "Save As" | "저장" | "다른 이름으로 저장")
             })
     };
     let usable = |(at, row): (usize, &Value)| {
         let items = row["items"].as_array().unwrap();
         drawn(row)
             && (at == 0 || row["index"].as_u64() == rows[at - 1]["index"].as_u64().map(|n| n + 1))
-            && items
-                .iter()
-                .all(|item| drawn(item) && item["title"] != "Save")
+            && items.iter().all(|item| drawn(item) && !file_button(item))
             && if items.is_empty() {
                 at > 0 && at + 1 == rows.len() && row["frame"] == dump["transcript"]
             } else {
@@ -143,11 +197,11 @@ fn decide(file: &Value, case: &Value) -> &'static str {
             before["args"].as_array().unwrap()[1..],
             case["args"].as_array().unwrap()[1..]
         );
-        let error = before["stdout"]
-            .as_str()
-            .unwrap()
-            .starts_with("{\"error\":\"[NOT_FRONTMOST] ");
-        before["args"][0] == "read" && action == "close" && error
+        let answer: Value = serde_json::from_str(before["stdout"].as_str().unwrap()).unwrap();
+        before["args"][0] == "read"
+            && action == "close"
+            && before["exit"] == 1
+            && tag(&answer) == "[NOT_FRONTMOST]"
     });
     let output = case["stdout"].as_str().unwrap();
     let failed = case["exit"] != 0;
@@ -207,8 +261,7 @@ fn decide(file: &Value, case: &Value) -> &'static str {
         {
             "end-cycle"
         }
-        "read" if readable(&check_dump(case, result)) => "gap",
-        "read" => "retry-room",
+        "read" => decide_read(file, case, result),
         "close" if after_lost_front => "restart-once",
         _ => "accept",
     }

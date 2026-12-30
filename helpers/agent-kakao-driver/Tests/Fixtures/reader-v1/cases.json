@@ -2,6 +2,7 @@
   "about": "Invented samples for docs/reader-protocol.md. No real room, person or message.",
   "protocol": "agent-kakao-reader/v1",
   "helper_version": "1.0.0",
+  "received_at": "2026-01-10T02:45:02.000Z",
   "cases": [
     {
       "name": "check",
@@ -55,6 +56,45 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "gap",
       "note": "An ordinary message. The first minute is not known to be complete."
+    },
+    {
+      "name": "oldest-usable-read",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "received_at": "2026-01-10T02:45:06.000Z",
+      "consumer": "gap",
+      "note": "Exactly 5 seconds old."
+    },
+    {
+      "name": "expired-read",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "received_at": "2026-01-10T02:45:06.001Z",
+      "consumer": "retry-room",
+      "note": "One millisecond too old."
+    },
+    {
+      "name": "future-read",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "received_at": "2026-01-10T02:45:00.999Z",
+      "consumer": "end-cycle",
+      "note": "The capture is one millisecond after the receipt."
     },
     {
       "name": "close",
@@ -434,6 +474,19 @@
       "note": "The room window has the focus again and the room is closed."
     },
     {
+      "name": "close-user-window-after-lost-focus",
+      "args": [
+        "close",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"close\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1002,\"closed\":false}}\n",
+      "after": "other-window-focused",
+      "consumer": "restart-once",
+      "note": "The user had this room open before. It stays open."
+    },
+    {
       "name": "close-changed-after-lost-focus",
       "args": [
         "close",
@@ -468,6 +521,30 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1006,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1006,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":90},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-report.pdf\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":14,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"Size: 12 KB\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":28,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXButton\\\",\\\"title\\\":\\\"Save\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":42,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXButton\\\",\\\"title\\\":\\\"Save As\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":56,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "retry-room",
       "note": "No label carries file_field, so none may be used as the filename. The second read gives the same, so the room is skipped."
+    },
+    {
+      "name": "file-button-korean",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}},{\\\"role\\\":\\\"AXButton\\\",\\\"description\\\":\\\" 저장 \\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":45,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "retry-room",
+      "note": "The label is Korean and in the description."
+    },
+    {
+      "name": "message-text-save",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"title\\\":\\\"Save\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "gap",
+      "note": "A message with this text is not a file."
     },
     {
       "name": "clipped-same-minute-duplicate",
@@ -593,6 +670,42 @@
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"status\",\"result\":{\"running\":true,\"locked\":null,\"protected_dialog\":null,\"extra\":1}}\n",
       "consumer": "end-cycle",
       "note": "Fails closed."
+    },
+    {
+      "name": "unknown-field-in-frame",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12,\\\"extra\\\":1}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "A frame has a field that is not in the document."
+    },
+    {
+      "name": "unknown-field-in-item",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12},\\\"extra\\\":1},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "An item has a field that is not in the document."
+    },
+    {
+      "name": "unknown-field-in-row",
+      "args": [
+        "read",
+        "--title=Fixture A",
+        "--window=k1.4f2a.7.o"
+      ],
+      "exit": 0,
+      "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1001,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1001,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"value\\\":\\\"SYNTHETIC_BODY\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}],\\\"extra\\\":1},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
+      "consumer": "end-cycle",
+      "note": "A row has a field that is not in the document."
     },
     {
       "name": "extra-output",

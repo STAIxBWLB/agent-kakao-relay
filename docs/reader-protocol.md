@@ -4,7 +4,7 @@ This is the agreement between a read-only KakaoTalk helper and a consumer that r
 
 **Nothing here is implemented or tried on a real KakaoTalk.** No released program speaks this protocol. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
 
-Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `helper_version` at the top is the version in the consumer's pin. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
+Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `helper_version` at the top is the version in the consumer's pin. `received_at`, at the top or in a case, is when the consumer got a read. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
 
 | `consumer` | Meaning |
 | --- | --- |
@@ -34,7 +34,7 @@ The helper gets one action and its arguments, reads nothing from standard input 
 | Refusal | 1 | `{"error":"[TAG] <text>"}` |
 | Unknown action, unknown, repeated or missing argument | 64 | `{"error":"[USAGE] <text>"}` |
 
-The error text never contains a room title, a name or message text. Extra output, a second line, an unknown field or a missing field makes the answer invalid for the consumer.
+The error text never contains a room title, a name or message text. Extra output, a second line, an unknown field or a missing field makes the answer invalid for the consumer. This also applies inside `dump`.
 
 | Limit | Value |
 | --- | --- |
@@ -110,7 +110,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 `read` checks before and after the capture that KakaoTalk is in front, the window is the one in the token, that window has the focus and no dialog covers it. `close` makes the same checks before it acts. If KakaoTalk is not in front, another of its windows has the focus or the focus cannot be read, the answer is `[NOT_FRONTMOST]`.
 
-`read` waits up to 4 seconds for the rows to be drawn. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer refuses a dump that is more than 5 seconds old or from the future.
+`read` waits up to 4 seconds for the rows to be drawn. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer checks its age. It treats a dump that is more than 5 seconds old like `ready: false`, and ends the cycle if the time is in the future.
 
 `dump` is a string that holds a JSON document, so its bytes can be stored and checked unchanged. The document has exactly these fields:
 
@@ -153,7 +153,7 @@ The helper sees roles, text and frames. In every capture so far, KakaoTalk marks
 **This has a cost for the consumer.** Its current rules in `crates/achan-relay-kakao/src/dump.rs`, read but not run for this agreement, have these effects:
 
 - Every read of a room with earlier messages records a gap.
-- One row with a Save button makes the whole read unusable, unless a label has `file_field`.
+- One row with a Save button (`AXButton` with the text `Save`, `Save As`, `저장` or `다른 이름으로 저장`) makes the whole read unusable, unless a label has `file_field`.
 - So does one row without a message text, such as a photo or a date line.
 
 These rules are safe but strict. The consumer can look for overlap with messages it has already stored, or skip only the affected row. The helper has no better evidence to send.
@@ -167,13 +167,13 @@ These rules are safe but strict. The consumer can look for overlap with messages
 | `[AMBIGUOUS]`, `[NOT_FOUND]`, `[REFUSED]` | `open` | Room. Final for this cycle |
 | `[WINDOW_CHANGED]` | `read`, `close` | Room. Skip it for this cycle |
 | `[DUMP_TOO_LARGE]` | `read` | Room. Close it and skip it for this cycle |
-| `[NOT_FRONTMOST]` | `chats`, `open`, `read`, `close` | Environment. The consumer may start again with `check` once per cycle, but only if no room is left open |
+| `[NOT_FRONTMOST]` | `chats`, `open`, `read`, `close` | Environment. The consumer may start again with `check` once per cycle, but only if this helper left no room open |
 | `[ACCESSIBILITY_DENIED]` | all but `check` and `status` | Environment |
 | `[APP_NOT_RUNNING]`, `[APP_NOT_READY]`, `[WINDOW_NOT_READY]`, `[LIST_UNREADABLE]` | `chats`, `open`, `read`, `close` | Environment |
 | `[WINDOW_LEFT_OPEN]` | `open`, `close` | Environment |
 | `[TIMEOUT]`, `[USAGE]` and any other tag | all | Environment |
 
-After `[NOT_FRONTMOST]` from `read`, the consumer closes the room first. If that `close` is refused with any tag, or a `close` itself answers `[NOT_FRONTMOST]`, the window may still be open and the cycle ends without a restart.
+After `[NOT_FRONTMOST]` from `read`, the consumer closes the room first. If that `close` is refused with any tag, or a `close` itself answers `[NOT_FRONTMOST]`, the window may still be open and the cycle ends without a restart. An answer with `closed: false` allows the restart: the window was already open before `open`, was just confirmed and stays.
 
 A room failure skips that room. An environment failure ends the cycle. An answer that breaks the framing, names another window or has a `scan_id` that is out of range or not greater than the previous one also ends it. `[REFUSED]` from `open` means that the one matching row could not be opened safely, for example because the window that appeared could not be tied to the selection.
 
