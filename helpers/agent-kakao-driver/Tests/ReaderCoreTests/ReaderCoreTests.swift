@@ -280,6 +280,24 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(rowsAmong([Int]()) { roles[$0] } == [])
 }
 
+@Test func aRowTitleIsOnlyWhatTheRowShows() {
+    let value = "Team Chat, Garden Club"
+    #expect(shownTitle(value, characters: 11) { "Garden Club" } == "Garden Club")
+    // Shown as a whole, so the label is part of the title. The text is not asked for.
+    #expect(shownTitle(value, characters: value.utf16.count) { nil } == value)
+    #expect(shownTitle("Garden Club", characters: nil) { nil } == "Garden Club")
+    // Not known: no text, one of another length or that is not the ending, no number, and a title
+    // that reads as a count.
+    #expect(shownTitle(value, characters: 11) { nil } == nil)
+    #expect(shownTitle(value, characters: 11) { "Club" } == nil)
+    #expect(shownTitle(value, characters: 11) { "Garden Clan" } == nil)
+    #expect(shownTitle(value, characters: 4) { "Club" } == nil)
+    #expect(shownTitle(value, characters: 4) { "Garden Club" } == nil)
+    #expect(shownTitle(value, characters: nil) { "Garden Club" } == nil)
+    #expect(shownTitle(value, characters: 0) { "" } == nil)
+    #expect(shownTitle("Team Chat, 2026", characters: 4) { "2026" } == nil)
+}
+
 @Test func aSearchIsRuledOutOnlyByACompleteLook() {
     // Window 0 with 1 and 2 in it, 3 in 2 and 4 in 3.
     func searching(_ field: Int?, unread: Int? = nil, noRole: Int? = nil) -> Bool {

@@ -78,13 +78,15 @@ The consumer stops when `running` is `false` or one of the other two is `true`. 
 
 `--title` is the title in the chat list. `open` compares it with every row of the whole list, in Unicode NFC and without KakaoTalk's room-kind label. Several spaces in a row count as one, and spaces at the ends do not count. Exactly one row must match.
 
-The list counts only once two passes in a row gave the same rows and titles, because a room that moves during a pass can be missed by it.
+The list counts only once two passes in a row gave the same rows and titles, one downwards and one upwards, because a room that moves during a pass can be missed by it. The rows must also be the same at the start and the end of each pass. This does not cover a room that moves again and again in step with the reads, or one that takes over an existing row after the last pass.
+
+KakaoTalk puts the room kind before some titles, in a text that Accessibility gives but the list does not show. A title counts as read only when the shown text confirms where it starts. If that text cannot be read, or is only a number or a date, the title is not known.
 
 - Two or more matches: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.
-- The list could not be read to its end, kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
+- The list could not be read to its end, a title in it is not known, it kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
 
-Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus and exactly that row is selected. If the selection has changed, it answers `[REFUSED]`. Before it returns, the room's window must have the focus, also when it was already open.
+Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. Before it returns, the room's window must have the focus, also when it was already open.
 
 The title of the room's own window is not compared with `--title`, because group windows can show another name. The helper identifies the window by the selection that opened it. `chat` in the dump repeats the bytes of `--title`.
 
@@ -107,6 +109,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 - A later `open` of the room takes over a window that is still open. It promises the same window, but not the same `window_id`.
 - **A window that was already open is never closed.** The helper cannot tell a window left by a killed call from one the user opened. For both, `close` checks the window, leaves it alone and answers `closed: false`. At most one window per room stays behind.
 - `closed` is `true` only after the window has disappeared, also from the list of hidden windows. If KakaoTalk only hides a window that is closed, `close` answers `[WINDOW_LEFT_OPEN]`. That has not been tried yet.
+- If a window was added and another one has the focus, `open` refuses.
 - If the Return adds no window and another room's window that was already open gets the focus, `open` takes it for the room's window. It cannot tell the two apart.
 
 ## Read
@@ -126,7 +129,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 | `transcript` | frame of the message area: `x`, `y`, `w`, `h` |
 | `rows` | list of `index`, `frame` and `items` |
 
-An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. The consumer decides about a role it does not know.
+An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. What is inside a button, a link or an image is not listed. The consumer decides about a role it does not know.
 
 KakaoTalk can list an element before it is drawn. In that case:
 

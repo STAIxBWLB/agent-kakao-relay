@@ -107,7 +107,7 @@ public struct Flow<S: Screen> {
 
     func open(_ title: String) throws -> String {
         let (main, list) = try chatWindow()
-        let row = try match(title, in: list)
+        let (row, rows) = try match(title, in: list)
 
         try check(focus: main)
         screen.focus(list)
@@ -116,10 +116,12 @@ public struct Flow<S: Screen> {
         screen.select(row, in: list)
         _ = poll(1) { screen.selectedRows(of: list) == [row] }
 
-        let before = Before(windows: screen.windows(), numbers: screen.windowNumbers(), main: main)
+        // The same rows as in the last pass: one that came in since can have the same title.
         guard screen.chatList(in: main) == list, screen.hasFocus(list), isTitled(row, title),
-            screen.selectedRows(of: list) == [row]
+            screen.rows(of: list) == rows, screen.selectedRows(of: list) == [row]
         else { throw Refusal.selectionChanged }
+        // Without it nothing could tell afterwards which window the Return opened.
+        guard let before = windowsNow(main: main) else { throw Refusal.windowNotReady }
         try check(focus: main)
         // What follows the Return has to fit before the deadline, or a window would stay open.
         // Last, because each check above can take seconds.
@@ -221,31 +223,35 @@ public struct Flow<S: Screen> {
     }
 
     /// The rows of the list and the titles of the first `limit`, once two passes in a row were
-    /// the same. A row that moves during a pass can be missed by it, and with it a second room of
-    /// the same title.
+    /// the same. A room that moves during a pass can be missed by it, and with it a second room of
+    /// the same title. So every other pass reads upwards: a move that hides a room from one
+    /// direction shows it twice to the other.
     func settledRows(of list: S.Element, limit: Int = .max) throws -> (rows: [S.Element], reads: [RowRead]) {
-        func pass() throws -> (rows: [S.Element], reads: [RowRead]) {
+        /// nil if the rows changed meanwhile.
+        func pass(upwards: Bool) throws -> (rows: [S.Element], reads: [RowRead])? {
             let rows = try self.rows(of: list)
-            return (rows, rows.prefix(limit).map(titleRead))
+            let part = Array(rows.prefix(limit))
+            let reads = upwards ? part.reversed().map(titleRead).reversed() : part.map(titleRead)
+            return try self.rows(of: list) == rows ? (rows, reads) : nil
         }
-        var last = try pass()
-        for _ in 1...3 {
-            let next = try pass()
-            if next == last { return next }
+        var last = try pass(upwards: false)
+        for number in 1...3 {
+            let next = try pass(upwards: number % 2 == 1)
+            if let next, let last, next == last { return next }
             last = next
         }
         throw Refusal.listUnreadable
     }
 
-    /// The one row of the whole list with this title.
-    func match(_ title: String, in list: S.Element) throws -> S.Element {
+    /// The one row of the whole list with this title, and all rows.
+    func match(_ title: String, in list: S.Element) throws -> (row: S.Element, rows: [S.Element]) {
         let (rows, reads) = try settledRows(of: list)
         let matches = exactTitleRows(reads.map(\.title), title: title)
         if matches.count > 1 { throw Refusal.ambiguous }
         // A row that could not be read can be the room or a second one with its title.
         if reads.contains(.unreadable) { throw Refusal.listUnreadable }
         guard let index = matches.first else { throw Refusal.notFound }
-        return rows[index]
+        return (rows[index], rows)
     }
 
     /// The number of the window that has the focus. Another one with the same frame is behind it.
@@ -256,13 +262,13 @@ public struct Flow<S: Screen> {
 
     /// The window that got the focus after the Return, once it has kept its number and its own
     /// title for a second. A window can show another title first.
-    func roomWindow(since before: Before) throws -> (window: S.Element, number: Int, title: String) {
+    func roomWindow(since before: Windows) throws -> (window: S.Element, number: Int, title: String) {
         var seen: (window: S.Element, number: Int, title: String)?
         var since = screen.clock()
         let settled = poll(6) {
             guard let window = screen.focusedWindow(), window != before.main,
-                let number = number(ofFocused: window), before.allows(number, now: screen.windowNumbers()),
-                let title = screen.title(of: window), !title.isEmpty
+                let number = number(ofFocused: window), let now = windowsNow(main: before.main),
+                before.allows(window, number: number, now: now), let title = screen.title(of: window), !title.isEmpty
             else {
                 seen = nil
                 return false
@@ -307,47 +313,51 @@ public struct Flow<S: Screen> {
 
     // MARK: - closing
 
-    /// What was there right before the Return.
-    struct Before {
-        let windows: [S.Element]?, numbers: Set<Int>?, main: S.Element
+    /// The windows at one moment: the ones that Accessibility lists, and the numbers of all, also
+    /// hidden ones.
+    struct Windows {
+        let listed: [S.Element], numbers: Set<Int>, main: S.Element
 
-        /// Whether the window was certainly not open yet. Any doubt counts as open, because a
-        /// window that was open before is never closed.
+        /// Whether the window was certainly not there. A window that was is never closed.
         func lacks(_ window: S.Element, number: Int) -> Bool {
-            // A list without the main window was not read properly.
-            guard let windows, windows.contains(main), let numbers, !numbers.isEmpty else {
-                return false
-            }
-            return !windows.contains(window) && !numbers.contains(number)
+            !listed.contains(window) && !numbers.contains(number)
+        }
+
+        /// The ones that are there `now` and were not before.
+        func added(_ now: Windows) -> (listed: [S.Element], numbers: Set<Int>) {
+            (now.listed.filter { !listed.contains($0) }, now.numbers.subtracting(numbers))
         }
 
         /// Whether the window can be the one of the row. If a window was added, it is that one and
         /// not another that took the focus.
-        func allows(_ number: Int, now: Set<Int>?) -> Bool {
-            guard let numbers, !numbers.isEmpty else { return true }
-            guard let added = now?.subtracting(numbers) else { return false }
-            return added.isEmpty || added == [number]
+        func allows(_ window: S.Element, number: Int, now: Windows) -> Bool {
+            let added = added(now)
+            return (added.listed.isEmpty || added.listed == [window])
+                && (added.numbers.isEmpty || added.numbers == [number])
         }
     }
 
+    /// nil if they could not be read. A list without the main window was not read properly.
+    func windowsNow(main: S.Element) -> Windows? {
+        guard let listed = screen.windows(), listed.contains(main), let numbers = screen.windowNumbers(),
+            !numbers.isEmpty
+        else { return nil }
+        return Windows(listed: listed, numbers: numbers, main: main)
+    }
+
     /// Closes the window that a refused `open` opened. True when none is left.
-    func closeOpened(since before: Before) -> Bool {
-        guard let known = before.numbers, !known.isEmpty, let numbers = screen.windowNumbers() else {
-            return false
-        }
-        // Of all windows: a second new one can be hidden, and then either can be the room's.
-        let added = numbers.subtracting(known)
-        if added.isEmpty { return true }
-        guard added.count == 1, let new = screen.shownWindows()?.first(where: { added.contains($0.number) }),
-            let windows = screen.windows()
+    func closeOpened(since before: Windows) -> Bool {
+        guard let now = windowsNow(main: before.main) else { return false }
+        let added = before.added(now)
+        if added.listed.isEmpty && added.numbers.isEmpty { return true }
+        // A second new one can be hidden, and then either can be the room's. A dialog is for the
+        // user to answer.
+        guard added.numbers.count == 1, added.listed.count == 1, let window = added.listed.first,
+            let new = screen.shownWindows()?.first(where: { added.numbers.contains($0.number) }),
+            let frame = screen.frame(of: window), sameFrame(frame, new.frame),
+            screen.hasDialog(on: window) == false
         else { return false }
-        let fitting = windows.filter { window in
-            before.lacks(window, number: new.number)
-                && screen.frame(of: window).map { sameFrame($0, new.frame) } ?? false
-        }
-        // A dialog is for the user to answer.
-        guard fitting.count == 1, screen.hasDialog(on: fitting[0]) == false else { return false }
-        return close(fitting[0], number: new.number)
+        return close(window, number: new.number)
     }
 
     /// True once the window has disappeared, and not only from the screen.

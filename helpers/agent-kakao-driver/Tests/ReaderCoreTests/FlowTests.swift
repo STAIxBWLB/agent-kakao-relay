@@ -200,6 +200,57 @@ let lunch = Request.open(title: "Lunch")
     }
 }
 
+@Test func aSecondRoomWithTheTitleIsNotMissedWhileRoomsMove() {
+    // Two downward passes would both see Books, Books, Lunch.
+    let twice = fake {
+        $0.rowTitles = [.title("Books"), .title("Lunch"), .title("Lunch")]
+        $0.onTitleRead = { if [1, 3, 4].contains($0.titleReads) { $0.rowTitles.swapAt(0, 1) } }
+    }
+    #expect(throws: Refusal.ambiguous) { try run(twice, lunch).get() }
+
+    // It comes in as a new row, after the last pass listed the rows or after that pass.
+    for (read, expected) in [(4, Refusal.ambiguous), (6, .ambiguous), (7, .selectionChanged)] {
+        let late = fake {
+            $0.onTitleRead = { if $0.titleReads == read { $0.rowTitles.append(.title("Lunch")) } }
+        }
+        #expect(throws: expected, "read \(read)") { try run(late, lunch).get() }
+        #expect(!late.did.contains("return"))
+    }
+}
+
+@Test func openNeedsToKnowTheWindowsBeforeTheReturn() {
+    let unknown: [(Fake) -> Void] = [
+        { $0.numbersReadable = false },
+        { $0.onSelect = { $0.windowList = nil } },
+        { $0.onSelect = { $0.windowList = [] } },
+        { $0.titles = [:] },
+    ]
+    for (index, change) in unknown.enumerated() {
+        let fake = fake(change)
+        #expect(throws: Refusal.windowNotReady, "case \(index)") { try run(fake, lunch).get() }
+        #expect(!fake.did.contains("return"))
+    }
+}
+
+@Test func anotherRoomWithTheFocusIsNotTaken() {
+    // The new window is in one of the two lists only, or in both.
+    let added: [(Fake) -> Void] = [
+        { $0.show(101, "Room") },
+        { $0.windowList?.append(101) },
+        { $0.hidden = [1101] },
+    ]
+    for (index, add) in added.enumerated() {
+        let fake = fake {
+            $0.show(102, "Other")
+            $0.onReturn = { add($0); $0.focused = 102 }
+        }
+        #expect(throws: index == 0 ? Refusal.selectionChanged : .windowLeftOpen, "case \(index)") {
+            try run(fake, lunch).get()
+        }
+        #expect(!fake.did.contains("close 102"))
+    }
+}
+
 @Test func theReturnIsNotPressedLate() throws {
     // The time runs out in the checks after the selection, or before the flow began.
     let slow = fake { $0.onSelect = { $0.now = 49.5; $0.onTitleRead = { $0.now += 1 } } }
@@ -244,16 +295,12 @@ let lunch = Request.open(title: "Lunch")
         { $0.show(101, "Room") },  // open before
         { $0.hidden = [1101] },  // in another Space before
         { $0.windowList = [100, 101] },  // before, but without a number
-        { $0.numbersReadable = false },
-        { $0.onSelect = { $0.windowList = nil }; $0.onReturn = { $0.windowList = [100]; $0.show(101, "Room") } },
-        { $0.onSelect = { $0.windowList = [] }; $0.onReturn = { $0.windowList = [100]; $0.show(101, "Room") } },
     ]
     for (index, doubt) in doubts.enumerated() {
         let fake = fake(doubt)
         let token = try windowID(run(fake, lunch))
         #expect(token.hasSuffix(".a"), "doubt \(index)")
         // So `close` leaves it alone.
-        fake.numbersReadable = true
         let result = try #require(
             try run(fake, .close(title: "Lunch", window: token)).get()["result"] as? NSDictionary)
         #expect(result["closed"] as? Bool == false)
@@ -306,9 +353,11 @@ let lunch = Request.open(title: "Lunch")
     // It cannot be told apart, is covered, is not on the screen or does not close.
     let left: [(Fake) -> Void] = [
         { $0.onReturn = { unfocused($0); $0.titles[102] = "Other"; $0.windowList?.append(102) } },
+        { $0.onReturn = { unfocused($0); $0.windowList?.append(102) } },
         { $0.onReturn = { $0.show(101, "Room"); $0.dialog = true; $0.front = false } },
         { $0.onReturn = { $0.hidden = [1101] } },
-        { $0.numbersReadable = false; $0.onReturn = unfocused },
+        { $0.onReturn = { $0.show(101, "Room"); $0.numbersReadable = false } },
+        { $0.onReturn = { $0.show(101, "Room"); $0.windowList = nil } },
         { $0.onReturn = { unfocused($0); $0.shownReadable = false } },
         { $0.closes = false; $0.onReturn = unfocused },
     ]

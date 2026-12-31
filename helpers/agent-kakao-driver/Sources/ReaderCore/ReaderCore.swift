@@ -358,6 +358,18 @@ public func readLine(
 
 // MARK: - the chat list
 
+/// The title that a row shows, or nil when it is not certain. KakaoTalk puts the kind of some rooms
+/// before the title, in the value only (`valueHasLabel`). `characters` is how many are shown, and
+/// `shown` reads them. The driver keeps the whole value when it cannot tell. Here that would hide a
+/// second room of the same title.
+public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) -> String? {
+    guard let characters, characters > 0 else { return value.contains(", ") ? nil : value }
+    guard valueHasLabel(value, characters: characters) else { return value }
+    guard let shown = shown(), shown.utf16.count == characters else { return nil }
+    let title = titleWithoutLabel(value, shown: shown)
+    return title == value ? nil : title
+}
+
 /// The rows among the children of a list, or nil when the role of one is not known. It could be a
 /// row, and a list that lacks one is not the whole list.
 public func rowsAmong<E>(_ children: [E], role: (E) -> String?) -> [E]? {

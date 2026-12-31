@@ -258,7 +258,8 @@ struct KakaoTalk: Screen {
 
     func title(ofRow row: AXUIElement) -> RowRead {
         func walk(_ elements: [AXUIElement], depth: Int) -> RowRead {
-            if depth > 4 { return .untitled }
+            // What is left out can be the title.
+            if depth > 4 { return elements.isEmpty ? .untitled : .unreadable }
             for element in elements {
                 guard
                     let found = attributes(
@@ -266,9 +267,8 @@ struct KakaoTalk: Screen {
                         [
                             "AXRole", "AXValue", "AXTitle", "AXDescription", "AXNumberOfCharacters",
                             "AXChildren",
-                        ])
+                        ]), let role = found["AXRole"] as? String
                 else { return .unreadable }
-                let role = found["AXRole"] as? String ?? ""
                 let label = ["AXValue", "AXTitle", "AXDescription"].lazy
                     .compactMap { found[$0] as? String }
                     .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -285,21 +285,19 @@ struct KakaoTalk: Screen {
         return elements(row, "AXChildren").map { walk($0, depth: 1) } ?? .unreadable
     }
 
-    /// The title without KakaoTalk's room-kind label, which is in the value but not shown. nil
-    /// when the shown text could not be read.
+    /// The title without KakaoTalk's room-kind label. nil when it is not certain.
     func shownTitle(_ element: AXUIElement, _ found: [String: AnyObject], label: String) -> String? {
+        // The label is in the value only.
+        guard found["AXValue"] as? String == label else { return label }
         let characters = found["AXNumberOfCharacters"] as? Int
-        var range = CFRange(location: 0, length: characters ?? 0)
-        guard found["AXValue"] as? String == label, valueHasLabel(label, characters: characters),
-            let argument = AXValueCreate(.cfRange, &range)
-        else { return label }
-        var shown: CFTypeRef?
-        switch AXUIElementCopyParameterizedAttributeValue(
-            element, "AXStringForRange" as CFString, argument, &shown)
-        {
-        case .success: return titleWithoutLabel(label, shown: shown as? String)
-        case .attributeUnsupported, .parameterizedAttributeUnsupported, .noValue: return label
-        default: return nil
+        return ReaderCore.shownTitle(label, characters: characters) {
+            var range = CFRange(location: 0, length: characters ?? 0)
+            var shown: CFTypeRef?
+            guard let argument = AXValueCreate(.cfRange, &range),
+                AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStringForRange" as CFString, argument, &shown) == .success
+            else { return nil }
+            return shown as? String
         }
     }
 
