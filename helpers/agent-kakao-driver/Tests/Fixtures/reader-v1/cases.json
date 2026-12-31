@@ -429,7 +429,7 @@
         "--title=Fixture A"
       ],
       "exit": 1,
-      "stdout": "{\"error\":\"[APP_NOT_READY] more than one KakaoTalk is running\"}\n",
+      "stdout": "{\"error\":\"[APP_NOT_READY] more than one KakaoTalk is running, quit all but one and try again\"}\n",
       "consumer": "end-cycle",
       "note": "The helper does not choose one of them."
     },

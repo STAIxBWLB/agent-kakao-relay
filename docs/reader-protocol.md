@@ -62,9 +62,9 @@ A read that is over the limit is refused with `[DUMP_TOO_LARGE]`. It is never cu
 
 **check** and **status** are passive. They do not start KakaoTalk, bring it forward or show a permission prompt. macOS 27.3 can allow Accessibility for single apps. Whether it shows a prompt of its own when the helper asks KakaoTalk is not known, because the helper has not run there.
 
-`accessibility` is `false` when macOS does not allow the helper, and also when KakaoTalk is running and macOS refuses to let the helper read it. While KakaoTalk is not running, `true` means only that macOS allows the helper in general. The other actions then answer `[ACCESSIBILITY_DENIED]` in both cases, also when the permission goes away during an action. Only `[WINDOW_LEFT_OPEN]` comes before it.
+`accessibility` is `false` when macOS does not allow the helper, and also when KakaoTalk is running and macOS refuses to let the helper read it. While KakaoTalk is not running, or several copies of it are, `true` means only that macOS allows the helper in general. The other actions then answer `[ACCESSIBILITY_DENIED]` in both cases, also when the permission goes away during an action. Only `[WINDOW_LEFT_OPEN]` comes before it.
 
-KakaoTalk is the app with the bundle identifier `com.kakao.KakaoTalkMac`. `running` is also `true` when several copies of it are running. The helper does not choose one: `protected_dialog` is then `null`, and all but `check` and `status` answer `[APP_NOT_READY]` before they do anything.
+KakaoTalk is the app with the bundle identifier `com.kakao.KakaoTalkMac`. `running` is also `true` when several copies of it are running. The helper does not choose one and reads none of them: `protected_dialog` is then `null`, and all but `check` and `status` answer `[APP_NOT_READY]`, also when one of the copies would refuse to be read.
 
 `check` has no `automation` field. That permission is for System Events, which reading does not use. Its state is also unknown while System Events is not running, so requiring it would block a working helper.
 
@@ -92,7 +92,7 @@ The title is the first text of a row. If that text is only a number or a date, o
 - No match after a complete pass: `[NOT_FOUND]`.
 - The list could not be read to its end, a title in it is not known, it kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
 
-Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. It waits one second each for the list to take the focus and the selection. The driver uses the same two waits every day, and a KakaoTalk that answers later only costs the room for this cycle. Before it returns, the room's window must have the focus, also when it was already open.
+Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. It waits one second each for the list to take the focus and the selection. The driver uses the same two waits every day, and a KakaoTalk that answers later only costs the room for this cycle: `open` then answers `[REFUSED]`. Before it returns, the room's window must have the focus, also when it was already open.
 
 The title of the room's own window is not compared with `--title`, because group windows can show another name. The helper identifies the window by the selection that opened it. `chat` in the dump repeats the bytes of `--title`.
 

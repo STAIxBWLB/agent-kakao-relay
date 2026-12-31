@@ -11,7 +11,7 @@ public protocol Screen {
 
     func isTrusted() -> Bool
     /// Whether KakaoTalk itself answers that Accessibility is not allowed. The permission can be
-    /// missing for one app only.
+    /// missing for one app only. Asked only while exactly one copy is running.
     func isDenied() -> Bool
     /// How many copies of KakaoTalk are running. The rest is about the first.
     func copies() -> Int
@@ -128,10 +128,9 @@ public struct Flow<S: Screen> {
         // The driver waits one second for the focus and for the selection too, in daily use.
         // Nothing is open yet, so an answer that comes later only skips the room.
         screen.focus(list)
-        _ = poll(1) { screen.hasFocus(list) }
-        guard screen.hasFocus(list) else { throw Refusal.selectionChanged }
+        guard poll(1, { screen.hasFocus(list) }) else { throw Refusal.selectionChanged }
         screen.select(row, in: list)
-        _ = poll(1) { screen.selectedRows(of: list) == [row] }
+        guard poll(1, { screen.selectedRows(of: list) == [row] }) else { throw Refusal.selectionChanged }
 
         // The same rows as in the last pass: one that came in since can have the same title.
         guard screen.chatList(in: main) == list, isTitled(row, title), screen.rows(of: list) == rows
@@ -209,7 +208,8 @@ public struct Flow<S: Screen> {
         guard screen.focusedWindow() == window else { throw Refusal.otherWindow }
     }
 
-    var isAllowed: Bool { screen.isTrusted() && !screen.isDenied() }
+    /// Of several copies none is asked, not even for this.
+    var isAllowed: Bool { screen.isTrusted() && !(screen.copies() == 1 && screen.isDenied()) }
 
     func checkRunning() throws {
         guard isAllowed else { throw Refusal.accessibilityDenied }
@@ -289,9 +289,19 @@ public struct Flow<S: Screen> {
     }
 
     /// The number of the window that has the focus. Another one with the same frame is behind it.
+    /// nil if the one in front is not an ordinary window: the number behind it would be a guess.
     func number(ofFocused window: S.Element) -> Int? {
-        guard let frame = screen.frame(of: window) else { return nil }
-        return screen.shownWindows()?.first { $0.layer == 0 && sameFrame($0.frame, frame) }?.number
+        guard let frame = screen.frame(of: window),
+            let shown = screen.shownWindows()?.first(where: { sameFrame($0.frame, frame) }), shown.layer == 0
+        else { return nil }
+        return shown.number
+    }
+
+    /// Whether the window is certainly on another layer than ordinary ones.
+    func isOnOtherLayer(_ window: S.Element) -> Bool {
+        guard let frame = screen.frame(of: window), let shown = screen.shownWindows() else { return false }
+        let layers = shown.filter { sameFrame($0.frame, frame) }.map(\.layer)
+        return !layers.isEmpty && !layers.contains(0)
     }
 
     /// The window that got the focus after the Return, once it has kept its number and its own
@@ -302,7 +312,8 @@ public struct Flow<S: Screen> {
         let settled = poll(6) {
             guard let window = screen.focusedWindow(), window != before.main,
                 let number = number(ofFocused: window), let now = windowsNow(main: before.main),
-                before.allows(window, number: number, now: now), let title = screen.title(of: window), !title.isEmpty
+                before.allows(window, number: number, now: now, except: isOnOtherLayer),
+                let title = screen.title(of: window), !title.isEmpty
             else {
                 seen = nil
                 return false
@@ -365,10 +376,13 @@ public struct Flow<S: Screen> {
         /// Whether the window can be the one of the row. If a window was added, it is that one and
         /// not another that took the focus. KakaoTalk also has small windows of its own on other
         /// layers. They do not count here, or one of them would refuse a good room.
-        func allows(_ window: S.Element, number: Int, now: Windows) -> Bool {
+        func allows(
+            _ window: S.Element, number: Int, now: Windows, except isOnOtherLayer: (S.Element) -> Bool
+        ) -> Bool {
             let added = added(now)
             let numbers = added.numbers.filter { now.layers[$0] == 0 }
-            return (added.listed.isEmpty || added.listed == [window])
+            let listed = added.listed.filter { !isOnOtherLayer($0) }
+            return (listed.isEmpty || listed == [window])
                 && (numbers.isEmpty || numbers == [number])
         }
     }

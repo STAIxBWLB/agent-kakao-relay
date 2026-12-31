@@ -154,8 +154,7 @@ struct KakaoTalk: Screen {
     /// asks about one app is missing in older SDKs, so KakaoTalk is asked for something it always has.
     func isDenied() -> Bool {
         var role: CFTypeRef?
-        return app != nil
-            && AXUIElementCopyAttributeValue(root, "AXRole" as CFString, &role) == .apiDisabled
+        return AXUIElementCopyAttributeValue(root, "AXRole" as CFString, &role) == .apiDisabled
     }
 
     func copies() -> Int { apps.count }

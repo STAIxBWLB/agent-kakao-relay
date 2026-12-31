@@ -16,7 +16,7 @@ public enum Refusal: String, Error, CaseIterable {
     case windowChanged = "[WINDOW_CHANGED] the token does not fit the title, the window or the KakaoTalk process"
     case accessibilityDenied = "[ACCESSIBILITY_DENIED] Accessibility is not allowed for this program"
     case appNotRunning = "[APP_NOT_RUNNING] KakaoTalk is not running"
-    case severalCopies = "[APP_NOT_READY] more than one KakaoTalk is running"
+    case severalCopies = "[APP_NOT_READY] more than one KakaoTalk is running, quit all but one and try again"
     case dialog = "[APP_NOT_READY] a dialog covers the chat window"
     case windowNotReady = "[WINDOW_NOT_READY] the message area could not be read"
     case otherApp = "[NOT_FRONTMOST] another app is in front"
