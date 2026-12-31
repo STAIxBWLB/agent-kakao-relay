@@ -1,0 +1,333 @@
+// The parts of the read-only helper that need no Accessibility: its arguments, its answer
+// lines, the window token and the dump. The agreement is docs/reader-protocol.md.
+import CryptoKit
+import DriverCore
+import Foundation
+
+// MARK: - refusals
+
+/// Every refusal with its fixed text, so that no title, name or message can get into one.
+public enum Refusal: String, Error, CaseIterable {
+    case ambiguous = "[AMBIGUOUS] more than one chat list row has this title"
+    case notFound = "[NOT_FOUND] no chat list row has this title"
+    case selectionChanged = "[REFUSED] the selection changed before the room was opened"
+    case listUnreadable = "[LIST_UNREADABLE] the chat list could not be read to its end"
+    case windowGone = "[WINDOW_CHANGED] the window is gone"
+    case windowChanged = "[WINDOW_CHANGED] the token does not fit the title, the window or the KakaoTalk process"
+    case accessibilityDenied = "[ACCESSIBILITY_DENIED] Accessibility is not allowed for this program"
+    case appNotRunning = "[APP_NOT_RUNNING] KakaoTalk is not running"
+    case dialog = "[APP_NOT_READY] a dialog covers the chat window"
+    case windowNotReady = "[WINDOW_NOT_READY] the message area could not be read"
+    case otherApp = "[NOT_FRONTMOST] another app is in front"
+    case otherWindow = "[NOT_FRONTMOST] another KakaoTalk window has the focus"
+    case windowLeftOpen = "[WINDOW_LEFT_OPEN] the window could not be closed after a failure"
+    case dumpTooLarge = "[DUMP_TOO_LARGE] the read is over 1 MiB"
+    case timeout = "[TIMEOUT] the deadline passed"
+    case unknownAction = "[USAGE] unknown action"
+    case unknownArgument = "[USAGE] unknown argument"
+    case repeatedArgument = "[USAGE] repeated argument"
+    case missingArgument = "[USAGE] missing argument"
+    case invalidTitle = "[USAGE] invalid title"
+    case invalidWindow = "[USAGE] invalid window"
+
+    public var exitCode: Int32 { rawValue.hasPrefix("[USAGE]") ? 64 : 1 }
+    /// The line to print, without its line break. The fixed texts need no escaping.
+    public var line: String { "{\"error\":\"\(rawValue)\"}" }
+}
+
+// MARK: - arguments
+
+public enum Request: Equatable {
+    case check, status, chats
+    case open(title: String)
+    case read(title: String, window: String)
+    case close(title: String, window: String)
+
+    /// `arguments` are the ones after the program name.
+    public init(_ arguments: [String]) throws {
+        let action = arguments.first ?? ""
+        let names: [String]
+        switch action {
+        case "check", "status", "chats": names = []
+        case "open": names = ["--title="]
+        case "read", "close": names = ["--title=", "--window="]
+        default: throw Refusal.unknownAction
+        }
+        var values: [String: String] = [:]
+        for argument in arguments.dropFirst() {
+            // By bytes: as characters, a title that starts with a combining mark would
+            // merge with the equals sign.
+            guard let name = names.first(where: { argument.utf8.starts(with: $0.utf8) }) else {
+                throw Refusal.unknownArgument
+            }
+            guard values[name] == nil else { throw Refusal.repeatedArgument }
+            values[name] = String(decoding: argument.utf8.dropFirst(name.utf8.count), as: UTF8.self)
+        }
+        guard values.count == names.count else { throw Refusal.missingArgument }
+        let title = values["--title="] ?? ""
+        let window = values["--window="] ?? ""
+        if names.contains("--title="), !isTitle(title) { throw Refusal.invalidTitle }
+        if names.contains("--window="), !isWindow(window) { throw Refusal.invalidWindow }
+        switch action {
+        case "check": self = .check
+        case "status": self = .status
+        case "chats": self = .chats
+        case "open": self = .open(title: title)
+        case "read": self = .read(title: title, window: window)
+        default: self = .close(title: title, window: window)
+        }
+    }
+}
+
+func isTitle(_ value: String) -> Bool {
+    value.utf8.count <= 256
+        && !value.unicodeScalars.allSatisfy(\.properties.isWhitespace)
+        && !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
+}
+
+func isWindow(_ value: String) -> Bool {
+    (1...128).contains(value.utf8.count)
+        && value.unicodeScalars.allSatisfy {
+            ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0)
+                || "._-".unicodeScalars.contains($0)
+        }
+}
+
+// MARK: - window and scan identity
+
+/// What a `window_id` stands for. A later call builds this again from what it sees and
+/// compares the tokens.
+public struct WindowIdentity {
+    public var number: Int
+    public var process: Int32
+    /// When the KakaoTalk process started, because macOS reuses process numbers.
+    public var processStarted: UInt64
+    public var title: String
+    public var windowTitle: String
+    public var openedByHelper: Bool
+
+    public init(
+        number: Int, process: Int32, processStarted: UInt64, title: String, windowTitle: String,
+        openedByHelper: Bool
+    ) {
+        self.number = number
+        self.process = process
+        self.processStarted = processStarted
+        self.title = title
+        self.windowTitle = windowTitle
+        self.openedByHelper = openedByHelper
+    }
+
+    /// `<number>.<digest>.<o|a>`: opened by this helper, or already open before.
+    public var token: String {
+        let origin = openedByHelper ? "o" : "a"
+        // Unambiguous: only the last field can hold a line break.
+        let fields = "\(number)\n\(process)\n\(processStarted)\n\(origin)\n\(nfc(title))\n\(nfc(windowTitle))"
+        let digest = SHA256.hash(data: Data(fields.utf8)).prefix(16)
+            .map { String(format: "%02x", $0) }.joined()
+        return "\(number).\(digest).\(origin)"
+    }
+
+    /// Where to look for the window of a token and who opened it. It proves nothing before
+    /// the whole token was compared. nil: this helper did not make the token.
+    public static func parts(of token: String) -> (number: Int, openedByHelper: Bool)? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, let number = Int(parts[0]), ["o", "a"].contains(parts[2]) else {
+            return nil
+        }
+        return (number, parts[2] == "o")
+    }
+}
+
+/// Microseconds since the Mac started, sleep included.
+public func nextScanID() -> UInt64 { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000 }
+
+// MARK: - answers
+
+/// A yes, a no or `null` for not known. A plain optional would be left out of the JSON.
+struct Known: Encodable {
+    let value: Bool?
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let value { try container.encode(value) } else { try container.encodeNil() }
+    }
+}
+
+struct Answer<Result: Encodable>: Encodable {
+    let `protocol` = "agent-kakao-reader/v1"
+    let action: String
+    let result: Result
+}
+
+func json(_ value: some Encodable) throws -> String {
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    return String(decoding: try encoder.encode(value), as: UTF8.self)
+}
+
+/// UTC with milliseconds, rounded down: a time in the future ends the consumer's cycle.
+func timestamp(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(
+        from: Date(timeIntervalSince1970: (date.timeIntervalSince1970 * 1000).rounded(.down) / 1000))
+}
+
+// Each of these returns the line to print, without its line break.
+
+public func checkLine(version: String, accessibility: Bool) throws -> String {
+    struct Result: Encodable { let version: String, accessibility: Bool }
+    return try json(
+        Answer(action: "check", result: Result(version: version, accessibility: accessibility)))
+}
+
+/// `locked` is always null in v1: no reliable signal is known.
+public func statusLine(running: Bool, protectedDialog: Bool?) throws -> String {
+    struct Result: Encodable { let running: Bool, locked: Known, protectedDialog: Known }
+    return try json(
+        Answer(
+            action: "status",
+            result: Result(
+                running: running, locked: Known(value: nil),
+                protectedDialog: Known(value: protectedDialog))))
+}
+
+/// `rows` are the chat list from its top, without KakaoTalk's room-kind labels. A title that
+/// `open` would not take as an argument is left out, and the list is then not complete.
+public func chatsLine(rows: [RowRead], reachedEnd: Bool, fetchedAt: Date) throws -> String {
+    struct Row: Encodable { let index: Int, title: String }
+    struct Result: Encodable { let fetchedAt: String, complete: Bool, rows: [Row] }
+    var complete = reachedEnd
+    var listed: [Row] = []
+    for (index, row) in rows.enumerated() where row != .untitled {
+        if let title = row.title, isTitle(title), listed.count < 200 {
+            listed.append(Row(index: index, title: title))
+        } else {
+            complete = false
+        }
+    }
+    return try json(
+        Answer(
+            action: "chats",
+            result: Result(fetchedAt: timestamp(fetchedAt), complete: complete, rows: listed)))
+}
+
+public func openLine(windowID: String) throws -> String {
+    struct Result: Encodable { let windowId: String }
+    return try json(Answer(action: "open", result: Result(windowId: windowID)))
+}
+
+public func closeLine(windowID: String, scanID: UInt64, closed: Bool) throws -> String {
+    struct Result: Encodable { let windowId: String, scanId: UInt64, closed: Bool }
+    return try json(
+        Answer(action: "close", result: Result(windowId: windowID, scanId: scanID, closed: closed)))
+}
+
+// MARK: - dump
+
+public struct Frame: Codable, Equatable {
+    public let x: Double, y: Double, w: Double, h: Double
+
+    /// nil when the frame counts as not known: no width, no height or not a number.
+    public init?(x: Double, y: Double, w: Double, h: Double) {
+        guard [x, y, w, h].allSatisfy(\.isFinite), w > 0, h > 0 else { return nil }
+        (self.x, self.y, self.w, self.h) = (x, y, w, h)
+    }
+}
+
+/// One element as KakaoTalk exposes it. A field that is not known is left out of the JSON,
+/// except the role, which is then empty.
+public struct Item: Codable, Equatable {
+    public var role: String
+    public var frame: Frame?
+    public var value: String?
+    public var title: String?
+    public var description: String?
+    public var help: String?
+
+    public init(
+        role: String?, frame: Frame?, value: String? = nil, title: String? = nil,
+        description: String? = nil, help: String? = nil
+    ) {
+        self.role = role ?? ""
+        self.frame = frame
+        self.value = value
+        self.title = title
+        self.description = description
+        self.help = help
+    }
+
+    var hasText: Bool {
+        [value, title, description].contains {
+            $0?.unicodeScalars.contains { !$0.properties.isWhitespace } ?? false
+        }
+    }
+}
+
+public struct Node {
+    public var item: Item
+    public var children: [Node]
+
+    public init(_ item: Item, children: [Node] = []) {
+        self.item = item
+        self.children = children
+    }
+
+    /// The element and everything in it in reading order, without the containers.
+    var items: [Item] {
+        (["AXRow", "AXCell"].contains(item.role) ? [] : [item]) + children.flatMap(\.items)
+    }
+}
+
+public struct Row: Codable, Equatable {
+    public var index: Int
+    public var frame: Frame?
+    public var items: [Item]
+
+    public init(index: Int, frame: Frame?, contents: [Node]) {
+        self.index = index
+        self.frame = frame
+        items = contents.flatMap(\.items)
+    }
+}
+
+/// Whether KakaoTalk had drawn the rows. Every row and item needs a frame, every item a
+/// role, and every row contents, except a last one that fills the message area. A row in
+/// view also needs a text, and none of its text areas may be blank: a row that is not drawn
+/// yet can already show its sender and time.
+func isReady(_ rows: [Row], transcript: Frame) -> Bool {
+    !rows.isEmpty
+        && rows.enumerated().allSatisfy { at, row in
+            guard let frame = row.frame else { return false }
+            if row.items.isEmpty { return at == rows.count - 1 && frame == transcript }
+            guard row.items.allSatisfy({ !$0.role.isEmpty && $0.frame != nil }) else { return false }
+            return !inViewport(
+                rowY: frame.y, rowH: frame.h, viewportY: transcript.y, viewportH: transcript.h)
+                || row.items.contains(where: \.hasText)
+                    && row.items.allSatisfy { $0.role != "AXTextArea" || $0.hasText }
+        }
+}
+
+/// The dump and the line around it. `disturbed`: an element disappeared or could not be read
+/// during the capture. A dump over 1 MiB is refused and never cut.
+public func readLine(
+    title: String, windowID: String, scanID: UInt64, fetchedAt: Date, transcript: Frame,
+    rows: [Row], disturbed: Bool
+) throws -> String {
+    struct Dump: Encodable {
+        let chat: String, windowId: String, scanId: UInt64, fetchedAt: String, ready: Bool
+        let firstMinuteComplete = Known(value: nil)
+        let transcript: Frame, rows: [Row]
+    }
+    struct Result: Encodable { let windowId: String, scanId: UInt64, dump: String }
+    let dump = try json(
+        Dump(
+            chat: title, windowId: windowID, scanId: scanID, fetchedAt: timestamp(fetchedAt),
+            ready: !disturbed && isReady(rows, transcript: transcript), transcript: transcript,
+            rows: rows))
+    guard dump.utf8.count <= 1024 * 1024 else { throw Refusal.dumpTooLarge }
+    return try json(
+        Answer(action: "read", result: Result(windowId: windowID, scanId: scanID, dump: dump)))
+}

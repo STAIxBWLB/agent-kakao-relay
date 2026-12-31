@@ -185,7 +185,7 @@
         "--window=k1.4f2a.7.o"
       ],
       "exit": 1,
-      "stdout": "{\"error\":\"[WINDOW_CHANGED] the window shows another room or KakaoTalk was restarted\"}\n",
+      "stdout": "{\"error\":\"[WINDOW_CHANGED] the token does not fit the title, the window or the KakaoTalk process\"}\n",
       "consumer": "skip-room",
       "note": "A window number can be reused."
     },
@@ -197,7 +197,7 @@
         "--window=k1.4f2a.7.o"
       ],
       "exit": 1,
-      "stdout": "{\"error\":\"[WINDOW_CHANGED] the token belongs to another title\"}\n",
+      "stdout": "{\"error\":\"[WINDOW_CHANGED] the token does not fit the title, the window or the KakaoTalk process\"}\n",
       "consumer": "skip-room",
       "note": "A token of one room with the title of another."
     },

@@ -1,0 +1,241 @@
+// Invented titles and messages only.
+import DriverCore
+import Foundation
+import Testing
+
+@testable import ReaderCore
+
+struct Sample: Decodable {
+    let name: String, args: [String], exit: Int32, stdout: String
+}
+
+func samples() throws -> [Sample] {
+    struct File: Decodable { let cases: [Sample] }
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../Fixtures/reader-v1/cases.json")
+    return try JSONDecoder().decode(File.self, from: Data(contentsOf: file)).cases
+}
+
+func object(_ text: String) throws -> NSDictionary {
+    try #require(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary)
+}
+
+func refusal(_ arguments: [String]) -> Refusal? {
+    do {
+        _ = try Request(arguments)
+        return nil
+    } catch { return error as? Refusal }
+}
+
+let token = "7.0011.o"
+let area = Frame(x: 0, y: 0, w: 400, h: 640)!
+let date = Date(timeIntervalSince1970: 1_768_013_101)
+
+func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
+    let frame = Frame(x: 0, y: y, w: 400, h: 60)
+    return Row(
+        index: index, frame: frame,
+        contents: [
+            Node(Item(role: "AXStaticText", frame: frame, value: "Reed")),
+            Node(Item(role: "AXTextArea", frame: frame, value: text)),
+        ])
+}
+
+@Test func argumentsAreAcceptedOrRefusedAsInTheSamples() throws {
+    for sample in try samples() {
+        let refused = refusal(sample.args)
+        #expect(refused?.exitCode ?? 0 == (sample.exit == 64 ? 64 : 0), "\(sample.name)")
+        if let refused {
+            #expect(try object(refused.line) == object(sample.stdout), "\(sample.name)")
+        }
+    }
+}
+
+@Test func everyRefusalHasASampleAndEverySampleARefusal() throws {
+    let known = Set(try samples().filter { $0.exit != 0 }.map { "\($0.exit) \($0.stdout)" })
+    #expect(known == Set(Refusal.allCases.map { "\($0.exitCode) \($0.line)\n" }))
+}
+
+@Test func argumentLimitsAreExact() throws {
+    let longest = String(repeating: "a", count: 256)
+    #expect(try Request(["open", "--title=" + longest]) == .open(title: longest))
+    #expect(refusal(["open", "--title=a" + longest]) == .invalidTitle)
+    for title in ["", "\u{3000}", "a\nb", "a\u{7f}", "a\u{85}"] {
+        #expect(refusal(["open", "--title=" + title]) == .invalidTitle)
+    }
+    for window in ["", String(repeating: "a", count: 129), "é", "a/b"] {
+        #expect(refusal(["close", "--title=a", "--window=" + window]) == .invalidWindow)
+    }
+    #expect(refusal([]) == .unknownAction)
+    #expect(refusal(["check", "--title=a"]) == .unknownArgument)
+    #expect(refusal(["open", "a"]) == .unknownArgument)
+    // The order is free, and the bytes of a title stay as they came.
+    let mark = "\u{301}=--window=b"
+    guard case .read(let title, let window) = try Request(["read", "--window=w", "--title=" + mark])
+    else { throw Refusal.unknownAction }
+    #expect(Array(title.utf8) == Array(mark.utf8) && window == "w")
+}
+
+@Test func aTokenFitsOnlyTheSameWindowProcessTitleAndOrigin() {
+    let opened = WindowIdentity(
+        number: 7, process: 42, processStarted: 1_000, title: "Caf\u{e9}", windowTitle: "Reed",
+        openedByHelper: true)
+    #expect(isWindow(opened.token))
+    #expect(!opened.token.contains("Reed"))
+    var same = opened
+    same.title = "Cafe\u{301}"
+    #expect(same.token == opened.token)
+    let changes: [(inout WindowIdentity) -> Void] = [
+        { $0.number = 8 }, { $0.process = 43 }, { $0.processStarted = 1_001 },
+        { $0.title = "Garden" }, { $0.windowTitle = "Reed 2" }, { $0.openedByHelper = false },
+    ]
+    for change in changes {
+        var other = opened
+        change(&other)
+        #expect(other.token != opened.token)
+        // Nor does a token whose ends were swapped with those of the other.
+        let digest = opened.token.split(separator: ".")[1]
+        #expect(other.token != "\(other.number).\(digest).\(other.openedByHelper ? "o" : "a")")
+    }
+    #expect(WindowIdentity.parts(of: opened.token)! == (7, true))
+    #expect(WindowIdentity.parts(of: "7.00.a")! == (7, false))
+    for foreign in ["", "7", "x.00.o", "7.00.b", "7.00.o.o", "k1.4f2a.7.o"] {
+        #expect(WindowIdentity.parts(of: foreign) == nil)
+    }
+}
+
+@Test func scanNumbersRiseWithinTheirRange() {
+    let first = nextScanID()
+    usleep(10)
+    let second = nextScanID()
+    #expect(first > 0 && second > first && second < 1 << 53)
+}
+
+@Test func shortAnswersAreThoseOfTheSamples() throws {
+    let all = try samples()
+    func expect(_ name: String, _ line: String) throws {
+        let sample = try #require(all.first { $0.name == name })
+        #expect(try object(line) == object(sample.stdout), "\(name)")
+        #expect(!line.contains("\n"))
+    }
+    try expect("check", checkLine(version: "1.0.0", accessibility: true))
+    try expect("missing-permission", checkLine(version: "1.0.0", accessibility: false))
+    try expect("status", statusLine(running: true, protectedDialog: nil))
+    try expect("not-running", statusLine(running: false, protectedDialog: nil))
+    try expect("open", openLine(windowID: "k1.4f2a.7.o"))
+    try expect("close", closeLine(windowID: "k1.4f2a.7.o", scanID: 1002, closed: true))
+    try expect("close-user-window", closeLine(windowID: "k1.4f2a.7.a", scanID: 1003, closed: false))
+    #expect(try statusLine(running: true, protectedDialog: true).contains("\"protected_dialog\":true"))
+}
+
+@Test func chatsListsOnlyWhatOpenTakes() throws {
+    func result(_ rows: [RowRead], reachedEnd: Bool = true) throws -> (Bool, [Int]) {
+        let line = try chatsLine(rows: rows, reachedEnd: reachedEnd, fetchedAt: date)
+        #expect(line.utf8.count < 256 * 1024)
+        let result = try #require(object(line)["result"] as? NSDictionary)
+        let listed = try #require(result["rows"] as? [NSDictionary])
+        return (result["complete"] as! Bool, listed.map { $0["index"] as! Int })
+    }
+    #expect(try result([.title("Reed"), .untitled, .title("Reed")]) == (true, [0, 2]))
+    #expect(try result([.title("Reed")], reachedEnd: false) == (false, [0]))
+    #expect(try result([.unreadable, .title("Reed")]) == (false, [1]))
+    #expect(try result([.title("a\nb"), .title("Reed")]) == (false, [1]))
+    let worst = RowRead.title(String(repeating: "\"", count: 256))
+    #expect(try result(Array(repeating: worst, count: 200)) == (true, Array(0..<200)))
+    #expect(try result(Array(repeating: worst, count: 201)) == (false, Array(0..<200)))
+}
+
+/// Builds each sample dump again from its rows. Where the sample shows a consumer that must
+/// not trust `ready`, this helper has to say false.
+@Test func dumpsAreThoseOfTheSamples() throws {
+    struct Capture: Decodable { let fetchedAt: String, scanId: UInt64, transcript: Frame, rows: [Row] }
+    let untrue: Set = ["ready-without-frame", "ready-without-items", "no-rows", "blank-message"]
+    // These answers break the agreement on purpose.
+    let broken = ["changed-", "unknown-field-"]
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    var built = 0
+    for sample in try samples() where sample.exit == 0 {
+        guard case .read(let title, let window) = try Request(sample.args),
+            !broken.contains(where: sample.name.hasPrefix)
+        else { continue }
+        let answer = try object(sample.stdout).mutableCopy() as! NSMutableDictionary
+        let result = (answer["result"] as! NSDictionary).mutableCopy() as! NSMutableDictionary
+        let text = result["dump"] as! String
+        let capture = try decoder.decode(Capture.self, from: Data(text.utf8))
+        let line = try readLine(
+            title: title, windowID: window, scanID: capture.scanId,
+            fetchedAt: #require(formatter.date(from: capture.fetchedAt)),
+            transcript: capture.transcript, rows: capture.rows, disturbed: false)
+        let made = try object(line).mutableCopy() as! NSMutableDictionary
+        let madeResult = (made["result"] as! NSDictionary).mutableCopy() as! NSMutableDictionary
+        let dump = try object(text).mutableCopy() as! NSMutableDictionary
+        if untrue.contains(sample.name) { dump["ready"] = false }
+        #expect(try object(madeResult["dump"] as! String) == dump, "\(sample.name)")
+        // The rest of the line, without the dump, whose order of fields is free.
+        for pair in [(made, madeResult), (answer, result)] {
+            pair.1["dump"] = nil
+            pair.0["result"] = pair.1
+        }
+        #expect(made == answer, "\(sample.name)")
+        built += 1
+    }
+    #expect(built > untrue.count)
+}
+
+@Test func readyNeedsDrawnRows() {
+    let last = Row(index: 9, frame: area, contents: [])
+    #expect(isReady([message(1, "Seeds"), message(2, "Soil", y: 60), last], transcript: area))
+    #expect(!isReady([message(1, " \n"), last], transcript: area))
+    #expect(!isReady([message(1, nil), last], transcript: area))
+    // Out of view a blank text says nothing, but a missing frame or role still does.
+    #expect(isReady([message(1, nil, y: -60), last], transcript: area))
+    var gone = message(1, "Seeds", y: -60)
+    gone.items[0].role = ""
+    #expect(!isReady([gone, last], transcript: area))
+    gone = message(1, "Seeds", y: -60)
+    gone.items[0].frame = nil
+    #expect(!isReady([gone, last], transcript: area))
+    #expect(!isReady([last, message(10, "Seeds")], transcript: area))
+    #expect(!isReady([], transcript: area))
+    // A photo has no text area. Its labels are enough.
+    let photo = Row(index: 1, frame: area, contents: [Node(Item(role: "AXImage", frame: area, description: "Photo"))])
+    #expect(isReady([photo], transcript: area))
+    #expect(Frame(x: 0, y: 0, w: 0, h: 5) == nil)
+    #expect(Frame(x: .nan, y: 0, w: 5, h: 5) == nil)
+}
+
+@Test func containersAreLeftOutAndTheirContentsKept() {
+    let leaf = Node(Item(role: "AXStaticText", frame: area, value: "Reed"))
+    let group = Node(Item(role: "AXGroup", frame: area), children: [leaf])
+    let cell = Node(Item(role: "AXCell", frame: area), children: [leaf, group])
+    let row = Row(index: 0, frame: area, contents: [Node(Item(role: "AXRow", frame: area), children: [cell]), leaf])
+    #expect(row.items.map(\.role) == ["AXStaticText", "AXGroup", "AXStaticText", "AXStaticText"])
+}
+
+@Test func aReadOverTheLimitIsRefusedAndTheLargestOneFitsItsLine() throws {
+    func line(_ count: Int, disturbed: Bool = false) throws -> String {
+        try readLine(
+            title: "Reed", windowID: token, scanID: 1, fetchedAt: date, transcript: area,
+            rows: [message(1, String(repeating: "\"", count: count))], disturbed: disturbed)
+    }
+    func size(_ line: String) throws -> Int {
+        ((try object(line)["result"] as! NSDictionary)["dump"] as! String).utf8.count
+    }
+    let limit = 1024 * 1024
+    // Every quote takes two bytes in the dump and four in the line.
+    let count = (limit - (try size(line(0)))) / 2
+    let largest = try line(count)
+    #expect(try size(largest) > limit - 2)
+    #expect(largest.utf8.count <= 2 * limit + 4096)
+    #expect(throws: Refusal.dumpTooLarge) { try line(count + 1) }
+    #expect(try line(1).contains("\\\"ready\\\":true"))
+    #expect(try line(1, disturbed: true).contains("\\\"ready\\\":false"))
+}
+
+@Test func timesAreNeverRoundedUp() {
+    #expect(timestamp(date) == "2026-01-10T02:45:01.000Z")
+    #expect(timestamp(date.addingTimeInterval(0.9999)) == "2026-01-10T02:45:01.999Z")
+}
