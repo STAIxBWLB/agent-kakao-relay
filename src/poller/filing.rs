@@ -11,6 +11,7 @@ use std::path::Path;
 pub(crate) struct FilingRow {
     pub envelope: kakao::Envelope,
     pub(crate) previous: Option<PreviousPipe>,
+    pub(crate) first_occurrence: bool,
     legacy: String,
     // A dated occurrence of this same message can disambiguate a legacy hit.
     legacy_hit: bool,
@@ -66,6 +67,8 @@ struct Capture {
 struct CapturedMessage {
     id: String,
     sent_at: String,
+    #[serde(default)]
+    sent_at_estimated: Option<bool>,
     sender: String,
     text: String,
 }
@@ -116,16 +119,122 @@ pub(super) fn published_estimates(
             }
         }
     }
-    let prefixes: HashSet<_> = wanted.keys().map(|id| kakao::id_prefix(id)).collect();
-    if wanted.is_empty() {
+    if !wanted.is_empty() {
+        visit_captures(root, slug, wanted.keys().copied(), |msg| {
+            if let Some(rows) = wanted.get(msg.id.as_str()) {
+                for row in rows {
+                    let id = &row.envelope.message.id;
+                    if *id == msg.id
+                        || row
+                            .previous
+                            .as_ref()
+                            .is_some_and(|old| old.matches_stored(&msg.id, &msg.sender, &msg.text))
+                    {
+                        found.insert(
+                            id.clone(),
+                            Published {
+                                id: msg.id.clone(),
+                                sent_at: msg.sent_at.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            found.len() == requested
+        })?;
+    }
+    Ok(found)
+}
+
+/// Time records and their original envelopes are the durable evidence.
+/// A lost ring save can be replayed without another import. A supplement
+/// is issued only for a unique occurrence, so it can never cover #2.
+pub(super) fn published_times(
+    root: &Path,
+    slug: &str,
+    plan: &[FilingRow],
+) -> io::Result<HashMap<String, Published>> {
+    let mut found = HashMap::new();
+    let room = root.join("messages").join(slug);
+    if root.join("messages").is_symlink() || room.is_symlink() {
+        return Err(io::Error::other("unexpected link to message history"));
+    }
+    let times = match crate::import_export::Times::read(&room) {
+        // As in at_path, a non-directory parent cannot contain a time
+        // record. Let the writer diagnose the blocked destination.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(found),
+        result => result?,
+    };
+    if times.by_id.is_empty() {
         return Ok(found);
     }
+    let mut dated = HashMap::new();
+    for row in plan {
+        let msg = &row.envelope.message;
+        if row.first_occurrence
+            && !msg.sent_at_estimated
+            && !row.anchored
+            && msg.attachments.is_empty()
+        {
+            if let Some(sent) = crate::state::parse_rfc3339(&msg.sent_at) {
+                dated
+                    .entry(sent.as_second().div_euclid(60))
+                    .or_insert_with(Vec::new)
+                    .push(row);
+            }
+        }
+    }
+    let wanted: HashMap<_, _> = times
+        .by_id
+        .iter()
+        .filter_map(|(id, sent)| {
+            dated
+                .get(&sent.as_second().div_euclid(60))
+                .map(|rows| (id.as_str(), rows))
+        })
+        .collect();
+    if !wanted.is_empty() {
+        visit_captures(root, slug, wanted.keys().copied(), |saved| {
+            if saved.sent_at_estimated == Some(false) {
+                return false;
+            }
+            if let Some(&rows) = wanted.get(saved.id.as_str()) {
+                let sender = kakao::normalize_hash_input(&saved.sender);
+                let text = kakao::normalize_hash_input(&saved.text);
+                for row in rows {
+                    let msg = &row.envelope.message;
+                    if kakao::normalize_hash_input(&msg.sender) == sender
+                        && kakao::normalize_hash_input(&msg.text) == text
+                    {
+                        found.insert(
+                            msg.id.clone(),
+                            Published {
+                                id: saved.id.clone(),
+                                sent_at: msg.sent_at.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            found.len() == wanted.len()
+        })?;
+    }
+    Ok(found)
+}
+
+fn visit_captures<'a>(
+    root: &Path,
+    slug: &str,
+    ids: impl Iterator<Item = &'a str>,
+    mut done: impl FnMut(CapturedMessage) -> bool,
+) -> io::Result<()> {
+    let prefixes: HashSet<_> = ids.map(kakao::id_prefix).collect();
     let room = root.join("messages").join(slug);
     if room.is_symlink() || root.join("messages").is_symlink() {
         return Err(io::Error::other("unexpected link to message history"));
     }
     let days = match fs::read_dir(room) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
     for day in days {
@@ -150,50 +259,27 @@ pub(super) fn published_estimates(
             if !prefixes.contains(short) {
                 continue;
             }
-            let msg = capture(&file.path())?;
-            let Some(rows) = wanted.get(msg.id.as_str()) else {
-                continue;
-            };
-            for row in rows {
-                let id = &row.envelope.message.id;
-                if *id == msg.id
-                    || row
-                        .previous
-                        .as_ref()
-                        .is_some_and(|old| old.matches_stored(&msg.id, &msg.sender, &msg.text))
-                {
-                    found.insert(
-                        id.clone(),
-                        Published {
-                            id: msg.id.clone(),
-                            sent_at: msg.sent_at.clone(),
-                        },
-                    );
-                }
-            }
-            if found.len() == requested {
-                return Ok(found);
+            if done(capture(&file.path())?) {
+                return Ok(());
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 impl FilingRow {
     pub(super) fn published_at(
         &mut self,
         root: &Path,
-        estimates: &io::Result<HashMap<String, Published>>,
+        history: &io::Result<HashMap<String, Published>>,
     ) -> io::Result<Option<String>> {
         let msg = &self.envelope.message;
-        if msg.sent_at_estimated {
-            let found = estimates
-                .as_ref()
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            if let Some(saved) = found.get(&msg.id) {
-                self.envelope.message.id.clone_from(&saved.id);
-                return Ok(Some(saved.sent_at.clone()));
-            }
+        let found = history
+            .as_ref()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        if let Some(saved) = found.get(&msg.id) {
+            self.envelope.message.id.clone_from(&saved.id);
+            return Ok(Some(saved.sent_at.clone()));
         }
         match self.at_path(root, &msg.id)? {
             Some(saved) if saved.id == msg.id => Ok(Some(saved.sent_at)),
@@ -385,6 +471,7 @@ pub(crate) fn filing_plan(
         msg.id = format!("sha256:{identity}");
         rows.push(FilingRow {
             envelope,
+            first_occurrence: *n == 1,
             previous,
             key,
             legacy_hit: !known_twin_before && store.seen(room, &legacy),

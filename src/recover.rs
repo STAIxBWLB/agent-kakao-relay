@@ -5,6 +5,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -19,6 +20,7 @@ pub struct Report {
     pub photos: usize,
     pub notices: usize,
     pub ambiguous: usize,
+    pub resaves: usize,
     pub missing: usize,
     pub written: usize,
     pub first: Option<String>,
@@ -41,29 +43,51 @@ struct Stored {
 }
 
 #[derive(Deserialize)]
-struct Record {
-    id: String,
+pub(crate) struct Record {
+    pub(crate) id: String,
+    #[serde(default = "legacy_estimate")]
+    pub(crate) sent_at_estimated: bool,
+    #[serde(default)]
+    text_truncated: bool,
+    #[serde(default)]
+    attachments: Vec<serde::de::IgnoredAny>,
+    #[serde(skip)]
+    pub(crate) digest: [u8; 32],
+    #[serde(skip)]
+    pub(crate) supplemented: bool,
     sender: String,
     text: String,
     #[serde(deserialize_with = "state::deserialize_rfc3339")]
-    sent_at: Timestamp,
+    pub(crate) sent_at: Timestamp,
     #[serde(deserialize_with = "state::deserialize_rfc3339")]
     captured_at: Timestamp,
     #[serde(default)]
     engine: String,
 }
 
-fn load_json<T: serde::de::DeserializeOwned>(path: &Path, source: &str) -> Result<T, String> {
+fn legacy_estimate() -> bool {
+    true
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    source: &str,
+) -> Result<(T, Vec<u8>), String> {
     let bytes = fs::read(path).map_err(|e| {
         format!("Cannot read {source} ({e}). Check the location and read permissions.")
     })?;
     // Serde's free-form error can quote a private value.
-    serde_json::from_slice(&bytes).map_err(|e| {
+    let value = serde_json::from_slice(&bytes).map_err(|e| {
         format!(
             "Invalid {source} ({:?} at line {}, column {}). Check the JSON structure and restore a valid input.",
             e.classify(), e.line(), e.column()
         )
-    })
+    })?;
+    Ok((value, bytes))
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path, source: &str) -> Result<T, String> {
+    read_json(path, source).map(|(value, _)| value)
 }
 
 fn entries(path: &Path, source: &str) -> Result<Vec<fs::DirEntry>, String> {
@@ -74,7 +98,7 @@ fn entries(path: &Path, source: &str) -> Result<Vec<fs::DirEntry>, String> {
     Ok(files)
 }
 
-fn history(root: &Path) -> Result<Vec<Record>, String> {
+pub(crate) fn history(root: &Path) -> Result<Vec<Record>, String> {
     let mut records = Vec::new();
     if !root.try_exists().map_err(|e| {
         format!("Cannot check message history ({e}). Check bus access and available space.")
@@ -107,7 +131,9 @@ fn history(root: &Path) -> Result<Vec<Record>, String> {
                     "Non-file envelope. Check the bus history for symlinks or directories.".into(),
                 );
             }
-            let mut r = load_json::<Stored>(&item.path(), "bus envelope")?.message;
+            let (stored, bytes) = read_json::<Stored>(&item.path(), "bus envelope")?;
+            let mut r = stored.message;
+            r.digest = Sha256::digest(&bytes).into();
             r.sender = normalize_hash_input(&r.sender);
             r.text = normalize_hash_input(&r.text);
             records.push(r);
@@ -117,29 +143,56 @@ fn history(root: &Path) -> Result<Vec<Record>, String> {
     Ok(records)
 }
 
-struct Row {
-    envelope: Envelope,
+pub(crate) struct Row {
+    pub(crate) envelope: Envelope,
     previous: Option<poller::filing::PreviousPipe>,
     sent: Timestamp,
     sender: String,
     text: String,
     preview: bool,
+    first: bool,
     photo: bool,
-    candidate: bool,
-    matched: bool,
+    pub(crate) candidate: bool,
+    pub(crate) matched: Option<usize>,
+}
+
+fn same_minute(a: Timestamp, b: Timestamp) -> bool {
+    a.as_second().div_euclid(60) == b.as_second().div_euclid(60)
 }
 
 impl Row {
+    pub(crate) fn new(
+        row: poller::filing::FilingRow,
+        sent: Timestamp,
+        preview: bool,
+        photo: bool,
+        candidate: bool,
+    ) -> Self {
+        let msg = &row.envelope.message;
+        Self {
+            previous: row.previous,
+            first: row.first_occurrence,
+            sender: normalize_hash_input(&msg.sender),
+            text: normalize_hash_input(&msg.text),
+            sent,
+            preview,
+            photo,
+            candidate,
+            matched: None,
+            envelope: row.envelope,
+        }
+    }
+
     fn expanded_prefix(&self) -> Option<&str> {
         poller::filing::expanded_prefix(&self.text, self.preview)
     }
 
     fn same_identity(&self, old: &Record) -> bool {
         self.envelope.message.id == old.id
+            || (old.supplemented && self.first && self.fits(old, 0))
             || self.previous.as_ref().is_some_and(|prior| {
                 prior.matches_stored(&old.id, &old.sender, &old.text)
-                    && self.sent.as_second().div_euclid(60)
-                        == old.sent_at.as_second().div_euclid(60)
+                    && same_minute(self.sent, old.sent_at)
             })
     }
 
@@ -152,11 +205,7 @@ impl Row {
     fn fits(&self, old: &Record, pass: usize) -> bool {
         let sender = self.sender == old.sender;
         let eligible = match pass {
-            0 => {
-                sender
-                    && self.sent.as_second().div_euclid(60)
-                        == old.sent_at.as_second().div_euclid(60)
-            }
+            0 => sender && same_minute(self.sent, old.sent_at),
             1 => sender && old.captured_at >= self.sent,
             _ => old.captured_at >= self.sent,
         };
@@ -167,46 +216,173 @@ impl Row {
                     .expanded_prefix()
                     .is_some_and(|prefix| old.text.starts_with(prefix)))
     }
+
+    fn could_match(&self, old: &Record) -> bool {
+        self.fits(old, 0) || (old.sent_at_estimated && self.fits(old, 1))
+    }
+
+    fn uncertain_label(&self, old: &Record) -> bool {
+        let minute = same_minute(self.sent, old.sent_at);
+        self.sender == old.sender
+            && (minute || old.sent_at_estimated && old.captured_at >= self.sent)
+            && ((!old.attachments.is_empty() && minute)
+                || preview_prefix(&old.text).is_some_and(|p| self.text.starts_with(p))
+                || (old.text_truncated && self.text.starts_with(&old.text))
+                || preview_prefix(&self.text).is_some_and(|p| old.text.starts_with(p)))
+    }
 }
 
-fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Recovery,
+    Import,
+}
+
+fn preview_prefix(text: &str) -> Option<&str> {
+    text.strip_suffix(native::PREVIEW_ELLIPSIS)
+        .or_else(|| text.strip_suffix("..."))
+        .map(str::trim_end)
+        .filter(|prefix| !prefix.is_empty())
+}
+
+pub(crate) fn match_messages(
+    rows: &mut [Row],
+    history: &[Record],
+    report: &mut Report,
+    mode: Mode,
+) {
     let mut used = vec![false; history.len()];
-    // Reserve exact ids before allocating identical occurrences. The
+    // Full exports can contain years of messages. Narrow the same passes
+    // by content, except where recovery can also accept a prefix.
+    let mut by_text = HashMap::<&str, Vec<usize>>::new();
+    let mut uncertain = Vec::new();
+    let mut ids = HashMap::new();
+    if mode == Mode::Import {
+        for (i, old) in history.iter().enumerate() {
+            by_text.entry(&old.text).or_default().push(i);
+            *ids.entry(old.id.as_str()).or_insert(0usize) += 1;
+            if old.text_truncated
+                || preview_prefix(&old.text).is_some()
+                || !old.attachments.is_empty()
+            {
+                uncertain.push(i);
+            }
+        }
+    }
+    let all: Vec<_> = (0..history.len()).collect();
+    let candidates = |row: &Row| -> &[usize] {
+        if mode == Mode::Recovery {
+            &all
+        } else {
+            by_text.get(row.text.as_str()).map_or(&[], Vec::as_slice)
+        }
+    };
+    // Reserve exact IDs before allocating identical occurrences. The
     // second of two equal rows can be the only one already on the bus.
     for row in rows.iter_mut() {
-        if let Some(i) = history
+        if let Some(&i) = candidates(row)
             .iter()
-            .enumerate()
-            .position(|(i, old)| !used[i] && row.same_identity(old))
+            .find(|&&i| !used[i] && row.same_identity(&history[i]))
         {
             used[i] = true;
-            row.matched = true;
+            row.matched = Some(i);
             report.matched[0] += 1;
         }
     }
-    for (pass, matched) in report.matched[..3].iter_mut().enumerate() {
-        for row in rows.iter_mut().filter(|r| !r.matched) {
-            if let Some(i) = history
-                .iter()
-                .enumerate()
-                .position(|(i, old)| !used[i] && row.fits(old, pass))
+    if mode == Mode::Import {
+        // Veto weak or many-to-one evidence before the ordinary allocation
+        // passes. Include records outside the range in competing claims.
+        let mut claims = vec![0usize; history.len()];
+        for row in rows.iter() {
+            for &i in candidates(row) {
+                if row.could_match(&history[i]) {
+                    claims[i] += 1;
+                }
+            }
+        }
+        let mut resaves = HashSet::new();
+        for row in rows.iter_mut().filter(|r| r.candidate) {
+            let mut count = 0;
+            // A time row links by full ID only. Two files with a shared
+            // legacy ID cannot be disambiguated by their different text.
+            let mut ambiguous =
+                row.matched.is_none() && ids.contains_key(row.envelope.message.id.as_str());
+            for &i in candidates(row) {
+                let old = &history[i];
+                if used[i] && row.matched != Some(i) {
+                    continue;
+                }
+                if row.could_match(old) {
+                    count += 1;
+                    ambiguous |= (!used[i] && claims[i] != 1)
+                        || (old.sent_at_estimated && (!row.first || ids[old.id.as_str()] > 1))
+                        || old.text_truncated
+                        || !old.attachments.is_empty();
+                    if row.matched.is_some()
+                        && !used[i]
+                        && claims[i] == 1
+                        && (old.sent_at_estimated || row.same_identity(old))
+                    {
+                        resaves.insert(i);
+                    }
+                } else if row.text == old.text
+                    && (old.sender == kakao::UNKNOWN_AUTHOR
+                        || row.sender == kakao::SELF_AUTHOR
+                        || old.sender == kakao::SELF_AUTHOR)
+                    && (same_minute(row.sent, old.sent_at)
+                        || old.sent_at_estimated && old.captured_at >= row.sent)
+                {
+                    ambiguous = true;
+                }
+            }
+            let labels = if preview_prefix(&row.text).is_some() {
+                &all
+            } else {
+                &uncertain
+            };
+            if count > 1
+                || ambiguous
+                || (row.matched.is_none()
+                    && labels.iter().any(|&i| row.uncertain_label(&history[i])))
             {
+                report.ambiguous += 1;
+                row.candidate = false;
+            }
+        }
+        report.resaves = resaves.len();
+    }
+    // Only recovery may fall back to a different sender, a different
+    // observed date, or a sender-minute with no text evidence.
+    let passes = if mode == Mode::Import { 2 } else { 3 };
+    for (pass, matched) in report.matched[..passes].iter_mut().enumerate() {
+        for row in rows
+            .iter_mut()
+            .filter(|r| r.matched.is_none() && (mode == Mode::Recovery || r.candidate))
+        {
+            if let Some(&i) = candidates(row).iter().find(|&&i| {
+                !used[i]
+                    && (pass == 0 || mode == Mode::Recovery || history[i].sent_at_estimated)
+                    && row.fits(&history[i], pass)
+            }) {
                 used[i] = true;
-                row.matched = true;
+                row.matched = Some(i);
                 *matched += 1;
             }
         }
     }
+    if mode == Mode::Import {
+        return;
+    }
 
     // A consumed expansion cannot establish that a second preview is missing.
     let mut groups = HashMap::new();
-    for row in rows.iter_mut().filter(|r| !r.matched && !r.photo) {
+    for row in rows.iter_mut().filter(|r| r.matched.is_none() && !r.photo) {
         if row.expanded_prefix().is_some()
             && history
                 .iter()
                 .any(|old| row.fits(old, 0) || row.fits(old, 2))
         {
-            row.matched = true;
+            row.candidate = false;
             report.ambiguous += 1;
             continue;
         }
@@ -236,14 +412,14 @@ fn match_messages(rows: &mut [Row], history: &[Record], report: &mut Report) {
             report.matched[3] += group.len();
         }
         for row in group {
-            row.matched = true;
+            row.candidate = false;
         }
     }
 }
 
 // Stage on the bus volume. A hard link publishes the complete envelope
 // atomically and fails if another writer has already claimed its path.
-fn publish(bus: &Path, envelope: &Envelope) -> Result<bool, String> {
+pub(crate) fn publish(bus: &Path, envelope: &Envelope) -> Result<bool, String> {
     let target = poller::envelope_path(bus, envelope);
     let parent = target.parent().unwrap();
     if parent.is_symlink() {
@@ -295,7 +471,11 @@ fn plan_room_at(
     let Some(mark) = mark else {
         return Ok((report, vec![]));
     };
-    let records = history(&bus.join("messages").join(slug))?;
+    let room = bus.join("messages").join(slug);
+    let mut records = history(&room)?;
+    crate::import_export::Times::read(&room)
+        .map_err(|_| "Cannot read time records. Check times.jsonl before retrying.")?
+        .supplement(&mut records);
     let Some(first) = records.iter().find(|r| kakao::is_native_engine(&r.engine)) else {
         return Ok((report, vec![]));
     };
@@ -324,21 +504,20 @@ fn plan_room_at(
             && sent.as_second().div_euclid(60) >= first_minute
             && sent < *mark;
         report.candidates += usize::from(candidate);
-        rows.push(Row {
-            previous: row.previous,
-            sender: normalize_hash_input(&msg.sender),
-            text: normalize_hash_input(&msg.text),
+        rows.push(Row::new(
+            row,
             sent,
-            preview: raw.long_preview_row.is_some(),
-            photo: raw.is_photo_only(),
+            raw.long_preview_row.is_some(),
+            raw.is_photo_only(),
             candidate,
-            matched: false,
-            envelope: row.envelope,
-        });
+        ));
     }
-    match_messages(&mut rows, &records, &mut report);
+    match_messages(&mut rows, &records, &mut report, Mode::Recovery);
     let mut missing = Vec::new();
-    for row in rows.into_iter().filter(|row| row.candidate && !row.matched) {
+    for row in rows
+        .into_iter()
+        .filter(|row| row.candidate && row.matched.is_none())
+    {
         let msg = &row.envelope.message;
         if records.iter().any(|r| r.id == msg.id)
             || poller::envelope_path(bus, &row.envelope)

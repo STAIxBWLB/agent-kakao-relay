@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add the offline import core for missing text messages and estimated times. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The file parser and CLI are still pending.
+
 ## 0.3.0
 
 - The installer and guided setup now say that the tool is unofficial and that using it may get your account restricted. Guided setup adds that it is unclear whether you may keep other people's messages. Neither asks an extra question. Both READMEs quote the clause in KakaoTalk's abnormal use policy about distributing programs.

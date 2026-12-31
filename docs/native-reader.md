@@ -9,7 +9,7 @@ How the relay turns a KakaoTalk window into messages. This page holds the contra
 | `agent-kakao-driver` (Swift, `helpers/agent-kakao-driver/`) | Operates KakaoTalk through macOS Accessibility and prints what it sees as JSON. It does not decide who wrote a message. |
 | `src/native.rs` (Rust) | Holds all rules that find sender, side, time, text and attachments. |
 
-The split keeps the rules testable without KakaoTalk: each rule has invented dumps in `fixtures/native/`. New native messages use `agent-kakao-driver` in the `engine` field. Offline recovery uses the earliest capture from either `maru-kakao-driver` or `agent-kakao-driver`. The engine is excluded from message IDs. To see the result for one invented dump, run:
+The split keeps the rules testable without KakaoTalk: each rule has invented dumps in `fixtures/native/`. New native messages use `agent-kakao-driver` in the `engine` field. Offline recovery uses the earliest capture from `maru-kakao-driver`, `agent-kakao-driver` or `kakao-export`. The engine is excluded from message IDs. To see the result for one invented dump, run:
 
 ```bash
 cargo run --example native_extract -- fixtures/native/korean-times.json
@@ -145,6 +145,8 @@ If sender or text contains `|`, start the input with the single byte `0xff`. For
 Collection and offline recovery also check the older pipe-separated ID. Since that ID can represent either message, the stored sender and text must agree after normalization. A marked preview can match the beginning of its saved expansion. Existing files keep their bytes and IDs, including the IDs used to link attachments.
 
 The relay writes the message file before it saves the room's recent IDs. If that save fails or the local state becomes unreadable, a later read can reconstruct the recent IDs from published messages. For a dated message the relay checks its destination. For an estimate the same ID may appear under an earlier date, so it searches the room's date folders. The short hash in the filename narrows the search. Only a matching full ID restores the entry, using the original timestamp without counting a new message.
+
+Offline imports use this same numbering. A [time correction](../README.md#offline-imports-and-time-corrections) identifies the original estimate by full ID. Collection checks its sender and text against the dated occurrence in the corrected minute. Only a unique occurrence can receive a correction, so the next identical message in that minute retains its own ID. The original file and the correction together let a later read recover the dated ID after a failed save of the recent IDs.
 
 A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
 
