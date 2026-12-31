@@ -1,5 +1,5 @@
-//! Checks that the samples for docs/reader-protocol.md keep to that document. No helper
-//! speaks this protocol yet, so this tests the agreement and not a program.
+//! Checks that the samples for docs/reader-protocol.md keep to that document, from the side
+//! of a consumer. ReaderCoreTests checks the helper's library against the same samples.
 use serde_json::Value;
 use std::collections::BTreeSet;
 

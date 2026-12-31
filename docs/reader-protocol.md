@@ -2,7 +2,7 @@
 
 This is the agreement between a read-only KakaoTalk helper and a consumer that runs it, such as agent-channels. It answers [issue 79](https://github.com/STAIxBWLB/agent-kakao-relay/issues/79).
 
-**Nothing here is implemented or tried on a real KakaoTalk.** No released program speaks this protocol. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
+**Nothing here was tried on a real KakaoTalk, and no program speaks this protocol yet.** Only the parts that need no KakaoTalk exist, as the library [`ReaderCore`](../helpers/agent-kakao-driver/Sources/ReaderCore/ReaderCore.swift): the arguments, the answer lines, the window token and the dump. [Issue 97](https://github.com/STAIxBWLB/agent-kakao-relay/issues/97) tracks the rest. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
 
 Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `helper_version` at the top is the version in the consumer's pin. `received_at`, at the top or in a case, is when the consumer got a read. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
 
@@ -72,7 +72,7 @@ In `status`, `locked` and `protected_dialog` are `true`, `false` or `null`. `nul
 
 The consumer stops when `running` is `false` or one of the other two is `true`. It goes on after `null`. `open` then checks with KakaoTalk in front, and refuses unless it sees the normal chat window without a dialog.
 
-**chats** lists the exact strings that `open` accepts. `complete` is `false` when the list was longer than 200 rows or a title could not be read. No consumer needs this action yet, so it can be built last.
+**chats** lists the exact strings that `open` accepts. `complete` is `false` when the list was longer than 200 rows or a title could not be read or is one that `open` does not accept; such a row is left out. No consumer needs this action yet, so it can be built last.
 
 ## Room titles
 
