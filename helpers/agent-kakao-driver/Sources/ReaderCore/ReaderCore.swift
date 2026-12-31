@@ -355,3 +355,25 @@ public func readLine(
     return try json(
         Answer(action: "read", result: Result(windowId: windowID, scanId: scanID, dump: dump)))
 }
+
+// MARK: - the chat list
+
+/// The rows among the children of a list, or nil when the role of one is not known. It could be a
+/// row, and a list that lacks one is not the whole list.
+public func rowsAmong<E>(_ children: [E], role: (E) -> String?) -> [E]? {
+    let roles = children.map(role)
+    return roles.contains(nil) ? nil : zip(children, roles).filter { $1 == "AXRow" }.map(\.0)
+}
+
+/// Whether the chat window can be in a search. KakaoTalk has the field only then, also while it
+/// is empty, as a child of the window or one level deeper. Looking further would visit every row.
+public func mayBeSearching<E>(
+    _ window: E, children: (E) -> [E]?, role: (E) -> String?, depth: Int = 0
+) -> Bool {
+    guard let inner = children(window) else { return true }
+    return inner.contains { child in
+        guard let found = role(child) else { return true }
+        return found == "AXTextField"
+            || depth < 1 && mayBeSearching(child, children: children, role: role, depth: depth + 1)
+    }
+}

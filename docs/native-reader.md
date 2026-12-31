@@ -17,7 +17,7 @@ cargo run --example native_extract -- fixtures/native/korean-times.json
 
 ## Driver contract
 
-This is the contract between the relay and its own driver. It has no version. [reader-protocol.md](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/docs/reader-protocol.md) is a separate, versioned agreement for other consumers. It is not implemented.
+This is the contract between the relay and its own driver. It has no version. [reader-protocol.md](https://github.com/STAIxBWLB/agent-kakao-relay/blob/main/docs/reader-protocol.md) is a separate, versioned agreement for other consumers. The source of its helper is in this repository. The helper is not released and has not been tried on a real KakaoTalk.
 
 - Each command prints one JSON object on one line. A failure prints `{"error": "..."}` and exits with a non-zero status.
 - A known failure starts with a tag such as `[AMBIGUOUS]` or `[NOT_FRONTMOST]`. A refusal is final for the room in that cycle. The relay does not send the input again.

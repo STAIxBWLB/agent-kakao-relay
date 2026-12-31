@@ -76,11 +76,13 @@ The consumer stops when `running` is `false` or one of the other two is `true`. 
 
 ## Room titles
 
-`--title` is the title in the chat list. `open` compares it with every row of the whole list, in Unicode NFC and without KakaoTalk's room-kind label. Exactly one row must match.
+`--title` is the title in the chat list. `open` compares it with every row of the whole list, in Unicode NFC and without KakaoTalk's room-kind label. Several spaces in a row count as one, and spaces at the ends do not count. Exactly one row must match.
+
+The list counts only once two passes in a row gave the same rows and titles, because a room that moves during a pass can be missed by it.
 
 - Two or more matches: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.
-- The list could not be read to its end: `[LIST_UNREADABLE]`. This is not evidence that the room is missing.
+- The list could not be read to its end, kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
 
 Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus and exactly that row is selected. If the selection has changed, it answers `[REFUSED]`. Before it returns, the room's window must have the focus, also when it was already open.
 
@@ -100,11 +102,12 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 ## Open, failure and close
 
-- A refused `open` closes the window only if that same call opened it. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
+- A refused `open` closes the window only if that same call opened it. It does so only when exactly one window was added, hidden ones included. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
 - This cannot hold when the helper is killed. The helper's deadline is shorter than the consumer's limit so that this stays rare.
 - A later `open` of the room takes over a window that is still open. It promises the same window, but not the same `window_id`.
 - **A window that was already open is never closed.** The helper cannot tell a window left by a killed call from one the user opened. For both, `close` checks the window, leaves it alone and answers `closed: false`. At most one window per room stays behind.
-- `closed` is `true` only after the window has disappeared.
+- `closed` is `true` only after the window has disappeared, also from the list of hidden windows. If KakaoTalk only hides a window that is closed, `close` answers `[WINDOW_LEFT_OPEN]`. That has not been tried yet.
+- If the Return adds no window and another room's window that was already open gets the focus, `open` takes it for the room's window. It cannot tell the two apart.
 
 ## Read
 

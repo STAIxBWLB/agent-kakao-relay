@@ -62,13 +62,13 @@ func attributes(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject
     else { return nil }
     var found: [String: AnyObject] = [:]
     for (name, value) in zip(names, values) {
-        // A missing attribute comes as an error in a box.
+        // A missing attribute comes as an error in a box, or as a null.
         if let boxed = boxed(value, .axError) {
             var error = AXError.success
             guard AXValueGetValue(boxed, .axError, &error),
                 error == .attributeUnsupported || error == .noValue
             else { return nil }
-        } else {
+        } else if !(value is NSNull) {
             found[name] = value
         }
     }
@@ -127,7 +127,7 @@ func firstDescendant(of element: AXUIElement, role: String, depth: Int = 0) -> A
 func tableRows(_ table: AXUIElement) -> [AXUIElement]? {
     guard let rows = elements(table, "AXRows") else { return nil }
     if !rows.isEmpty { return rows }
-    return elements(table, "AXChildren")?.filter { text($0, "AXRole") == "AXRow" }
+    return elements(table, "AXChildren").flatMap { rowsAmong($0) { text($0, "AXRole") } }
 }
 
 /// KakaoTalk answers for these with attributes of their own. Nothing in them is a text to read.
@@ -245,24 +245,13 @@ struct KakaoTalk: Screen {
             rect($0)
         }
         let result = reader.inspect(window: main)
-        guard result.info.tab == .chats, !isSearching(main) else { return nil }
+        guard result.info.tab == .chats,
+            !mayBeSearching(main, children: { elements($0, "AXChildren") }, role: { text($0, "AXRole") })
+        else { return nil }
         return result.table
             ?? firstDescendant(of: main, role: "AXScrollArea").flatMap {
                 firstDescendant(of: $0, role: "AXTable")
             }
-    }
-
-    /// Whether the search field over the list has a text, or could not be read. The field is a
-    /// child of the window or one level deeper; looking further would visit every row.
-    func isSearching(_ element: AXUIElement, depth: Int = 0) -> Bool {
-        guard let children = elements(element, "AXChildren") else { return true }
-        return children.contains { child in
-            guard let found = attributes(child, ["AXRole", "AXValue"]) else { return true }
-            if found["AXRole"] as? String == "AXTextField" {
-                return (found["AXValue"] as? String)?.isEmpty == false
-            }
-            return depth < 1 && isSearching(child, depth: depth + 1)
-        }
     }
 
     func rows(of list: AXUIElement) -> [AXUIElement]? { tableRows(list) }
@@ -328,7 +317,11 @@ struct KakaoTalk: Screen {
         else { return nil }
         var disturbed = false
         func nodes(_ elements: [AXUIElement], depth: Int) -> [Node] {
-            if depth > 4 { return [] }
+            if depth > 4 {
+                // What is left out can be a text.
+                if !elements.isEmpty { disturbed = true }
+                return []
+            }
             return elements.map { element in
                 let found = attributes(
                     element,
@@ -403,11 +396,13 @@ struct KakaoTalk: Screen {
     // MARK: time
 
     func date() -> Date { Date() }
-    func clock() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+    func clock() -> Double { uptime() }
     func wait(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
 }
 
 // MARK: - run
+
+func uptime() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
 let output = Output()
 do {
@@ -419,8 +414,11 @@ do {
         return text
     }
     let request = try Request(arguments)
+    // Before KakaoTalk is looked for, which can take a part of the time.
+    let started = uptime()
     output.startDeadline(request.deadline)
-    output.finish(try Flow(KakaoTalk(output: output)).answer(request, version: version), 0)
+    output.finish(
+        try Flow(KakaoTalk(output: output), started: started).answer(request, version: version), 0)
 } catch {
     // Anything but a refusal would be an answer that could not be encoded.
     output.finish(error as? Refusal ?? .windowNotReady)

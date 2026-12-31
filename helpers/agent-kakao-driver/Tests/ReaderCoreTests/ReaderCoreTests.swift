@@ -272,3 +272,33 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(timestamp(date) == "2026-01-10T02:45:01.000Z")
     #expect(timestamp(date.addingTimeInterval(0.9999)) == "2026-01-10T02:45:01.999Z")
 }
+
+@Test func aListWithAnUnknownChildIsNotTheWholeList() {
+    let roles = [1: "AXRow", 2: "AXColumn", 3: "AXRow"]
+    #expect(rowsAmong([1, 2, 3]) { roles[$0] } == [1, 3])
+    #expect(rowsAmong([1, 4, 3]) { roles[$0] } == nil)
+    #expect(rowsAmong([Int]()) { roles[$0] } == [])
+}
+
+@Test func aSearchIsRuledOutOnlyByACompleteLook() {
+    // Window 0 with 1 and 2 in it, 3 in 2 and 4 in 3.
+    func searching(_ field: Int?, unread: Int? = nil, noRole: Int? = nil) -> Bool {
+        let children = [0: [1, 2], 2: [3], 3: [4]]
+        return mayBeSearching(
+            0, children: { $0 == unread ? nil : children[$0] ?? [] },
+            role: { $0 == noRole ? nil : $0 == field ? "AXTextField" : "AXGroup" })
+    }
+    #expect(!searching(nil))
+    for level in 1...3 {
+        #expect(searching(level))
+        #expect(searching(nil, noRole: level))
+    }
+    for level in 0...2 { #expect(searching(nil, unread: level)) }
+    // Not so deep: every row would be visited.
+    #expect(!searching(4))
+}
+
+@Test func spacesInATitleCountAsOne() {
+    #expect(exactTitleRows([normalizedTitle("Book  club ")], title: "Book club") == [0])
+    #expect(exactTitleRows(["Book club"], title: " Book  club") == [0])
+}

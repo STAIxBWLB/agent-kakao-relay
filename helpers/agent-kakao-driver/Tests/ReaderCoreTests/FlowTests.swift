@@ -177,13 +177,41 @@ let lunch = Request.open(title: "Lunch")
     #expect(fake.did == ["activate", "raise 100", "focus", "select 0", "return"])
 }
 
-@Test func aRowThatMovedIsLookedUpAgain() throws {
-    // After the first scan, the elements of the rows show other rooms.
+@Test func theListCountsOnlyOnceTwoPassesAreTheSame() throws {
+    // After the first pass, the elements of the rows show other rooms.
     let moved = fake {
         $0.onTitleRead = { if $0.titleReads == 3 { $0.rowTitles.swapAt(0, 1) } }
     }
     _ = try run(moved, lunch).get()
     #expect(moved.did.contains("select 1"))
+
+    // The first row moves down past the reader, which then sees only one of the two rooms.
+    let hidden = fake {
+        $0.rowTitles = [.title("Lunch"), .title("Books"), .title("Lunch")]
+        $0.onTitleRead = { if $0.titleReads == 1 { $0.rowTitles.swapAt(0, 1) } }
+        $0.rowTitles.swapAt(0, 1)
+    }
+    #expect(throws: Refusal.ambiguous) { try run(hidden, lunch).get() }
+
+    for request in [Request.chats, lunch] {
+        let restless = fake { $0.onTitleRead = { if $0.titleReads % 3 == 0 { $0.rowTitles.swapAt(0, 1) } } }
+        #expect(throws: Refusal.listUnreadable) { try run(restless, request).get() }
+        #expect(!restless.did.contains("focus"))
+    }
+}
+
+@Test func theReturnIsNotPressedLate() throws {
+    // The time runs out in the checks after the selection, or before the flow began.
+    let slow = fake { $0.onSelect = { $0.now = 49.5; $0.onTitleRead = { $0.now += 1 } } }
+    #expect(throws: Refusal.timeout) { try run(slow, lunch).get() }
+    #expect(!slow.did.contains("return"))
+
+    let late = fake { $0.now = 60 }
+    #expect(throws: Refusal.timeout) {
+        try Flow(late, started: 9).answer(lunch, version: "1.0.0")
+    }
+    #expect(!late.did.contains("return"))
+    _ = try Flow(fake { $0.now = 60 }, started: 11).answer(lunch, version: "1.0.0")
 }
 
 @Test func openDoesNotPressReturnAfterAnyChange() {
@@ -262,6 +290,19 @@ let lunch = Request.open(title: "Lunch")
     #expect(throws: Refusal.selectionChanged) { try run(before, lunch).get() }
     #expect(!before.did.contains("close 101"))
 
+    // Another room was open and got the focus instead of the new window.
+    let other = fake {
+        $0.show(102, "Other")
+        $0.onReturn = { $0.show(101, "Room"); $0.focused = 102 }
+    }
+    #expect(throws: Refusal.selectionChanged) { try run(other, lunch).get() }
+    #expect(other.did.last == "close 101")
+
+    // Of two new windows either can be the room's, also when one is hidden.
+    let two = fake { $0.onReturn = { unfocused($0); $0.hidden = [1103] } }
+    #expect(throws: Refusal.windowLeftOpen) { try run(two, lunch).get() }
+    #expect(!two.did.contains { $0.hasPrefix("close") })
+
     // It cannot be told apart, is covered, is not on the screen or does not close.
     let left: [(Fake) -> Void] = [
         { $0.onReturn = { unfocused($0); $0.titles[102] = "Other"; $0.windowList?.append(102) } },
@@ -334,6 +375,9 @@ let lunch = Request.open(title: "Lunch")
     #expect(throws: Refusal.otherWindow) {
         try ready { $0.capture = nil; $0.onWait = { $0.capture = drawn; $0.focused = 100 } }
     }
+    #expect(throws: Refusal.otherWindow) {
+        try ready { $0.capture = nil; $0.onWait = { $0.focused = 100 } }
+    }
 }
 
 @Test func closeAnswersOnlyAfterTheWindowIsGone() throws {
@@ -348,6 +392,13 @@ let lunch = Request.open(title: "Lunch")
         } else {
             #expect(throws: Refusal.windowLeftOpen) { try answer.get() }
         }
+    }
+    // It left the screen, but still exists.
+    let fake = Fake()
+    let token = try windowID(run(fake, lunch))
+    fake.hidden = [1101]
+    #expect(throws: Refusal.windowLeftOpen) {
+        try run(fake, .close(title: "Lunch", window: token)).get()
     }
 }
 

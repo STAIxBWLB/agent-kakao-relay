@@ -71,9 +71,10 @@ public struct Flow<S: Screen> {
     let screen: S
     let started: Double
 
-    public init(_ screen: S) {
+    /// `started` is when the deadline began, on the clock of `screen`.
+    public init(_ screen: S, started: Double? = nil) {
         self.screen = screen
-        started = screen.clock()
+        self.started = started ?? screen.clock()
     }
 
     public func answer(_ request: Request, version: String) throws -> String {
@@ -99,17 +100,14 @@ public struct Flow<S: Screen> {
 
     func chats() throws -> String {
         let (main, list) = try chatWindow()
-        let rows = try self.rows(of: list)
-        let reads = rows.prefix(200).map(titleRead)
+        let (rows, reads) = try settledRows(of: list, limit: 200)
         try check(focus: main)
         return try chatsLine(rows: reads, reachedEnd: rows.count <= 200, fetchedAt: screen.date())
     }
 
     func open(_ title: String) throws -> String {
         let (main, list) = try chatWindow()
-        // The list can move while it is read. Once more is enough: a second time is refused below.
-        var row = try match(title, in: list)
-        if !isTitled(row, title) { row = try match(title, in: list) }
+        let row = try match(title, in: list)
 
         try check(focus: main)
         screen.focus(list)
@@ -119,18 +117,19 @@ public struct Flow<S: Screen> {
         _ = poll(1) { screen.selectedRows(of: list) == [row] }
 
         let before = Before(windows: screen.windows(), numbers: screen.windowNumbers(), main: main)
-        // What follows the Return has to fit before the deadline, or a window would stay open.
-        guard screen.clock() - started < Request.open(title: title).deadline - 25 else {
-            throw Refusal.timeout
-        }
         guard screen.chatList(in: main) == list, screen.hasFocus(list), isTitled(row, title),
             screen.selectedRows(of: list) == [row]
         else { throw Refusal.selectionChanged }
         try check(focus: main)
+        // What follows the Return has to fit before the deadline, or a window would stay open.
+        // Last, because each check above can take seconds.
+        guard screen.clock() - started < Request.open(title: title).deadline - 25 else {
+            throw Refusal.timeout
+        }
         screen.pressReturn()
 
         do {
-            let (window, number, windowTitle) = try roomWindow(besides: main)
+            let (window, number, windowTitle) = try roomWindow(since: before)
             guard let process = screen.process() else { throw Refusal.appNotRunning }
             try check(focus: window)
             return try openLine(
@@ -152,8 +151,9 @@ public struct Flow<S: Screen> {
             last = screen.messageArea(of: window).map { ($0, screen.date()) }
             return last?.capture.isReady ?? false
         }
-        guard let (capture, date) = last else { throw Refusal.windowNotReady }
+        // Before the capture is looked at: that there is none can be because the window changed.
         _ = try confirmed(token, title: title)
+        guard let (capture, date) = last else { throw Refusal.windowNotReady }
         return try readLine(
             title: title, windowID: token, scanID: nextScanID(), fetchedAt: date,
             transcript: capture.transcript, rows: capture.rows, disturbed: capture.disturbed)
@@ -195,7 +195,7 @@ public struct Flow<S: Screen> {
         try checkRunning()
         screen.activate()
         // Before the lookup, because its windows can read as empty in the background.
-        guard poll(1, { screen.isFront() }) else { throw Refusal.otherApp }
+        guard poll(2, { screen.isFront() }) else { throw Refusal.otherApp }
         guard screen.hasDialog(on: nil) == false else { throw Refusal.dialog }
         guard let main = screen.mainWindow() else { throw Refusal.windowNotReady }
         screen.raise(main)
@@ -220,10 +220,26 @@ public struct Flow<S: Screen> {
         !exactTitleRows([titleRead(row).title], title: title).isEmpty
     }
 
+    /// The rows of the list and the titles of the first `limit`, once two passes in a row were
+    /// the same. A row that moves during a pass can be missed by it, and with it a second room of
+    /// the same title.
+    func settledRows(of list: S.Element, limit: Int = .max) throws -> (rows: [S.Element], reads: [RowRead]) {
+        func pass() throws -> (rows: [S.Element], reads: [RowRead]) {
+            let rows = try self.rows(of: list)
+            return (rows, rows.prefix(limit).map(titleRead))
+        }
+        var last = try pass()
+        for _ in 1...3 {
+            let next = try pass()
+            if next == last { return next }
+            last = next
+        }
+        throw Refusal.listUnreadable
+    }
+
     /// The one row of the whole list with this title.
     func match(_ title: String, in list: S.Element) throws -> S.Element {
-        let rows = try self.rows(of: list)
-        let reads = rows.map(titleRead)
+        let (rows, reads) = try settledRows(of: list)
         let matches = exactTitleRows(reads.map(\.title), title: title)
         if matches.count > 1 { throw Refusal.ambiguous }
         // A row that could not be read can be the room or a second one with its title.
@@ -240,12 +256,12 @@ public struct Flow<S: Screen> {
 
     /// The window that got the focus after the Return, once it has kept its number and its own
     /// title for a second. A window can show another title first.
-    func roomWindow(besides main: S.Element) throws -> (window: S.Element, number: Int, title: String) {
+    func roomWindow(since before: Before) throws -> (window: S.Element, number: Int, title: String) {
         var seen: (window: S.Element, number: Int, title: String)?
         var since = screen.clock()
         let settled = poll(6) {
-            guard let window = screen.focusedWindow(), window != main,
-                let number = number(ofFocused: window),
+            guard let window = screen.focusedWindow(), window != before.main,
+                let number = number(ofFocused: window), before.allows(number, now: screen.windowNumbers()),
                 let title = screen.title(of: window), !title.isEmpty
             else {
                 seen = nil
@@ -304,6 +320,14 @@ public struct Flow<S: Screen> {
             }
             return !windows.contains(window) && !numbers.contains(number)
         }
+
+        /// Whether the window can be the one of the row. If a window was added, it is that one and
+        /// not another that took the focus.
+        func allows(_ number: Int, now: Set<Int>?) -> Bool {
+            guard let numbers, !numbers.isEmpty else { return true }
+            guard let added = now?.subtracting(numbers) else { return false }
+            return added.isEmpty || added == [number]
+        }
     }
 
     /// Closes the window that a refused `open` opened. True when none is left.
@@ -311,25 +335,27 @@ public struct Flow<S: Screen> {
         guard let known = before.numbers, !known.isEmpty, let numbers = screen.windowNumbers() else {
             return false
         }
-        if numbers.isSubset(of: known) { return true }
-        guard let new = screen.shownWindows()?.filter({ !known.contains($0.number) }),
-            new.count == 1, let windows = screen.windows()
+        // Of all windows: a second new one can be hidden, and then either can be the room's.
+        let added = numbers.subtracting(known)
+        if added.isEmpty { return true }
+        guard added.count == 1, let new = screen.shownWindows()?.first(where: { added.contains($0.number) }),
+            let windows = screen.windows()
         else { return false }
         let fitting = windows.filter { window in
-            before.lacks(window, number: new[0].number)
-                && screen.frame(of: window).map { sameFrame($0, new[0].frame) } ?? false
+            before.lacks(window, number: new.number)
+                && screen.frame(of: window).map { sameFrame($0, new.frame) } ?? false
         }
         // A dialog is for the user to answer.
         guard fitting.count == 1, screen.hasDialog(on: fitting[0]) == false else { return false }
-        return close(fitting[0], number: new[0].number)
+        return close(fitting[0], number: new.number)
     }
 
-    /// True once the window has disappeared.
+    /// True once the window has disappeared, and not only from the screen.
     func close(_ window: S.Element, number: Int) -> Bool {
         screen.pressClose(window)
         return poll(3) {
-            guard let shown = screen.shownWindows(), let windows = screen.windows() else { return false }
-            return !shown.contains { $0.number == number } && !windows.contains(window)
+            guard let numbers = screen.windowNumbers(), let windows = screen.windows() else { return false }
+            return !numbers.contains(number) && !windows.contains(window)
         }
     }
 }
