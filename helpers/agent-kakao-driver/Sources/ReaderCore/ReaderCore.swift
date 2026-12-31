@@ -378,8 +378,8 @@ public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) 
 public func isCountOrDate(_ text: String) -> Bool {
     let hour = "(?:[01]?[0-9]|2[0-3])", hour12 = "(?:0?[0-9]|1[0-2])", minute = "[0-5][0-9]"
     let month = "(?:0?[1-9]|1[0-2])", day = "(?:0?[1-9]|[12][0-9]|3[01])", year = "(?:[0-9]{2}|[0-9]{4})"
-    let clock =
-        "\(hour):\(minute)|(?:am|pm|오전|오후)\\s*\(hour12):\(minute)|\(hour12):\(minute)\\s*(?:am|pm)"
+    let marker = "(?:am|pm|오전|오후)"
+    let clock = "\(hour):\(minute)|\(marker)\\s*\(hour12):\(minute)|\(hour12):\(minute)\\s*\(marker)"
     let dayName = "today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|오늘|어제|[월화수목금토일]요일"
     let monthName =
         "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"

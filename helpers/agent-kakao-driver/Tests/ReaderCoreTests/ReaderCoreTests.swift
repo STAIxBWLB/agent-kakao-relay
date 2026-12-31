@@ -306,10 +306,24 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
         "9/16/26", "16/9/2026", "16.9.26.", "26-1-31", "0:00", "23:59", "12:59 AM", "Dec 31", "12월 31일",
         "9월 16일".decomposedStringWithCanonicalMapping,
     ] { #expect(isCountOrDate(label), "\(label)") }
+    // The labels that the driver's tests and the relay's time reader know, on both sides of a time.
+    for label in ["2026-08-14", "2026.08.14", "Aug 14", "오늘", "Monday", "Yesterday", "8월 14일", "23:59"] {
+        #expect(looksLikeTimestampOrDate(label) && isCountOrDate(label), "\(label)")
+    }
+    for marker in ["AM", "PM", "am", "pm", "오전", "오후", "오후".decomposedStringWithCanonicalMapping] {
+        for hour in 0...12 {
+            for space in [" ", "", "\u{202f}"] {
+                for time in ["\(hour):00", "\(hour):59"] {
+                    #expect(isCountOrDate(marker + space + time), "\(marker)\(space)\(time)")
+                    #expect(isCountOrDate(time + space + marker), "\(time)\(space)\(marker)")
+                }
+            }
+        }
+    }
     for title in [
         "Marketing 2", "Marketing 2026", "Junior 3", "1팀 월간 일정", "9월 16일 모임", "Sep 16 trip", "Team 3:4",
         "3:4", "Book club 9:15", "2026 class", "Monday club", "월요일 모임", "v 1.2.3", "1.2-3", "300+", "March",
-        "Mayor 5", "Friday 5", "", "2.0.0", "2.1.1", "25:61", "24:00", "9:60", "13:05 PM", "오후 13:05",
+        "Mayor 5", "Friday 5", "", "2.0.0", "2.1.1", "25:61", "24:00", "9:60", "13:05 PM", "오후 13:05", "13:05 오후", "1:59 오후 모임",
         "2026/14/5", "2026. 0. 9.", "2026/6/32", "13/13/26", "9/0/26", "9/16-26", "123.4.5", "Sep 0",
         "Sep 32", "0월 1일", "13월 1일", "9월 32일", "202년 9월 16일",
     ] { #expect(!isCountOrDate(title), "\(title)") }
@@ -338,6 +352,8 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(read(text("Team Chat, 25:61", characters: 5) { "25:61" }) == .title("25:61"))
     #expect(read(text("1팀 월간 일정")) == .title("1팀 월간 일정"))
     #expect(read(text("Team Chat, 2026", characters: 4) { "2026" }) == .unreadable)
+    #expect(read(text("1:59 오후")) == .unreadable)
+    #expect(read(text("Team Chat, 1:59 오후", characters: 7) { "1:59 오후" }) == .unreadable)
     #expect(read(text("Team Chat,  ", characters: 1) { " " }) == .unreadable)
     // With and without a later text that reads as a title.
     for badge in ["300+", "71"] {
