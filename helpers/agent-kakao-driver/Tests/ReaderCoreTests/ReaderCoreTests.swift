@@ -286,8 +286,9 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     // Shown as a whole, so the label is part of the title. The text is not asked for.
     #expect(shownTitle(value, characters: value.utf16.count) { nil } == value)
     #expect(shownTitle("Garden Club", characters: nil) { nil } == "Garden Club")
-    // Not known: no text, one of another length or that is not the ending, no number, and a title
-    // that reads as a count.
+    #expect(shownTitle("Team Chat, Marketing 2", characters: 11) { "Marketing 2" } == "Marketing 2")
+    // Not known: no text, one of another length or that is not the ending, and no number or one
+    // that is too large.
     #expect(shownTitle(value, characters: 11) { nil } == nil)
     #expect(shownTitle(value, characters: 11) { "Club" } == nil)
     #expect(shownTitle(value, characters: 11) { "Garden Clan" } == nil)
@@ -295,13 +296,28 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(shownTitle(value, characters: 4) { "Garden Club" } == nil)
     #expect(shownTitle(value, characters: nil) { "Garden Club" } == nil)
     #expect(shownTitle(value, characters: 0) { "" } == nil)
-    #expect(shownTitle("Team Chat, 2026", characters: 4) { "2026" } == nil)
+    #expect(shownTitle(value, characters: value.utf16.count + 1) { value } == nil)
+}
+
+@Test func onlyAWholeCountOrDateIsNotATitle() {
+    for label in [
+        "2026", " 71 ", "Yesterday", "어제", "monday", "월요일", "9:15 AM", "9:15\u{202f}pm", "오후 3:22", "15:22",
+        "Sep 16", "sept. 6", "March 2", "May 5, 2026", "9월 16일", "2026년 9월 16일", "2026-09-16", "2026. 9. 16.",
+        "9/16/26", "9월 16일".decomposedStringWithCanonicalMapping,
+    ] { #expect(isCountOrDate(label), "\(label)") }
+    for title in [
+        "Marketing 2", "Marketing 2026", "Junior 3", "1팀 월간 일정", "9월 16일 모임", "Sep 16 trip", "Team 3:4",
+        "3:4", "Book club 9:15", "2026 class", "Monday club", "월요일 모임", "v 1.2.3", "1.2-3", "300+", "March",
+        "Mayor 5", "Friday 5", "",
+    ] { #expect(!isCountOrDate(title), "\(title)") }
 }
 
 @Test func theTitleOfARowIsItsFirstTextOrNotKnown() {
     // The shape of a captured row: the title, the members, the date, the preview and the badge.
-    func text(_ value: String?, characters: Int? = nil) -> RowPart<Int> {
-        RowPart(role: "AXStaticText", value: value, characters: characters, children: []) { nil }
+    func text(
+        _ value: String?, characters: Int? = nil, shown: @escaping () -> String? = { nil }
+    ) -> RowPart<Int> {
+        RowPart(role: "AXStaticText", value: value, characters: characters, children: [], shown: shown)
     }
     func other(_ role: String, _ children: [Int] = []) -> RowPart<Int> {
         RowPart(role: role, value: nil, characters: nil, children: children) { nil }
@@ -314,6 +330,10 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
         return rowTitle([0]) { parts[$0]! }
     }
     #expect(read(text("Garden  Club ")) == .title("Garden Club"))
+    #expect(read(text("Marketing 2")) == .title("Marketing 2"))
+    #expect(read(text("1팀 월간 일정")) == .title("1팀 월간 일정"))
+    #expect(read(text("Team Chat, 2026", characters: 4) { "2026" }) == .unreadable)
+    #expect(read(text("Team Chat,  ", characters: 1) { " " }) == .unreadable)
     // With and without a later text that reads as a title.
     for badge in ["300+", "71"] {
         for title in ["2026", "300", "Sep 16", " ", nil] {

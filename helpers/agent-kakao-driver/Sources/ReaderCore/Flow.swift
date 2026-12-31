@@ -258,9 +258,10 @@ public struct Flow<S: Screen> {
     ) throws -> (row: S.Element, rows: [S.Element]) {
         let (rows, reads) = try settledRows(of: list, in: main)
         let matches = exactTitleRows(reads.map(\.title), title: title)
-        if matches.count > 1 { throw Refusal.ambiguous }
-        // A row without a known title can be the room or a second one with its title.
+        // A row without a known title can be the room or a second one with its title. It stops every
+        // room, so it comes before what is wrong with this one.
         if reads.contains(where: { $0.title == nil }) { throw Refusal.listUnreadable }
+        if matches.count > 1 { throw Refusal.ambiguous }
         guard let index = matches.first else { throw Refusal.notFound }
         return (rows[index], rows)
     }

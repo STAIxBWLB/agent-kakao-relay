@@ -359,15 +359,34 @@ public func readLine(
 // MARK: - the chat list
 
 /// The title that a row shows, or nil when it is not certain. KakaoTalk puts the kind of some rooms
-/// before the title, in the value only (`valueHasLabel`). `characters` is how many are shown, and
+/// before the title, in the value only (see `valueHasLabel`). `characters` is how many are shown, and
 /// `shown` reads them. The driver keeps the whole value when it cannot tell. Here that would hide a
 /// second room of the same title.
 public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) -> String? {
     guard let characters, characters > 0 else { return value.contains(", ") ? nil : value }
-    guard valueHasLabel(value, characters: characters) else { return value }
-    guard let shown = shown(), shown.utf16.count == characters else { return nil }
-    let title = titleWithoutLabel(value, shown: shown)
-    return title == value ? nil : title
+    if characters == value.utf16.count { return value }
+    guard let shown = shown(), shown.utf16.count == characters, value.hasSuffix(", " + shown) else {
+        return nil
+    }
+    return shown
+}
+
+/// Whether a text is as a whole a count or a date as the chat list shows it, so that it could be
+/// the member count or the date of a row without a title. The driver's `looksLikeTimestampOrDate`
+/// also takes titles such as `Marketing 2`. It can go on to the next text. Here a title that is not
+/// known stops the whole list.
+public func isCountOrDate(_ text: String) -> Bool {
+    let clock = "(?:(?:am|pm|오전|오후)\\s*)?[0-9]{1,2}:[0-9]{2}(?:\\s*(?:am|pm))?"
+    let day = "today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|오늘|어제|[월화수목금토일]요일"
+    let month =
+        "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+        + "|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?"
+    let date =
+        "\(month)\\s+[0-9]{1,2}(?:,\\s*[0-9]{4})?|(?:[0-9]{2,4}년\\s*)?[0-9]{1,2}월\\s*[0-9]{1,2}일"
+        + "|[0-9]{1,4}([-./])\\s*[0-9]{1,2}\\1\\s*[0-9]{1,4}\\.?"
+    return text.precomposedStringWithCanonicalMapping.range(
+        of: "^\\s*(?:[0-9]+|\(clock)|\(day)|\(date))\\s*$",
+        options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 /// KakaoTalk answers for these with attributes of their own. Nothing in them is a text to read.
@@ -406,7 +425,7 @@ public func rowTitle<E>(_ elements: [E], part: (E) -> RowPart<E>?) -> RowRead {
                     } else {
                         part.otherLabels.first { !blank($0) }
                     }
-                guard let title, isRowTitle(title) else { return .unreadable }
+                guard let title, !blank(title), !isCountOrDate(title) else { return .unreadable }
                 return .title(normalizedTitle(title))
             }
             if opaqueRoles.contains(part.role) { continue }

@@ -220,7 +220,10 @@ let lunch = Request.open(title: "Lunch")
 
 @Test func aRowWithoutAKnownTitleIsNotPassedOver() {
     for read in [RowRead.untitled, .unreadable] {
-        for titles in [[.title("Lunch"), read], [.title("Books"), read]] {
+        // Two rooms of the title do not hide that the list is not known.
+        for titles in [
+            [.title("Lunch"), read], [.title("Books"), read], [.title("Lunch"), read, .title("Lunch")],
+        ] {
             let fake = fake { $0.rowTitles = titles }
             #expect(throws: Refusal.listUnreadable) { try run(fake, lunch).get() }
             #expect(!fake.did.contains("return"))
