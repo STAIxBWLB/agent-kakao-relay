@@ -55,7 +55,7 @@ fn example_covers_supported_config_keys() {
         chats, media, files, collect, send, ui;
         internal: renamed_slugs, extra, kmsg_note
     );
-    check!(&yaml["kakao"], KakaoConfig => self_chat);
+    check!(&yaml["kakao"], KakaoConfig => self_chat, own_name);
     check!(&yaml["schedule"], ScheduleConfig => time);
     check!(&yaml["chats"], ChatConfig =>
         name, enabled, priority, send_allowed, files_allowed, photos_allowed, kind

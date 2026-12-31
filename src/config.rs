@@ -135,6 +135,9 @@ pub struct KakaoConfig {
     /// is migrated here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_chat: Option<String>,
+    /// Private display name used only to map exported messages to (me).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

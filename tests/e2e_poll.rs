@@ -124,7 +124,11 @@ fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
     }
     for room in fs::read_dir(&messages).unwrap() {
         for date in fs::read_dir(room.unwrap().path()).unwrap() {
-            for file in fs::read_dir(date.unwrap().path()).unwrap() {
+            let date = date.unwrap();
+            if !date.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(date.path()).unwrap() {
                 out.push(file.unwrap().path());
             }
         }
@@ -732,6 +736,11 @@ fn mixed_native_history_survives_a_write_failure_and_restart() {
 #[test]
 fn offline_recovery_is_idempotent_and_the_poller_does_not_refile() {
     check_offline_recovery(None, "maru-kakao-driver");
+}
+
+#[test]
+fn offline_recovery_accepts_export_history() {
+    check_offline_recovery(None, agent_kakao_relay::kakao::ENGINE_EXPORT);
 }
 
 #[test]

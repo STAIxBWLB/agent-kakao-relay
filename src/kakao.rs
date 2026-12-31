@@ -348,11 +348,13 @@ fn expand_failure(err: &str) -> KakaoError {
 pub const ENGINE_KMSG: &str = "kmsg";
 /// Envelope `engine` value for a read that came from the native driver.
 pub const ENGINE_NATIVE: &str = crate::files::DRIVER_NAME;
+/// Offline exports use the same dated identities as native reads.
+pub const ENGINE_EXPORT: &str = "kakao-export";
 pub(crate) const LEGACY_ENGINE_NATIVE: &str = "maru-kakao-driver";
 
 /// The first native capture bounds recovery, even across a driver rename.
 pub(crate) fn is_native_engine(engine: &str) -> bool {
-    matches!(engine, ENGINE_NATIVE | LEGACY_ENGINE_NATIVE)
+    matches!(engine, ENGINE_NATIVE | LEGACY_ENGINE_NATIVE | ENGINE_EXPORT)
 }
 
 #[derive(Debug, Clone, Deserialize)]

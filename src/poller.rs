@@ -133,6 +133,23 @@ impl DedupeStore {
         store
     }
 
+    /// Read only the original title. The live loader can log or move a
+    /// corrupt snapshot, neither of which is safe during a preview.
+    pub(crate) fn for_import(dir: &Path, room: &str) -> Result<Self, String> {
+        let error = "Cannot read dedupe.json. Check the state folder and restore valid state.";
+        let file = match crate::atomic_file::open_regular(&dir.join("dedupe.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err(error.into()),
+        };
+        let saved: DedupeFile =
+            serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| error)?;
+        Ok(Self::for_recovery(
+            room,
+            saved.origins.get(room).map(String::as_str),
+        ))
+    }
+
     pub fn load(state_dir: &Path) -> Result<Self, String> {
         let Some(file) = crate::atomic_file::load_snapshot::<DedupeFile>(
             state_dir,
@@ -1130,6 +1147,7 @@ fn poll_once_with_guard(
                 let mut outside_first_day = 0u32;
                 let mut photo_skips = std::collections::BTreeMap::<String, u32>::new();
                 let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
+                let times = filing::published_times(&sync_root, &slug, &plan);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
                     // Stop new writes after a failure, but keep checking earlier
                     // captures for the file pass, which still runs.
@@ -1139,8 +1157,10 @@ fn poll_once_with_guard(
                     // or advancing the mark to a later estimated date.
                     let published = if skipped {
                         Ok(None)
-                    } else {
+                    } else if row.envelope.message.sent_at_estimated {
                         row.published_at(&sync_root, &estimates)
+                    } else {
+                        row.published_at(&sync_root, &times)
                     };
                     let envelope = &mut row.envelope;
                     // A long message about to be filed gets its whole

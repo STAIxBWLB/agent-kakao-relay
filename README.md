@@ -72,6 +72,7 @@ The relay writes locally. A sync or backup service can copy the data folder, dow
 | Place | Content |
 | --- | --- |
 | `<sync_root>/messages/<room-slug>/YYYY-MM-DD/` | Messages with room title, sender name, text and attachment names |
+| `<sync_root>/messages/<room-slug>/times.jsonl` | Optional time corrections keyed by the original message ID |
 | `<sync_root>/media/captured.jsonl` | One line per saved file: room, sender, file name, size, path |
 | `<sync_root>/rooms/rooms.json` | The room list from the last scan: titles, last-message previews, settings. It can include rooms you did not enable. |
 | `<sync_root>/status/` | `relay.json` (heartbeat, every 60 seconds) and `last-cycle.json` (result of the last cycle) |
@@ -197,6 +198,7 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `send.enabled` | `false` | Master switch for sending |
 | `send.max_age_seconds` | omitted | Optional lifetime for queued sends in whole positive seconds |
 | `kakao.self_chat` | not set | Your chat with yourself, the only target of the send test |
+| `kakao.own_name` | not set | Private display name for identifying your messages in an offline export. Setting it does not start an import. |
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
 | `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
 
@@ -300,13 +302,33 @@ At startup the relay recovers any pending rename and loads or creates the config
 - `sender` is `(me)` for your own messages and `(unknown)` when the screen does not show who wrote it.
 - `sent_at` has minute precision. When `sent_at_estimated` is `true`, the date or time was inferred. Do not treat it as observed.
 - `attachments` holds `{"type": "photo" | "file", "name": ..., "path": null}`. The saved path of a file is in `media/captured.jsonl`.
-- `text_truncated: true` appears only when a long message could not be opened. `text` is then the 500-character preview.
+- `text_truncated: true` appears only when a long message could not be opened. `text` is then the preview of the first 500 UTF-16 code units followed by `…`.
 - New native messages use `agent-kakao-driver`. Existing `maru-kakao-driver` messages remain readable by polling, offline recovery and repair. The rename leaves IDs, `kakao-msg/v1` and `kakao-send/v1` unchanged.
 - `id` is made from room, minute, sender and text. Identical messages in one minute get different ids.
 
 If the relay cannot save its duplicate tracking state, the next read checks existing message files before writing. It compares full IDs across date folders for estimated timestamps. If a different message occupies the destination, the relay leaves it intact and logs the conflict.
 
 [docs/native-reader.md](docs/native-reader.md) describes how these values are read from the screen.
+
+### Offline imports and time corrections
+
+The import core currently accepts structured records in tests only. There is no file parser or CLI command yet. It needs a unique room slug and maps the configured `kakao.own_name` to `(me)`. By default it covers the oldest through newest stored minute in the selected folder. An explicit start date in the configured time zone can extend the lower bound. If that folder is empty there is no range.
+
+The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
+
+The relay checks other folders for stored messages bearing the selected room title. A match in the selected folder takes priority. The relay counts matches found only in other folders separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
+
+Apply rechecks the plan under the repair and collection locks. Only missing messages are published, with `engine` set to `kakao-export` and the ID of the same dated native occurrence. For long text, the ID and occurrence number use the [native preview](docs/native-reader.md#message-identity) and the message keeps the full text. After an interruption, preview again and apply the remaining work with the new plan ID.
+
+For an unambiguous match to an estimated time, the relay appends a line to `messages/<room-slug>/times.jsonl`. The original message file and ID stay unchanged. Readers must join each line to that room's message by its full `message_id` and use the supplied `sent_at` with the stated precision. A batch preserves all earlier bytes and publishes the complete suffix atomically.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `kakao-time/v1` |
+| `message_id` | The original `message.id` |
+| `sent_at`, `recorded_at` | RFC 3339 times for the message and for recording the correction |
+| `precision` | `minute` or `second`, for `sent_at` |
+| `source` | `kakao-export` |
 
 ## Files
 

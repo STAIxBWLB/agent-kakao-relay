@@ -8,6 +8,9 @@ kakao:
   # exactly as KakaoTalk shows it. There is no default. An older config's
   # kmsg.self_chat is migrated here on load.
   self_chat: "Notes to Self"
+  # Private display name for offline imports only. No default. Setting it
+  # does not start an import. The command is not available yet.
+  # own_name: "Example Author"
 
 # The Mac time zone is the default. To pin the schedule and message dates
 # to an IANA time zone, uncomment this top-level key.
