@@ -220,6 +220,26 @@ fn include_other_folders(
     Ok(())
 }
 
+// Native IDs use what the text area shows, before whitespace and NFC
+// normalization. A UTF-16 cut inside a surrogate pair has no known spelling.
+fn identity_body(text: &str) -> Option<String> {
+    let mut units = 0;
+    for (end, ch) in text.char_indices() {
+        if units == 500 {
+            return Some(format!(
+                "{}{}",
+                &text[..end],
+                crate::native::PREVIEW_ELLIPSIS
+            ));
+        }
+        units += ch.len_utf16();
+        if units > 500 {
+            return None;
+        }
+    }
+    Some(text.to_owned())
+}
+
 fn run(
     config: &Config,
     state_dir: &Path,
@@ -262,18 +282,18 @@ fn run(
     }
     let mut store = poller::DedupeStore::for_import(state_dir, &name)?;
     let mut history = recover::history(&room)?;
-    let primary = history.len();
+    let mut other = Vec::new();
     let mut evidence = Vec::new();
-    include_other_folders(&root, slug, &name, &mut history, &mut evidence)?;
+    include_other_folders(&root, slug, &name, &mut other, &mut evidence)?;
     let times = Times::read(&room).map_err(|_| INVALID_TIMES)?;
     let now = config.now();
     let zone = now.time_zone();
     let mut report = Report::default();
     let minute = |ts: Timestamp| ts.as_second().div_euclid(60);
-    // Bound the range by the original files, even after a correction.
+    // Only original files in the selected folder set the bounds.
     let first = history.iter().map(|old| minute(old.sent_at)).min();
     let last = history.iter().map(|old| minute(old.sent_at)).max();
-    times.supplement(&mut history[..primary]);
+    times.supplement(&mut history);
     // Use the poller's complete transcript for occurrence numbering. A
     // placeholder or notice must never take a text occurrence.
     let mut raw = Vec::new();
@@ -306,18 +326,22 @@ fn run(
             report.ambiguous += usize::from(in_range);
             continue;
         }
+        let Some(body) = identity_body(&record.text) else {
+            report.ambiguous += usize::from(in_range);
+            continue;
+        };
         raw.push(RawMessage {
             author: if sender == own {
                 kakao::SELF_AUTHOR.into()
             } else {
                 author.to_owned()
             },
-            body: record.text.clone(),
+            body,
             date: Some(local.date().to_string()),
             time_raw: local.strftime("%H:%M").to_string(),
             ..Default::default()
         });
-        input.push((sent, record.precision, in_range));
+        input.push((sent, record, in_range));
     }
     let filing = poller::filing::filing_plan(
         &raw,
@@ -330,35 +354,33 @@ fn run(
     );
     let mut rows = Vec::with_capacity(input.len());
     drop(raw);
-    for (file, &(sent, _, in_range)) in filing.into_iter().zip(&input) {
+    for (file, &(sent, record, in_range)) in filing.into_iter().zip(&input) {
         if file.envelope.message.sent_at_estimated {
             return Err(
                 "Unusable local date or time. Check the time zone and export dates.".into(),
             );
         }
-        rows.push(recover::Row::new(file, sent, false, false, in_range));
+        let mut row = recover::Row::new(file, sent, false, false, in_range);
+        row.restore_export_text(&record.text);
+        rows.push(row);
     }
     let mut matches = recover::Report::default();
-    recover::match_messages(&mut rows, &history, &mut matches, recover::Mode::Import);
+    let mut unused =
+        recover::match_messages(&mut rows, &history, &mut matches, recover::Mode::Import);
     report.ambiguous += matches.ambiguous;
     report.resaves = matches.resaves;
-    report.conflicts = matches.conflicts;
-    report.stored_only = matches.stored_only;
-    let mut missing = Vec::new();
     let mut additions = Vec::new();
-    for (row, (sent, precision, _)) in rows.into_iter().zip(input) {
+    for (row, (sent, record, _)) in rows.iter_mut().zip(input) {
         if !row.candidate {
             continue;
         }
         if let Some(i) = row.matched {
-            if i >= primary {
-                report.other_folder += 1;
-                continue;
-            }
+            row.candidate = false;
             let old = &history[i];
             report.matched += 1;
             if old.sent_at_estimated {
                 let local = sent.to_zoned_datetime(zone.clone());
+                let precision = record.precision;
                 additions.push(TimeRecord {
                     schema: TIME_SCHEMA.into(),
                     message_id: old.id.clone(),
@@ -371,6 +393,26 @@ fn run(
                     recorded_at: state::fmt_time(&now),
                 });
             }
+        }
+    }
+    if !other.is_empty() {
+        // Only unresolved rows need a decision from another folder. Keep
+        // the full transcript so a copy of occurrence #1 cannot cover #2.
+        let mut sibling = recover::Report::default();
+        unused.extend(recover::match_messages(
+            &mut rows,
+            &other,
+            &mut sibling,
+            recover::Mode::Import,
+        ));
+        report.ambiguous += sibling.ambiguous;
+    }
+    report.conflicts = recover::screen_conflicts(&mut rows, &unused);
+    report.stored_only = unused.len() - report.conflicts;
+    let mut missing = Vec::new();
+    for row in rows.into_iter().filter(|r| r.candidate) {
+        if row.matched.is_some() {
+            report.other_folder += 1;
         } else {
             *report
                 .per_month
@@ -383,7 +425,7 @@ fn run(
     report.times = additions.len();
     // Pin all evidence and ordered inputs, excluding only the wall clock
     // used for captured_at and recorded_at.
-    evidence.extend(history.iter().map(|old| old.digest.to_vec()));
+    evidence.extend(history.iter().chain(&other).map(|old| old.digest.to_vec()));
     evidence.push(sha2::Sha256::digest(&times.bytes).to_vec());
     let mut input_digest = sha2::Sha256::new();
     serde_json::to_writer(

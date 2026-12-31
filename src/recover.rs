@@ -21,8 +21,6 @@ pub struct Report {
     pub notices: usize,
     pub ambiguous: usize,
     pub resaves: usize,
-    pub conflicts: usize,
-    pub stored_only: usize,
     pub missing: usize,
     pub written: usize,
     pub first: Option<String>,
@@ -171,6 +169,7 @@ pub(crate) struct Row {
     sender: String,
     text: String,
     preview: bool,
+    export_preview: Option<String>,
     first: bool,
     photo: bool,
     pub(crate) candidate: bool,
@@ -201,10 +200,26 @@ impl Row {
             text: normalize_hash_input(&msg.text),
             sent,
             preview,
+            export_preview: None,
             photo,
             candidate,
             matched: None,
             envelope: row.envelope,
+        }
+    }
+
+    // The filing plan has already numbered the previews. Match and save
+    // the full body, retaining the preview for older, unexpanded estimates.
+    pub(crate) fn restore_export_text(&mut self, full: &str) {
+        if self.envelope.message.text != full {
+            if let Some(previous) = &mut self.previous {
+                previous.preview = true;
+            }
+            self.export_preview = Some(std::mem::replace(
+                &mut self.text,
+                normalize_hash_input(full),
+            ));
+            full.clone_into(&mut self.envelope.message.text);
         }
     }
 
@@ -236,10 +251,7 @@ impl Row {
         };
         eligible
             && !self.conflicting_fields(old)
-            && (self.text == old.text
-                || self
-                    .expanded_prefix()
-                    .is_some_and(|prefix| old.text.starts_with(prefix)))
+            && poller::filing::matches_text(&self.text, self.preview, &old.text)
     }
 
     fn could_match(&self, old: &Record) -> bool {
@@ -282,7 +294,6 @@ struct ImportIndex<'a> {
     observed: BTreeMap<MinuteKey<'a>, Vec<usize>>,
     estimated: HashMap<(&'a str, &'a str), Vec<usize>>,
     labels: HashMap<(i64, &'a str), Vec<usize>>,
-    texts: HashMap<&'a str, HashMap<i64, Vec<usize>>>,
 }
 
 impl<'a> ImportIndex<'a> {
@@ -324,12 +335,6 @@ impl<'a> ImportIndex<'a> {
     fn remaining(&mut self, history: &'a [Record], used: &[bool]) {
         for (i, old) in history.iter().enumerate().filter(|(i, _)| !used[*i]) {
             let when = minute(old.sent_at);
-            self.texts
-                .entry(&old.text)
-                .or_default()
-                .entry(when)
-                .or_default()
-                .push(i);
             if old.sent_at_estimated {
                 self.estimated
                     .entry((&old.sender, &old.text))
@@ -370,6 +375,18 @@ impl<'a> ImportIndex<'a> {
 
     fn label_conflict(&self, row: &Row, history: &[Record]) -> bool {
         let key = (minute(row.sent), row.sender.as_str());
+        // Before text_truncated, an estimate could contain only the
+        // preview. Its read minute need not be the actual send minute.
+        if let Some(preview) = row.export_preview.as_deref() {
+            if self
+                .estimated
+                .get(&(key.1, preview))
+                .and_then(|ids| ids.first())
+                .is_some_and(|&i| history[i].captured_at >= row.sent)
+            {
+                return true;
+            }
+        }
         if self
             .labels
             .get(&key)
@@ -390,23 +407,33 @@ impl<'a> ImportIndex<'a> {
         }
         false
     }
+}
 
-    fn take_conflict(&mut self, row: &Row, used: &mut [bool]) -> bool {
-        let Some(times) = self.texts.get_mut(row.text.as_str()) else {
-            return false;
-        };
+// Defer conflicts until both folders have reserved their matches. Otherwise
+// a close local time can consume a record with an exact match elsewhere.
+pub(crate) fn screen_conflicts(rows: &mut [Row], unused: &[&Record]) -> usize {
+    let mut counts = HashMap::new();
+    for old in unused {
+        *counts
+            .entry((old.text.as_str(), minute(old.sent_at)))
+            .or_insert(0usize) += 1;
+    }
+    let mut conflicts = 0;
+    for row in rows
+        .iter_mut()
+        .filter(|r| r.candidate && r.matched.is_none())
+    {
         for offset in CONFLICT_OFFSETS {
-            if let Some(bucket) = times.get_mut(&(minute(row.sent) + offset)) {
-                while let Some(i) = bucket.pop() {
-                    if !used[i] {
-                        used[i] = true;
-                        return true;
-                    }
-                }
+            let key = (row.text.as_str(), minute(row.sent) + offset);
+            if let Some(count) = counts.get_mut(&key).filter(|n| **n > 0) {
+                *count -= 1;
+                row.candidate = false;
+                conflicts += 1;
+                break;
             }
         }
-        false
     }
+    conflicts
 }
 
 // Reject weak or many-to-one evidence before the usual matching passes.
@@ -447,6 +474,7 @@ fn screen_import(
         for i in row.matched.into_iter().chain(possible.iter().copied()) {
             let old = &history[i];
             ambiguous |= claims[i] > 1
+                || old.text != row.text
                 || old.text_truncated
                 || !old.attachments.is_empty()
                 || (old.sent_at_estimated && (!row.first || index.ids[old.id.as_str()].len() > 1));
@@ -462,12 +490,13 @@ fn screen_import(
     options
 }
 
-pub(crate) fn match_messages(
+// Imports return unclaimed records for a final conflict check across folders.
+pub(crate) fn match_messages<'a>(
     rows: &mut [Row],
-    history: &[Record],
+    history: &'a [Record],
     report: &mut Report,
     mode: Mode,
-) {
+) -> Vec<&'a Record> {
     let mut used = vec![false; history.len()];
     let mut index = (mode == Mode::Import).then(|| ImportIndex::new(history));
     // Reserve exact IDs before allocating identical occurrences. The
@@ -506,18 +535,12 @@ pub(crate) fn match_messages(
             }
         }
     }
-    if let Some(mut index) = index {
-        for row in rows
-            .iter_mut()
-            .filter(|r| r.candidate && r.matched.is_none())
-        {
-            if index.take_conflict(row, &mut used) {
-                row.candidate = false;
-                report.conflicts += 1;
-            }
-        }
-        report.stored_only = used.iter().filter(|taken| !**taken).count();
-        return;
+    if mode == Mode::Import {
+        return history
+            .iter()
+            .zip(used)
+            .filter_map(|(old, taken)| (!taken).then_some(old))
+            .collect();
     }
 
     // A consumed expansion cannot establish that a second preview is missing.
@@ -561,6 +584,7 @@ pub(crate) fn match_messages(
             row.candidate = false;
         }
     }
+    Vec::new()
 }
 
 // Stage on the bus volume. A hard link publishes the complete envelope
@@ -858,15 +882,16 @@ mod tests {
                 first: true,
                 photo: false,
                 preview: false,
+                export_preview: None,
                 candidate: true,
                 matched: None,
             });
         }
         rows.reverse();
         let mut report = Report::default();
-        match_messages(&mut rows, &history, &mut report, Mode::Import);
+        let unused = match_messages(&mut rows, &history, &mut report, Mode::Import);
         assert_eq!(report.matched[0], history.len());
-        assert_eq!((report.conflicts, report.stored_only), (0, 0));
+        assert!(unused.is_empty());
         for (i, row) in rows.iter().rev().enumerate() {
             assert_eq!(row.matched, Some(i));
         }

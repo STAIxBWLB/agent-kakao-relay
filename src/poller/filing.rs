@@ -12,6 +12,7 @@ pub(crate) struct FilingRow {
     pub envelope: kakao::Envelope,
     pub(crate) previous: Option<PreviousPipe>,
     pub(crate) first_occurrence: bool,
+    preview: bool,
     legacy: String,
     // A dated occurrence of this same message can disambiguate a legacy hit.
     legacy_hit: bool,
@@ -28,7 +29,7 @@ pub(crate) struct PreviousPipe {
     undated: String,
     sender: String,
     text: String,
-    preview: bool,
+    pub(crate) preview: bool,
 }
 
 pub(crate) fn expanded_prefix(text: &str, preview: bool) -> Option<&str> {
@@ -38,6 +39,10 @@ pub(crate) fn expanded_prefix(text: &str, preview: bool) -> Option<&str> {
     text.strip_suffix(crate::native::PREVIEW_ELLIPSIS)
         .map(str::trim_end)
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn matches_text(text: &str, preview: bool, stored: &str) -> bool {
+    text == stored || expanded_prefix(text, preview).is_some_and(|p| stored.starts_with(p))
 }
 
 impl PreviousPipe {
@@ -53,10 +58,7 @@ impl PreviousPipe {
         if !self.has_id(id) || self.sender != kakao::normalize_hash_input(sender) {
             return false;
         }
-        let stored = kakao::normalize_hash_input(text);
-        self.text == stored
-            || expanded_prefix(&self.text, self.preview)
-                .is_some_and(|prefix| stored.starts_with(prefix))
+        matches_text(&self.text, self.preview, &kakao::normalize_hash_input(text))
     }
 }
 
@@ -184,7 +186,11 @@ pub(super) fn published_times(
                 dated
                     .entry(sent.as_second().div_euclid(60))
                     .or_insert_with(Vec::new)
-                    .push(row);
+                    .push((
+                        row,
+                        kakao::normalize_hash_input(&msg.sender),
+                        kakao::normalize_hash_input(&msg.text),
+                    ));
             }
         }
     }
@@ -198,6 +204,7 @@ pub(super) fn published_times(
         })
         .collect();
     if !wanted.is_empty() {
+        let mut claimed = HashSet::new();
         visit_captures(root, slug, wanted.keys().copied(), |saved| {
             if saved.sent_at_estimated == Some(false) {
                 return false;
@@ -205,11 +212,17 @@ pub(super) fn published_times(
             if let Some(&rows) = wanted.get(saved.id.as_str()) {
                 let sender = kakao::normalize_hash_input(&saved.sender);
                 let text = kakao::normalize_hash_input(&saved.text);
-                for row in rows {
-                    let msg = &row.envelope.message;
-                    if kakao::normalize_hash_input(&msg.sender) == sender
-                        && kakao::normalize_hash_input(&msg.text) == text
-                    {
+                let matching: Vec<_> = rows
+                    .iter()
+                    .filter(|(row, author, body)| {
+                        *author == sender && matches_text(body, row.preview, &text)
+                    })
+                    .map(|(row, _, _)| &row.envelope.message)
+                    .collect();
+                // Require a unique match in both directions. Another saved
+                // expansion can share the prefix of a previously matched row.
+                for msg in &matching {
+                    if claimed.insert(&msg.id) && matching.len() == 1 {
                         found.insert(
                             msg.id.clone(),
                             Published {
@@ -217,10 +230,12 @@ pub(super) fn published_times(
                                 sent_at: msg.sent_at.clone(),
                             },
                         );
+                    } else {
+                        found.remove(&msg.id);
                     }
                 }
             }
-            found.len() == wanted.len()
+            false
         })?;
     }
     Ok(found)
@@ -476,6 +491,7 @@ pub(crate) fn filing_plan(
         rows.push(FilingRow {
             envelope,
             first_occurrence: *n == 1,
+            preview: raw.long_preview_row.is_some(),
             previous,
             key,
             legacy_hit: !known_twin_before && store.seen(room, &legacy),

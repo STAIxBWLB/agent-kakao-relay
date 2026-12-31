@@ -3,7 +3,7 @@ use agent_kakao_relay::{
     config::{ChatConfig, Config, KakaoConfig},
     import_export::{apply, plan, ExportRecord, Kind, Precision, Report},
     kakao::{self, KakaoClient, RawMessage},
-    poller, repair, state,
+    native, poller, repair, state,
 };
 use jiff::{civil::date, tz::TimeZone, SignedDuration, Timestamp};
 use serde_json::{json, Value};
@@ -73,6 +73,15 @@ impl Rig {
         self.seed_in(ROOM, SLUG, text, estimated, occurrence);
     }
 
+    // Expansion replaces the visible body after the native ID is assigned.
+    fn seed_expanded(&self, preview: &str, full: &str, estimated: bool) {
+        let file = self.seed_in(ROOM, SLUG, preview, estimated, 1);
+        let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        saved["message"]["text"] = full.into();
+        saved["message"]["text_truncated"] = false.into();
+        fs::write(file, saved.to_string()).unwrap();
+    }
+
     fn seed_in(
         &self,
         room: &str,
@@ -130,8 +139,12 @@ impl Rig {
         apply(&self.config, &self.state, SLUG, records, None, id)
     }
 
-    // The subprocess only serves synthetic rows. Disable all UI and helper discovery.
     fn poll(&self, records: &[ExportRecord]) -> usize {
+        self.poll_with_buttons(records, false)
+    }
+
+    // The subprocess only serves synthetic rows. Disable all UI and helper discovery.
+    fn poll_with_buttons(&self, records: &[ExportRecord], expand_buttons: bool) -> usize {
         static NO_UI: std::sync::Once = std::sync::Once::new();
         NO_UI.call_once(|| std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1"));
         let stub = self.tmp.path().join("stub");
@@ -155,21 +168,27 @@ esac
             .map(|(index, row)| {
                 let own = row.sender.as_deref() == Some(OWN);
                 let mut items = vec![
-                    json!({"role":"AXTextArea","value":row.text,"frame":{"x":120,"w":80}}),
+                    json!({"role":"AXTextArea","value":row.text,"frame":{"x":120,"y":0,"w":80,"h":40}}),
                     json!({"role":"AXStaticText","value":"12:00 AM","help":"9/11/26",
                        "frame":{"x":if own { 20 } else { 220 },"w":50}}),
                 ];
                 if !own {
                     items.push(json!({"role":"AXStaticText","value":row.sender}));
                 }
+                if expand_buttons {
+                    items.push(json!({"role":"AXButton","frame":{"x":120,"y":40,"w":80,"h":35}}));
+                }
                 json!({"index":index,"items":items})
             })
             .collect();
-        fs::write(
-            stub.with_extension("json"),
-            json!({"chat":ROOM, "rows":rows}).to_string(),
-        )
-        .unwrap();
+        let dump = json!({"chat":ROOM, "rows":rows}).to_string();
+        if expand_buttons {
+            let read = native::extract_messages(&native::parse_dump(&dump).unwrap(), 30);
+            for (raw, row) in read.messages.iter().zip(records) {
+                assert_eq!(raw.long_preview_row.is_some(), row.text.ends_with('…'));
+            }
+        }
+        fs::write(stub.with_extension("json"), dump).unwrap();
         let mut runtime = state::RuntimeInfo::default();
         let report = poller::poll_once(
             &self.config,
@@ -259,6 +278,178 @@ fn native_and_import_agree_on_midnight_twins_and_own_multiline_text() {
     );
     assert_eq!(native.apply(&records, &reverse.plan_id).unwrap().written, 0);
     assert_eq!(native.snapshot(), saved);
+}
+
+#[test]
+fn long_import_keeps_the_whole_text_and_numbers_twin_previews_like_native() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = format!("🙂  {}", "가|".repeat(248));
+    let preview = format!("{prefix}…");
+    let records = [
+        record(&prefix),
+        record(&format!("{prefix}{}", "b".repeat(300))),
+        record(&format!("{prefix}different tail")),
+    ];
+    let dry = rig.preview(&records);
+    assert_eq!(rig.apply(&records, &dry.plan_id).unwrap().written, 3);
+    let saved = rig.snapshot();
+    let by_id = messages(&saved);
+    let read = [record(&prefix), record(&preview), record(&preview)];
+    for (i, row) in read.iter().enumerate() {
+        let raw = RawMessage {
+            author: OTHER.into(),
+            body: row.text.clone(),
+            date: Some("2026-09-11".into()),
+            time_raw: "12:00 AM".into(),
+            ..Default::default()
+        };
+        let expected = kakao::build_envelope(
+            ROOM,
+            SLUG,
+            &raw,
+            &rig.config.now(),
+            [1, 1, 2][i],
+            kakao::ENGINE_NATIVE,
+        );
+        assert_eq!(by_id[&expected.message.id]["text"], records[i].text);
+    }
+    assert_eq!(rig.poll_with_buttons(&read, true), 0);
+    assert_eq!(rig.preview(&records).matched, 3);
+    assert_eq!(rig.snapshot(), saved);
+
+    let native = Rig::new();
+    assert_eq!(native.poll_with_buttons(&read, true), 3);
+    let before = native.snapshot();
+    let reverse = native.preview(&records);
+    assert_eq!(
+        (reverse.matched, reverse.ambiguous, reverse.missing),
+        (1, 2, 0)
+    );
+    assert_eq!(native.apply(&records, &reverse.plan_id).unwrap().written, 0);
+    assert_eq!(native.snapshot(), before);
+}
+
+#[test]
+fn long_import_refuses_a_split_surrogate_pair_and_retries_a_blocked_write() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = "z".repeat(499);
+    let records = [
+        record(&format!("{prefix}🙂more")),
+        record(&format!("{prefix}ab")),
+    ];
+    let dry = rig.preview(&records);
+    assert_eq!((dry.ambiguous, dry.missing), (1, 1));
+    let day = rig
+        .config
+        .sync_root()
+        .join("messages")
+        .join(SLUG)
+        .join("2026-09-11");
+    if !rustix::process::geteuid().is_root() {
+        let mode = fs::metadata(&day).unwrap().permissions();
+        fs::set_permissions(&day, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = rig.apply(&records, &dry.plan_id);
+        fs::set_permissions(&day, mode).unwrap();
+        assert!(result.unwrap_err().contains("Published 0 messages"));
+        assert_eq!(rig.preview(&records).plan_id, dry.plan_id);
+    }
+    assert_eq!(rig.apply(&records, &dry.plan_id).unwrap().written, 1);
+    let read = [record(&format!("{prefix}a…"))];
+    assert_eq!(rig.poll_with_buttons(&read, true), 0);
+    let repeated = rig.preview(&records);
+    assert_eq!(
+        (repeated.ambiguous, repeated.matched, repeated.missing),
+        (1, 1, 0)
+    );
+}
+
+#[test]
+fn long_unmarked_estimated_preview_at_another_minute_blocks_import() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = "z".repeat(500);
+    let preview = format!("{prefix}…");
+    let file = rig.seed_in(ROOM, SLUG, &preview, true, 1);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    saved["message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("text_truncated");
+    fs::write(file, saved.to_string()).unwrap();
+    let before = rig.snapshot();
+    let rows = [record(&format!("{prefix}complete"))];
+    let dry = rig.preview(&rows);
+    assert_eq!((dry.ambiguous, dry.missing, dry.times), (1, 0, 0));
+    assert_eq!(rig.apply(&rows, &dry.plan_id).unwrap().written, 0);
+    assert_eq!(rig.snapshot(), before);
+}
+
+#[test]
+fn long_estimate_matches_a_marked_preview_after_losing_the_ring() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = "a".repeat(500);
+    let preview = format!("{prefix}…");
+    let full = format!("{prefix}complete");
+    rig.seed_expanded(&preview, &full, true);
+    let before = rig.snapshot();
+    let exported = [record(&full)];
+    let dry = rig.preview(&exported);
+    assert_eq!((dry.times, dry.missing), (1, 0));
+    assert_eq!(rig.apply(&exported, &dry.plan_id).unwrap().written, 0);
+    let read = [record(&preview), record(&preview)];
+    assert_eq!(rig.poll_with_buttons(&read[..1], true), 0);
+    fs::remove_file(rig.state.join("dedupe.json")).unwrap();
+    assert_eq!(rig.poll_with_buttons(&read[..1], true), 0);
+    assert_eq!(rig.snapshot(), before);
+    assert_eq!(rig.preview(&exported).times, 0);
+    let times = rig
+        .config
+        .sync_root()
+        .join("messages")
+        .join(SLUG)
+        .join("times.jsonl");
+    assert_eq!(fs::read_to_string(times).unwrap().lines().count(), 1);
+    assert_eq!(rig.poll_with_buttons(&read, true), 1);
+    assert_eq!(rig.poll_with_buttons(&read, true), 0);
+}
+
+#[test]
+fn long_time_correction_cannot_cover_two_distinct_marked_previews() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = "x".repeat(498);
+    let preview = format!("{prefix}ab…");
+    let full = format!("{prefix}abcdef");
+    rig.seed_expanded(&preview, &full, true);
+    let rows = [record(&full)];
+    let dry = rig.preview(&rows);
+    assert_eq!(rig.apply(&rows, &dry.plan_id).unwrap().times, 1);
+    // Trimming the space before the ellipsis leaves two plausible prefixes.
+    let read = [record(&preview), record(&format!("{prefix}  …"))];
+    assert_eq!(rig.poll_with_buttons(&read, true), 2);
+    assert_eq!(rig.poll_with_buttons(&read, true), 0);
+}
+
+#[test]
+fn long_expansion_needs_a_marked_preview_and_a_matching_tail_on_import() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let prefix = "a".repeat(500);
+    let preview = format!("{prefix}…");
+    let full = format!("{prefix}complete");
+    rig.seed_expanded(&preview, &full, true);
+    let exported = [record(&full)];
+    let dry = rig.preview(&exported);
+    rig.apply(&exported, &dry.plan_id).unwrap();
+    assert_eq!(rig.poll(&[record(&preview)]), 1);
+
+    let dated = Rig::new();
+    dated.seed_expanded(&preview, &full, false);
+    let dry = dated.preview(&[record(&format!("{prefix}other"))]);
+    assert_eq!((dry.ambiguous, dry.matched, dry.missing), (1, 0, 0));
 }
 
 #[test]
@@ -698,6 +889,75 @@ fn a_conflict_is_consumed_once_and_an_old_repetition_stays_distinct() {
     );
     let next = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
     assert_eq!((next.matched, next.conflicts, next.missing), (2, 1, 0));
+}
+
+#[test]
+fn sibling_history_never_extends_the_selected_folders_range() {
+    let rig = Rig::new();
+    let file = rig.seed_in(ROOM, "old-z", "earlier", false, 1);
+    let earlier = "2026-09-10T00:00:00+09:00";
+    let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    old["message"]["sent_at"] = earlier.into();
+    fs::write(file, old.to_string()).unwrap();
+    let rows = [ExportRecord {
+        sent_at: Some(earlier.parse().unwrap()),
+        ..record("gap")
+    }];
+    for empty in [true, false] {
+        if !empty {
+            rig.seed("anchor", false, 1);
+        }
+        let dry = rig.preview(&rows);
+        assert_eq!((dry.out_of_range, dry.missing), (1, 0));
+    }
+    let since = Some(date(2026, 9, 10));
+    let extended = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
+    assert_eq!((extended.out_of_range, extended.missing), (0, 1));
+}
+
+#[test]
+fn sibling_copies_do_not_mask_a_local_match_or_time_correction() {
+    let rig = Rig::new();
+    rig.seed("exact", false, 1);
+    rig.seed("estimate", true, 1);
+    for text in ["exact", "estimate"] {
+        rig.seed_in(ROOM, "old-z", text, false, 1);
+    }
+    let rows = [record("exact"), record("estimate")];
+    let before = rig.snapshot();
+    let dry = rig.preview(&rows);
+    assert_eq!((dry.matched, dry.times, dry.other_folder), (2, 1, 0));
+    assert_eq!((dry.resaves, dry.ambiguous, dry.missing), (0, 0, 0));
+    assert_eq!(rig.apply(&rows, &dry.plan_id).unwrap().written, 0);
+    let repeated = rig.preview(&rows);
+    assert_eq!(
+        (repeated.matched, repeated.times, repeated.resaves),
+        (2, 0, 0)
+    );
+    assert_eq!(rig.snapshot(), before);
+    let twins = rig.preview(&[record("exact"), record("exact")]);
+    assert_eq!(
+        (twins.matched, twins.missing, twins.other_folder),
+        (1, 1, 0)
+    );
+}
+
+#[test]
+fn sibling_exact_match_precedes_a_nearby_local_conflict() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    rig.seed_in(ROOM, "old-z", "nearby", false, 1);
+    let raw = RawMessage {
+        author: OTHER.into(),
+        body: "nearby".into(),
+        date: Some("2026-09-11".into()),
+        time_raw: "12:01 AM".into(),
+        ..Default::default()
+    };
+    let near = kakao::build_envelope(ROOM, SLUG, &raw, &rig.config.now(), 1, kakao::ENGINE_NATIVE);
+    poller::write_envelope(&rig.config.sync_root(), &near).unwrap();
+    let dry = rig.preview(&[record("nearby"), record("nearby")]);
+    assert_eq!((dry.other_folder, dry.conflicts, dry.missing), (1, 1, 0));
 }
 
 #[test]

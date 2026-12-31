@@ -302,7 +302,7 @@ At startup the relay recovers any pending rename and loads or creates the config
 - `sender` is `(me)` for your own messages and `(unknown)` when the screen does not show who wrote it.
 - `sent_at` has minute precision. When `sent_at_estimated` is `true`, the date or time was inferred. Do not treat it as observed.
 - `attachments` holds `{"type": "photo" | "file", "name": ..., "path": null}`. The saved path of a file is in `media/captured.jsonl`.
-- `text_truncated: true` appears only when a long message could not be opened. `text` is then the 500-character preview.
+- `text_truncated: true` appears only when a long message could not be opened. `text` is then the preview of the first 500 UTF-16 code units followed by `…`.
 - New native messages use `agent-kakao-driver`. Existing `maru-kakao-driver` messages remain readable by polling, offline recovery and repair. The rename leaves IDs, `kakao-msg/v1` and `kakao-send/v1` unchanged.
 - `id` is made from room, minute, sender and text. Identical messages in one minute get different ids.
 
@@ -312,13 +312,13 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 ### Offline imports and time corrections
 
-The import core currently accepts structured records in tests only. There is no file parser or CLI command yet. It needs a unique room slug and maps the configured `kakao.own_name` to `(me)`. By default it covers the oldest through newest stored minute in that room. An explicit start date in the configured time zone can extend the lower bound. Without a stored message there is no range.
+The import core currently accepts structured records in tests only. There is no file parser or CLI command yet. It needs a unique room slug and maps the configured `kakao.own_name` to `(me)`. By default it covers the oldest through newest stored minute in the selected folder. An explicit start date in the configured time zone can extend the lower bound. If that folder is empty there is no range.
 
 The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
 
-The relay checks other folders for stored messages bearing the selected room title. It counts those matches separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
+The relay checks other folders for stored messages bearing the selected room title. A match in the selected folder takes priority. The relay counts matches found only in other folders separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
 
-Apply rechecks the plan under the repair and collection locks. Only missing messages are published, with `engine` set to `kakao-export` and the ID of the same dated native occurrence. After an interruption, preview again and apply the remaining work with the new plan ID.
+Apply rechecks the plan under the repair and collection locks. Only missing messages are published, with `engine` set to `kakao-export` and the ID of the same dated native occurrence. For long text, the ID and occurrence number use the [native preview](docs/native-reader.md#message-identity) and the message keeps the full text. After an interruption, preview again and apply the remaining work with the new plan ID.
 
 For an unambiguous match to an estimated time, the relay appends a line to `messages/<room-slug>/times.jsonl`. The original message file and ID stay unchanged. Readers must join each line to that room's message by its full `message_id` and use the supplied `sent_at` with the stated precision. A batch preserves all earlier bytes and publishes the complete suffix atomically.
 

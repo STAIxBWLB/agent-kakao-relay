@@ -122,7 +122,7 @@ The relay interprets dates and clock labels in the Mac time zone unless the top-
 
 ## Long messages
 
-KakaoTalk shows the first 500 characters of a long message, then `…`, with a button below it. The button has no title and no description. The reader recognises it by its place: directly below the text, at least as wide, 30 to 40 points high. An `…` alone is not enough, because people type it too.
+KakaoTalk shows the first 500 UTF-16 code units of a long message, then `…`, with a button below it. The button has no title and no description. The reader recognises it by its place: directly below the text, at least as wide, 30 to 40 points high. An `…` alone is not enough, because people type it too.
 
 `expand` presses that button, reads the full text from the dialog that opens, checks that it begins with the preview, and closes the dialog. It refuses if the rows changed since the read (`rows_sha256`). If it fails, the relay keeps the preview and sets `text_truncated: true`.
 
@@ -146,9 +146,11 @@ Collection and offline recovery also check the older pipe-separated ID. Since th
 
 The relay writes the message file before it saves the room's recent IDs. If that save fails or the local state becomes unreadable, a later read can reconstruct the recent IDs from published messages. For a dated message the relay checks its destination. For an estimate the same ID may appear under an earlier date, so it searches the room's date folders. The short hash in the filename narrows the search. Only a matching full ID restores the entry, using the original timestamp without counting a new message.
 
-Offline imports use this same numbering, even for records with identical seconds. A record with no sender or time, or with a possible cut in its text, never supplies a new message. After matching exact occurrences, the importer treats an unused same-text message within two minutes as a conflict if the sender or minute differs. It checks other folders for that room title without changing the selected destination.
+Offline imports use this same numbering, even for records with identical seconds. For text longer than 500 UTF-16 code units, the importer takes the first 500 units and appends `…` before normalization. Both the ID and the occurrence number use that preview. Two messages from the same sender in the same minute with identical previews get separate numbers even if their endings differ. The envelope keeps the full text. A cut through a surrogate pair makes the record ambiguous, so the importer skips it.
 
-A [time correction](../README.md#offline-imports-and-time-corrections) identifies the original estimate by full ID. Collection checks its sender and text against the dated occurrence in the corrected minute. Only a unique occurrence can receive a correction, so the next identical message in that minute retains its own ID. The original file and the correction together let a later read recover the dated ID after a failed save of the recent IDs.
+An estimated message that holds only the preview can also make a record ambiguous, even if the estimate falls in a different minute or lacks `text_truncated`. A record with no sender or time, or with a possible cut in its text, never supplies a new message. After matching exact occurrences, the importer treats an unused same-text message within two minutes as a conflict if the sender or minute differs. It checks other folders for that room title without changing the selected destination.
+
+A [time correction](../README.md#offline-imports-and-time-corrections) identifies the original estimate by full ID. Collection checks its sender and text against the dated occurrence in the corrected minute. A preview with an expand button can match the beginning of a saved expansion only when the match is unique in both directions. Only a unique occurrence can receive a correction, so the next identical message in that minute retains its own ID. The original file and the correction together let a later read recover the dated ID after a failed save of the recent IDs.
 
 A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
 
