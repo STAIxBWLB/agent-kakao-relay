@@ -2,7 +2,7 @@
 
 This is the agreement between a read-only KakaoTalk helper and a consumer that runs it, such as agent-channels. It answers [issue 79](https://github.com/STAIxBWLB/agent-kakao-relay/issues/79).
 
-**Nothing here was tried on a real KakaoTalk, and no program speaks this protocol yet.** Only the parts that need no KakaoTalk exist, as the library [`ReaderCore`](../helpers/agent-kakao-driver/Sources/ReaderCore/ReaderCore.swift): the arguments, the answer lines, the window token and the dump. [Issue 97](https://github.com/STAIxBWLB/agent-kakao-relay/issues/97) tracks the rest. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
+**Nothing here was tried on a real KakaoTalk.** The helper exists as source only, as `agent-kakao-reader`: its order of checks and its answers are in the library [`ReaderCore`](../helpers/agent-kakao-driver/Sources/ReaderCore) and tested against an invented KakaoTalk, and its [shell](../helpers/agent-kakao-driver/Sources/agent-kakao-reader/main.swift), which reads the real one, is only compiled. It is not signed, not in any release and not installed by anything. [Issue 97](https://github.com/STAIxBWLB/agent-kakao-relay/issues/97) tracks it. The current driver, its commands and its output stay as [native-reader.md](native-reader.md) describes them, and the relay keeps using them.
 
 Samples for every action and every error tag are in [`cases.json`](../helpers/agent-kakao-driver/Tests/Fixtures/reader-v1/cases.json). All of them are invented. Each case has the arguments, the exit code, the exact output and what the consumer does with it. `helper_version` at the top is the version in the consumer's pin. `received_at`, at the top or in a case, is when the consumer got a read. `previous_scan_id` is the last `scan_id` of the cycle, and `after` names the case that came just before:
 
@@ -76,13 +76,19 @@ The consumer stops when `running` is `false` or one of the other two is `true`. 
 
 ## Room titles
 
-`--title` is the title in the chat list. `open` compares it with every row of the whole list, in Unicode NFC and without KakaoTalk's room-kind label. Exactly one row must match.
+`--title` is the title in the chat list. `open` compares it with every row of the whole list, in Unicode NFC and without KakaoTalk's room-kind label. Several spaces in a row count as one, and spaces at the ends do not count. Exactly one row must match.
 
-- Two or more matches: `[AMBIGUOUS]`.
+The list counts only once two passes in a row gave the same rows and titles, one downwards and one upwards, because a room that moves during a pass can be missed by it. The rows must also be the same at the start and the end of each pass. This does not cover a room that moves again and again in step with the reads, or one that takes over an existing row after the last pass.
+
+KakaoTalk puts the room kind before some titles, in a text that Accessibility gives but the list does not show. A title counts as read only when the shown text confirms where it starts. If that text cannot be read, or is only a number or a date, the title is not known.
+
+The title is the first text of a row. If that text is only a number or a date, or the row has no text, the title is not known either. The helper does not go on to a later text, which can be a member count, a date or a badge. So one room that is named only with a number or a date makes `open` answer `[LIST_UNREADABLE]` for every room, also for one whose title appears twice. Only a text that is a number or a date as a whole counts: `Sep 16` is not known, `Marketing 2` is a title. A date has a month from 1 to 12 and a day from 1 to 31, and a time an hour up to 23 and a minute up to 59, so `2.0.0` and `25:61` are titles too.
+
+- Two or more matches, and every title is known: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.
-- The list could not be read to its end: `[LIST_UNREADABLE]`. This is not evidence that the room is missing.
+- The list could not be read to its end, a title in it is not known, it kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
 
-Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus and exactly that row is selected. If the selection has changed, it answers `[REFUSED]`. Before it returns, the room's window must have the focus, also when it was already open.
+Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. Before it returns, the room's window must have the focus, also when it was already open.
 
 The title of the room's own window is not compared with `--title`, because group windows can show another name. The helper identifies the window by the selection that opened it. `chat` in the dump repeats the bytes of `--title`.
 
@@ -100,11 +106,13 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 ## Open, failure and close
 
-- A refused `open` closes the window only if that same call opened it. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
+- A refused `open` closes the window only if that same call opened it. It does so only when exactly one window was added, hidden ones included. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
 - This cannot hold when the helper is killed. The helper's deadline is shorter than the consumer's limit so that this stays rare.
 - A later `open` of the room takes over a window that is still open. It promises the same window, but not the same `window_id`.
 - **A window that was already open is never closed.** The helper cannot tell a window left by a killed call from one the user opened. For both, `close` checks the window, leaves it alone and answers `closed: false`. At most one window per room stays behind.
-- `closed` is `true` only after the window has disappeared.
+- `closed` is `true` only after the window has disappeared, also from the list of hidden windows. If KakaoTalk only hides a window that is closed, `close` answers `[WINDOW_LEFT_OPEN]`. That has not been tried yet.
+- If a window was added and another one has the focus, `open` refuses.
+- If the Return adds no window and another room's window that was already open gets the focus, `open` takes it for the room's window. It cannot tell the two apart.
 
 ## Read
 
@@ -123,7 +131,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 | `transcript` | frame of the message area: `x`, `y`, `w`, `h` |
 | `rows` | list of `index`, `frame` and `items` |
 
-An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. The consumer decides about a role it does not know.
+An item has `role`, `frame` and any of `value`, `title`, `description`, `help` and `file_field`. Text and roles are passed on as KakaoTalk exposes them. Only the containers `AXRow` and `AXCell` are left out, and their contents are listed. What is inside a button, a link or an image is not listed. The consumer decides about a role it does not know.
 
 KakaoTalk can list an element before it is drawn. In that case:
 

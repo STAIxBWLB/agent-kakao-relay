@@ -212,7 +212,7 @@ public func chatsLine(rows: [RowRead], reachedEnd: Bool, fetchedAt: Date) throws
     struct Result: Encodable { let fetchedAt: String, complete: Bool, rows: [Row] }
     var complete = reachedEnd && rows.count <= 200
     var listed: [Row] = []
-    for (index, row) in rows.enumerated() where row != .untitled {
+    for (index, row) in rows.enumerated() {
         if let title = row.title, isTitle(title), listed.count < 200 {
             listed.append(Row(index: index, title: title))
         } else {
@@ -354,4 +354,108 @@ public func readLine(
     guard dump.utf8.count <= 1024 * 1024 else { throw Refusal.dumpTooLarge }
     return try json(
         Answer(action: "read", result: Result(windowId: windowID, scanId: scanID, dump: dump)))
+}
+
+// MARK: - the chat list
+
+/// The title that a row shows, or nil when it is not certain. KakaoTalk puts the kind of some rooms
+/// before the title, in the value only (see `valueHasLabel`). `characters` is how many are shown, and
+/// `shown` reads them. The driver keeps the whole value when it cannot tell. Here that would hide a
+/// second room of the same title.
+public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) -> String? {
+    guard let characters, characters > 0 else { return value.contains(", ") ? nil : value }
+    if characters == value.utf16.count { return value }
+    guard let shown = shown(), shown.utf16.count == characters, value.hasSuffix(", " + shown) else {
+        return nil
+    }
+    return shown
+}
+
+/// Whether a text is as a whole a count or a date as the chat list shows it, so that it could be
+/// the member count or the date of a row without a title. The driver's `looksLikeTimestampOrDate`
+/// also takes titles such as `Marketing 2`. It can go on to the next text. Here a title that is not
+/// known stops the whole list.
+public func isCountOrDate(_ text: String) -> Bool {
+    let hour = "(?:[01]?[0-9]|2[0-3])", hour12 = "(?:0?[0-9]|1[0-2])", minute = "[0-5][0-9]"
+    let month = "(?:0?[1-9]|1[0-2])", day = "(?:0?[1-9]|[12][0-9]|3[01])", year = "(?:[0-9]{2}|[0-9]{4})"
+    let marker = "(?:am|pm|오전|오후)"
+    let clock = "\(hour):\(minute)|\(marker)\\s*\(hour12):\(minute)|\(hour12):\(minute)\\s*\(marker)"
+    let dayName = "today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|오늘|어제|[월화수목금토일]요일"
+    let monthName =
+        "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+        + "|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?"
+    let date =
+        "\(monthName)\\s+\(day)(?:,\\s*[0-9]{4})?|(?:\(year)년\\s*)?\(month)월\\s*\(day)일"
+        + "|\(year)([-./])\\s*\(month)\\1\\s*\(day)\\.?"
+        + "|(?:\(month)([-./])\\s*\(day)|\(day)([-./])\\s*\(month))(?:\\2|\\3)\\s*\(year)\\.?"
+    return text.precomposedStringWithCanonicalMapping.range(
+        of: "^\\s*(?:[0-9]+|\(clock)|\(dayName)|\(date))\\s*$",
+        options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// KakaoTalk answers for these with attributes of their own. Nothing in them is a text to read.
+public let opaqueRoles: Set = ["AXButton", "AXLink", "AXImage"]
+
+/// One element inside a row of the chat list.
+public struct RowPart<E> {
+    let role: String, value: String?, otherLabels: [String], characters: Int?, children: [E]
+    let shown: () -> String?
+
+    public init(
+        role: String, value: String?, otherLabels: [String] = [], characters: Int?, children: [E],
+        shown: @escaping () -> String?
+    ) {
+        (self.role, self.value, self.otherLabels) = (role, value, otherLabels)
+        (self.characters, self.children, self.shown) = (characters, children, shown)
+    }
+}
+
+/// The title of a row, from the elements in it. It is the first text of the row. When that one is
+/// not certain to be a title, no later one is taken: a member count, a date or a badge such as
+/// `300+` follows. `part` is nil for an element that could not be read.
+public func rowTitle<E>(_ elements: [E], part: (E) -> RowPart<E>?) -> RowRead {
+    /// nil if there is no text.
+    func first(_ elements: [E], depth: Int) -> RowRead? {
+        // What is left out can be the title.
+        if depth > 4 { return elements.isEmpty ? nil : .unreadable }
+        for element in elements {
+            guard let part = part(element) else { return .unreadable }
+            if part.role == "AXStaticText" {
+                let blank = { (text: String) in text.allSatisfy(\.isWhitespace) }
+                // The room-kind label is in the value only.
+                let title =
+                    if let value = part.value, !blank(value) {
+                        shownTitle(value, characters: part.characters, shown: part.shown)
+                    } else {
+                        part.otherLabels.first { !blank($0) }
+                    }
+                guard let title, !blank(title), !isCountOrDate(title) else { return .unreadable }
+                return .title(normalizedTitle(title))
+            }
+            if opaqueRoles.contains(part.role) { continue }
+            if let read = first(part.children, depth: depth + 1) { return read }
+        }
+        return nil
+    }
+    return first(elements, depth: 1) ?? .unreadable
+}
+
+/// The rows among the children of a list, or nil when the role of one is not known. It could be a
+/// row, and a list that lacks one is not the whole list.
+public func rowsAmong<E>(_ children: [E], role: (E) -> String?) -> [E]? {
+    let roles = children.map(role)
+    return roles.contains(nil) ? nil : zip(children, roles).filter { $1 == "AXRow" }.map(\.0)
+}
+
+/// Whether the chat window can be in a search. KakaoTalk has the field only then, also while it
+/// is empty, as a child of the window or one level deeper. Looking further would visit every row.
+public func mayBeSearching<E>(
+    _ window: E, children: (E) -> [E]?, role: (E) -> String?, depth: Int = 0
+) -> Bool {
+    guard let inner = children(window) else { return true }
+    return inner.contains { child in
+        guard let found = role(child) else { return true }
+        return found == "AXTextField"
+            || depth < 1 && mayBeSearching(child, children: children, role: role, depth: depth + 1)
+    }
 }

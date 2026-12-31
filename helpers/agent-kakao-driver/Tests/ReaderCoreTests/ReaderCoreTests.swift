@@ -161,7 +161,7 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
         let listed = try #require(result["rows"] as? [NSDictionary])
         return (result["complete"] as! Bool, listed.map { $0["index"] as! Int })
     }
-    #expect(try result([.title("Reed"), .untitled, .title("Reed")]) == (true, [0, 2]))
+    #expect(try result([.title("Reed"), .untitled, .title("Reed")]) == (false, [0, 2]))
     #expect(try result([.title("Reed")], reachedEnd: false) == (false, [0]))
     #expect(try result([.unreadable, .title("Reed")]) == (false, [1]))
     #expect(try result([.title("a\nb"), .title("Reed")]) == (false, [1]))
@@ -271,4 +271,130 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
 @Test func timesAreNeverRoundedUp() {
     #expect(timestamp(date) == "2026-01-10T02:45:01.000Z")
     #expect(timestamp(date.addingTimeInterval(0.9999)) == "2026-01-10T02:45:01.999Z")
+}
+
+@Test func aListWithAnUnknownChildIsNotTheWholeList() {
+    let roles = [1: "AXRow", 2: "AXColumn", 3: "AXRow"]
+    #expect(rowsAmong([1, 2, 3]) { roles[$0] } == [1, 3])
+    #expect(rowsAmong([1, 4, 3]) { roles[$0] } == nil)
+    #expect(rowsAmong([Int]()) { roles[$0] } == [])
+}
+
+@Test func aRowTitleIsOnlyWhatTheRowShows() {
+    let value = "Team Chat, Garden Club"
+    #expect(shownTitle(value, characters: 11) { "Garden Club" } == "Garden Club")
+    // Shown as a whole, so the label is part of the title. The text is not asked for.
+    #expect(shownTitle(value, characters: value.utf16.count) { nil } == value)
+    #expect(shownTitle("Garden Club", characters: nil) { nil } == "Garden Club")
+    #expect(shownTitle("Team Chat, Marketing 2", characters: 11) { "Marketing 2" } == "Marketing 2")
+    // Not known: no text, one of another length or that is not the ending, and no number or one
+    // that is too large.
+    #expect(shownTitle(value, characters: 11) { nil } == nil)
+    #expect(shownTitle(value, characters: 11) { "Club" } == nil)
+    #expect(shownTitle(value, characters: 11) { "Garden Clan" } == nil)
+    #expect(shownTitle(value, characters: 4) { "Club" } == nil)
+    #expect(shownTitle(value, characters: 4) { "Garden Club" } == nil)
+    #expect(shownTitle(value, characters: nil) { "Garden Club" } == nil)
+    #expect(shownTitle(value, characters: 0) { "" } == nil)
+    #expect(shownTitle(value, characters: value.utf16.count + 1) { value } == nil)
+}
+
+@Test func onlyAWholeCountOrDateIsNotATitle() {
+    for label in [
+        "2026", " 71 ", "Yesterday", "어제", "monday", "월요일", "9:15 AM", "9:15\u{202f}pm", "오후 3:22", "15:22",
+        "Sep 16", "sept. 6", "March 2", "May 5, 2026", "9월 16일", "2026년 9월 16일", "2026-09-16", "2026. 9. 16.",
+        "9/16/26", "16/9/2026", "16.9.26.", "26-1-31", "0:00", "23:59", "12:59 AM", "Dec 31", "12월 31일",
+        "9월 16일".decomposedStringWithCanonicalMapping,
+    ] { #expect(isCountOrDate(label), "\(label)") }
+    // The labels that the driver's tests and the relay's time reader know, on both sides of a time.
+    for label in ["2026-08-14", "2026.08.14", "Aug 14", "오늘", "Monday", "Yesterday", "8월 14일", "23:59"] {
+        #expect(looksLikeTimestampOrDate(label) && isCountOrDate(label), "\(label)")
+    }
+    for marker in ["AM", "PM", "am", "pm", "오전", "오후", "오후".decomposedStringWithCanonicalMapping] {
+        for hour in 0...12 {
+            for space in [" ", "", "\u{202f}"] {
+                for time in ["\(hour):00", "\(hour):59"] {
+                    #expect(isCountOrDate(marker + space + time), "\(marker)\(space)\(time)")
+                    #expect(isCountOrDate(time + space + marker), "\(time)\(space)\(marker)")
+                }
+            }
+        }
+    }
+    for title in [
+        "Marketing 2", "Marketing 2026", "Junior 3", "1팀 월간 일정", "9월 16일 모임", "Sep 16 trip", "Team 3:4",
+        "3:4", "Book club 9:15", "2026 class", "Monday club", "월요일 모임", "v 1.2.3", "1.2-3", "300+", "March",
+        "Mayor 5", "Friday 5", "", "2.0.0", "2.1.1", "25:61", "24:00", "9:60", "13:05 PM", "오후 13:05", "13:05 오후", "1:59 오후 모임",
+        "2026/14/5", "2026. 0. 9.", "2026/6/32", "13/13/26", "9/0/26", "9/16-26", "123.4.5", "Sep 0",
+        "Sep 32", "0월 1일", "13월 1일", "9월 32일", "202년 9월 16일",
+    ] { #expect(!isCountOrDate(title), "\(title)") }
+}
+
+@Test func theTitleOfARowIsItsFirstTextOrNotKnown() {
+    // The shape of a captured row: the title, the members, the date, the preview and the badge.
+    func text(
+        _ value: String?, characters: Int? = nil, shown: @escaping () -> String? = { nil }
+    ) -> RowPart<Int> {
+        RowPart(role: "AXStaticText", value: value, characters: characters, children: [], shown: shown)
+    }
+    func other(_ role: String, _ children: [Int] = []) -> RowPart<Int> {
+        RowPart(role: role, value: nil, characters: nil, children: children) { nil }
+    }
+    func read(_ title: RowPart<Int>?, badge: String = "300+") -> RowRead {
+        let parts: [Int: RowPart<Int>?] = [
+            0: other("AXCell", [1, 2, 3, 4, 5, 6]), 1: other("AXButton", [9]), 2: title, 3: text("10"),
+            4: text("Sep 16"), 5: other("AXTextArea"), 6: text(badge), 9: text("Not a title"),
+        ]
+        return rowTitle([0]) { parts[$0]! }
+    }
+    #expect(read(text("Garden  Club ")) == .title("Garden Club"))
+    #expect(read(text("Marketing 2")) == .title("Marketing 2"))
+    #expect(read(text("2.0.0")) == .title("2.0.0"))
+    #expect(read(text("Team Chat, 25:61", characters: 5) { "25:61" }) == .title("25:61"))
+    #expect(read(text("1팀 월간 일정")) == .title("1팀 월간 일정"))
+    #expect(read(text("Team Chat, 2026", characters: 4) { "2026" }) == .unreadable)
+    #expect(read(text("1:59 오후")) == .unreadable)
+    #expect(read(text("Team Chat, 1:59 오후", characters: 7) { "1:59 오후" }) == .unreadable)
+    #expect(read(text("Team Chat,  ", characters: 1) { " " }) == .unreadable)
+    // With and without a later text that reads as a title.
+    for badge in ["300+", "71"] {
+        for title in ["2026", "300", "Sep 16", " ", nil] {
+            #expect(read(text(title), badge: badge) == .unreadable, "\(title ?? "nil"), \(badge)")
+        }
+        #expect(read(text("Team Chat, 2026", characters: 4), badge: badge) == .unreadable)
+        #expect(read(nil, badge: badge) == .unreadable)
+    }
+    // An element that could not be read, or one that is nested deeper than the walk goes, before a
+    // text that reads as a title.
+    #expect(rowTitle([1, 2]) { $0 == 1 ? nil : text("300+") } == .unreadable)
+    #expect(rowTitle([1, 2]) { $0 == 1 ? other("AXGroup", [1]) : text("300+") } == .unreadable)
+    // No text at all.
+    #expect(rowTitle([0]) { _ in other("AXImage") } == .unreadable)
+    #expect(rowTitle([Int]()) { _ in nil } == .unreadable)
+    let described = RowPart<Int>(
+        role: "AXStaticText", value: "", otherLabels: ["", "Garden Club"], characters: 0, children: []
+    ) { nil }
+    #expect(rowTitle([0]) { _ in described } == .title("Garden Club"))
+}
+
+@Test func aSearchIsRuledOutOnlyByACompleteLook() {
+    // Window 0 with 1 and 2 in it, 3 in 2 and 4 in 3.
+    func searching(_ field: Int?, unread: Int? = nil, noRole: Int? = nil) -> Bool {
+        let children = [0: [1, 2], 2: [3], 3: [4]]
+        return mayBeSearching(
+            0, children: { $0 == unread ? nil : children[$0] ?? [] },
+            role: { $0 == noRole ? nil : $0 == field ? "AXTextField" : "AXGroup" })
+    }
+    #expect(!searching(nil))
+    for level in 1...3 {
+        #expect(searching(level))
+        #expect(searching(nil, noRole: level))
+    }
+    for level in 0...2 { #expect(searching(nil, unread: level)) }
+    // Not so deep: every row would be visited.
+    #expect(!searching(4))
+}
+
+@Test func spacesInATitleCountAsOne() {
+    #expect(exactTitleRows([normalizedTitle("Book  club ")], title: "Book club") == [0])
+    #expect(exactTitleRows(["Book club"], title: " Book  club") == [0])
 }

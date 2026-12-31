@@ -1,0 +1,402 @@
+// The read-only helper of docs/reader-protocol.md: one action, one line, then it exits.
+// ReaderCore holds the order of the checks. This file reads KakaoTalk through Accessibility, with
+// small copies of what agent-kakao-driver does, and has the only calls that change something in it.
+import AppKit
+import ApplicationServices
+import DriverCore
+import ReaderCore
+
+/// Not released.
+let version = "1.0.0"
+
+// MARK: - the one line
+
+/// Only the first line is printed, from whichever thread comes first.
+final class Output: @unchecked Sendable {
+    private let lock = NSLock()
+    private var afterDeadline = Refusal.timeout
+
+    func finish(_ line: String, _ code: Int32) -> Never {
+        lock.lock()  // never unlocked: the process ends here
+        let bytes = Array((line + "\n").utf8)
+        var sent = 0
+        while sent < bytes.count {
+            // A pipe can take less than it is given.
+            let count = bytes[sent...].withUnsafeBytes { write(STDOUT_FILENO, $0.baseAddress, $0.count) }
+            if count < 0 && errno == EINTR { continue }
+            if count <= 0 { exit(1) }
+            sent += count
+        }
+        exit(code)
+    }
+
+    func finish(_ refusal: Refusal) -> Never { finish(refusal.line, refusal.exitCode) }
+
+    /// From here on a window can be open that nobody would close.
+    func returnIsPressed() {
+        lock.lock()
+        afterDeadline = .windowLeftOpen
+        lock.unlock()
+    }
+
+    func startDeadline(_ seconds: Double) {
+        Thread.detachNewThread { [self] in
+            Thread.sleep(forTimeInterval: seconds)
+            lock.lock()
+            let refusal = afterDeadline
+            lock.unlock()
+            finish(refusal)
+        }
+    }
+}
+
+// MARK: - reading Accessibility
+
+/// The attributes the element has, or nil when one of them could not be read.
+func attributes(_ element: AXUIElement, _ names: [String]) -> [String: AnyObject]? {
+    var raw: CFArray?
+    guard
+        AXUIElementCopyMultipleAttributeValues(
+            element, names as CFArray, AXCopyMultipleAttributeOptions(), &raw) == .success,
+        let values = raw as? [AnyObject], values.count == names.count
+    else { return nil }
+    var found: [String: AnyObject] = [:]
+    for (name, value) in zip(names, values) {
+        // A missing attribute comes as an error in a box, or as a null.
+        if let boxed = boxed(value, .axError) {
+            var error = AXError.success
+            guard AXValueGetValue(boxed, .axError, &error),
+                error == .attributeUnsupported || error == .noValue
+            else { return nil }
+        } else if !(value is NSNull) {
+            found[name] = value
+        }
+    }
+    return found
+}
+
+func boxed(_ value: AnyObject?, _ type: AXValueType) -> AXValue? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    let boxed = unsafeBitCast(value, to: AXValue.self)
+    return AXValueGetType(boxed) == type ? boxed : nil
+}
+
+func element(_ value: AnyObject?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(value, to: AXUIElement.self)
+}
+
+/// An empty list when the element has none, nil when the read failed.
+func elements(_ element: AXUIElement, _ name: String) -> [AXUIElement]? {
+    guard let found = attributes(element, [name]) else { return nil }
+    guard let value = found[name] else { return [] }
+    return value as? [AXUIElement]
+}
+
+func text(_ element: AXUIElement, _ name: String) -> String? {
+    attributes(element, [name])?[name] as? String
+}
+
+func rect(_ attributes: [String: AnyObject]) -> CGRect? {
+    var origin = CGPoint.zero
+    var size = CGSize.zero
+    guard let position = boxed(attributes["AXPosition"], .cgPoint),
+        let extent = boxed(attributes["AXSize"], .cgSize),
+        AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(extent, .cgSize, &size)
+    else { return nil }
+    return CGRect(origin: origin, size: size)
+}
+
+func rect(_ element: AXUIElement) -> CGRect? {
+    attributes(element, ["AXPosition", "AXSize"]).flatMap(rect)
+}
+
+func frame(_ rect: CGRect?) -> ReaderCore.Frame? {
+    rect.flatMap { Frame(x: $0.origin.x, y: $0.origin.y, w: $0.width, h: $0.height) }
+}
+
+func firstDescendant(of element: AXUIElement, role: String, depth: Int = 0) -> AXUIElement? {
+    if depth > 8 { return nil }
+    for child in elements(element, "AXChildren") ?? [] {
+        if text(child, "AXRole") == role { return child }
+        if let found = firstDescendant(of: child, role: role, depth: depth + 1) { return found }
+    }
+    return nil
+}
+
+func tableRows(_ table: AXUIElement) -> [AXUIElement]? {
+    guard let rows = elements(table, "AXRows") else { return nil }
+    if !rows.isEmpty { return rows }
+    return elements(table, "AXChildren").flatMap { rowsAmong($0) { text($0, "AXRole") } }
+}
+
+// MARK: - KakaoTalk
+
+struct KakaoTalk: Screen {
+    let app: NSRunningApplication?
+    let root: AXUIElement
+    let output: Output
+
+    init(output: Output) {
+        self.output = output
+        app = NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier?.lowercased().contains("kakaotalk") == true
+                || $0.localizedName == "KakaoTalk"
+        }
+        root = AXUIElementCreateApplication(app?.processIdentifier ?? 0)
+        // For every element of this process: a stalled KakaoTalk then costs one call.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+    }
+
+    /// Does not ask for the permission.
+    func isTrusted() -> Bool { AXIsProcessTrusted() }
+
+    func process() -> (id: Int32, started: UInt64)? {
+        guard let id = app?.processIdentifier else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(id, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return (id, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+
+    /// Asked through Accessibility: the answer of NSWorkspace gets old without a run loop.
+    func isFront() -> Bool {
+        guard let app else { return false }
+        var id: pid_t = 0
+        let system = attributes(AXUIElementCreateSystemWide(), ["AXFocusedApplication"])
+        if let focused = element(system?["AXFocusedApplication"]),
+            AXUIElementGetPid(focused, &id) == .success
+        {
+            return id == app.processIdentifier
+        }
+        return attributes(root, ["AXFrontmost"])?["AXFrontmost"] as? Bool == true
+    }
+
+    func hasDialog(on window: AXUIElement?) -> Bool? {
+        guard var all = windows() else { return nil }
+        // The focus can be on a sheet, which is not in the list of windows.
+        if let window, !all.contains(window) { all.append(window) }
+        let shapes = all.map { window -> WindowSummary? in
+            guard let found = attributes(window, ["AXRole", "AXSubrole", "AXTitle"]),
+                let role = found["AXRole"] as? String
+            else { return nil }
+            return WindowSummary(
+                role: role, subrole: found["AXSubrole"] as? String,
+                title: found["AXTitle"] as? String)
+        }
+        // No window asked about: no sheet to look for.
+        let sheet = window.map { window in
+            sheetPresent(
+                childRoles: elements(window, "AXChildren")?.map { text($0, "AXRole") })
+        } ?? false
+        guard let refusal = dialogRefusal(roomHasSheet: sheet, windows: shapes) else { return false }
+        // The ending of a refusal for which there was only a failed read, and no dialog.
+        return refusal.hasSuffix("(a read failed)") ? nil : true
+    }
+
+    func windows() -> [AXUIElement]? { elements(root, "AXWindows") }
+
+    func focusedWindow() -> AXUIElement? {
+        element(attributes(root, ["AXFocusedWindow"])?["AXFocusedWindow"])
+    }
+
+    func mainWindow() -> AXUIElement? {
+        windows()?.first {
+            text($0, "AXTitle") == "KakaoTalk" && text($0, "AXSubrole") == "AXStandardWindow"
+        }
+    }
+
+    /// An empty title when the window has none.
+    func title(of window: AXUIElement) -> String? {
+        attributes(window, ["AXTitle"]).map { $0["AXTitle"] as? String ?? "" }
+    }
+
+    func frame(of window: AXUIElement) -> CGRect? { rect(window) }
+
+    /// Needs no Screen Recording permission: only titles would.
+    func serverWindows(_ options: CGWindowListOption) -> [[String: Any]]? {
+        guard let app, let all = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        return all.filter {
+            $0[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier
+                && $0[kCGWindowLayer as String] as? Int == 0
+        }
+    }
+
+    func shownWindows() -> [(number: Int, frame: CGRect)]? {
+        serverWindows([.optionOnScreenOnly, .excludeDesktopElements])?.compactMap { info in
+            guard let number = info[kCGWindowNumber as String] as? Int,
+                let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                let frame = CGRect(dictionaryRepresentation: bounds)
+            else { return nil }
+            return (number, frame)
+        }
+    }
+
+    func windowNumbers() -> Set<Int>? {
+        serverWindows(.optionAll).map { Set($0.compactMap { $0[kCGWindowNumber as String] as? Int }) }
+    }
+
+    func chatList(in main: AXUIElement) -> AXUIElement? {
+        let reader = TabReader<AXUIElement>(read: attributes, decodeElement: { element($0) }) {
+            rect($0)
+        }
+        let result = reader.inspect(window: main)
+        guard result.info.tab == .chats,
+            !mayBeSearching(main, children: { elements($0, "AXChildren") }, role: { text($0, "AXRole") })
+        else { return nil }
+        return result.table
+            ?? firstDescendant(of: main, role: "AXScrollArea").flatMap {
+                firstDescendant(of: $0, role: "AXTable")
+            }
+    }
+
+    func rows(of list: AXUIElement) -> [AXUIElement]? { tableRows(list) }
+
+    func title(ofRow row: AXUIElement) -> RowRead {
+        elements(row, "AXChildren").map { rowTitle($0, part: part) } ?? .unreadable
+    }
+
+    func part(_ element: AXUIElement) -> RowPart<AXUIElement>? {
+        guard
+            let found = attributes(
+                element,
+                ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXNumberOfCharacters", "AXChildren"]),
+            let role = found["AXRole"] as? String
+        else { return nil }
+        let characters = found["AXNumberOfCharacters"] as? Int
+        return RowPart(
+            role: role, value: found["AXValue"] as? String,
+            otherLabels: ["AXTitle", "AXDescription"].compactMap { found[$0] as? String },
+            characters: characters, children: found["AXChildren"] as? [AXUIElement] ?? []
+        ) {
+            var range = CFRange(location: 0, length: characters ?? 0)
+            var shown: CFTypeRef?
+            guard let argument = AXValueCreate(.cfRange, &range),
+                AXUIElementCopyParameterizedAttributeValue(
+                    element, "AXStringForRange" as CFString, argument, &shown) == .success
+            else { return nil }
+            return shown as? String
+        }
+    }
+
+    func hasFocus(_ list: AXUIElement) -> Bool {
+        element(attributes(root, ["AXFocusedUIElement"])?["AXFocusedUIElement"]) == list
+    }
+
+    func selectedRows(of list: AXUIElement) -> [AXUIElement]? { elements(list, "AXSelectedRows") }
+
+    func messageArea(of window: AXUIElement) -> Capture? {
+        guard let area = firstDescendant(of: window, role: "AXScrollArea"),
+            let transcript = agent_kakao_reader.frame(rect(area)),
+            let table = firstDescendant(of: area, role: "AXTable"),
+            let all = elements(table, "AXChildren")
+        else { return nil }
+        var disturbed = false
+        func nodes(_ elements: [AXUIElement], depth: Int) -> [Node] {
+            if depth > 4 {
+                // What is left out can be a text.
+                if !elements.isEmpty { disturbed = true }
+                return []
+            }
+            return elements.map { element in
+                let found = attributes(
+                    element,
+                    [
+                        "AXRole", "AXValue", "AXTitle", "AXDescription", "AXHelp", "AXPosition",
+                        "AXSize", "AXChildren",
+                    ])
+                if found == nil { disturbed = true }
+                let role = found?["AXRole"] as? String
+                let children = found?["AXChildren"] as? [AXUIElement] ?? []
+                return Node(
+                    Item(
+                        role: role, frame: agent_kakao_reader.frame(found.flatMap(rect)),
+                        value: found?["AXValue"] as? String, title: found?["AXTitle"] as? String,
+                        description: found?["AXDescription"] as? String,
+                        help: found?["AXHelp"] as? String),
+                    children: opaqueRoles.contains(role ?? "") ? [] : nodes(children, depth: depth + 1))
+            }
+        }
+        // As many of the last rows as the driver reads.
+        let first = max(0, all.count - readRowCount(limit: 30))
+        let rows = all.indices.dropFirst(first).map { index -> Row in
+            let found = attributes(all[index], ["AXPosition", "AXSize", "AXChildren"])
+            if found == nil { disturbed = true }
+            return Row(
+                index: index, frame: agent_kakao_reader.frame(found.flatMap(rect)),
+                contents: nodes(found?["AXChildren"] as? [AXUIElement] ?? [], depth: 1))
+        }
+        return Capture(transcript: transcript, rows: rows, disturbed: disturbed)
+    }
+
+    // MARK: all that the reader does to KakaoTalk
+
+    func activate() {
+        if #available(macOS 14.0, *) {
+            app?.activate()
+        } else {
+            app?.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+
+    func raise(_ main: AXUIElement) { AXUIElementPerformAction(main, "AXRaise" as CFString) }
+
+    func focus(_ list: AXUIElement) {
+        AXUIElementSetAttributeValue(list, "AXFocused" as CFString, kCFBooleanTrue)
+    }
+
+    func select(_ row: AXUIElement, in list: AXUIElement) {
+        if AXUIElementSetAttributeValue(row, "AXSelected" as CFString, kCFBooleanTrue) != .success {
+            AXUIElementSetAttributeValue(list, "AXSelectedRows" as CFString, [row] as CFArray)
+        }
+    }
+
+    func pressReturn() {
+        guard let app, let source = CGEventSource(stateID: .combinedSessionState),
+            let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false)
+        else { return }
+        output.returnIsPressed()
+        down.postToPid(app.processIdentifier)
+        up.postToPid(app.processIdentifier)
+    }
+
+    /// Only the close button. The cancel action of one of KakaoTalk's windows closes another.
+    func pressClose(_ window: AXUIElement) {
+        let button = elements(window, "AXChildren")?.first {
+            text($0, "AXRole") == "AXButton" && text($0, "AXSubrole") == "AXCloseButton"
+        }
+        if let button { AXUIElementPerformAction(button, "AXPress" as CFString) }
+    }
+
+    // MARK: time
+
+    func date() -> Date { Date() }
+    func clock() -> Double { uptime() }
+    func wait(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+}
+
+// MARK: - run
+
+func uptime() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+
+let output = Output()
+do {
+    // CommandLine.arguments would repair bytes that are not UTF-8 and so change a title.
+    let arguments = try (1..<max(1, Int(CommandLine.argc))).map { index -> String in
+        guard let raw = CommandLine.unsafeArgv[index], let text = String(validatingUTF8: raw) else {
+            throw Refusal.invalidTitle
+        }
+        return text
+    }
+    let request = try Request(arguments)
+    // Before KakaoTalk is looked for, which can take a part of the time.
+    let started = uptime()
+    output.startDeadline(request.deadline)
+    output.finish(
+        try Flow(KakaoTalk(output: output), started: started).answer(request, version: version), 0)
+} catch {
+    // Anything but a refusal would be an answer that could not be encoded.
+    output.finish(error as? Refusal ?? .windowNotReady)
+}
