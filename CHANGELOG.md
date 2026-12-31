@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add the offline import core for missing text messages and estimated times. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The file parser and CLI are still pending.
+- Add the offline import core for missing text messages and estimated times. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The preview counts gaps by month and flags conflicts and matches in earlier room folders. The file parser and CLI are still pending.
 
 ## 0.3.0
 

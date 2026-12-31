@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
 };
@@ -21,6 +21,8 @@ pub struct Report {
     pub notices: usize,
     pub ambiguous: usize,
     pub resaves: usize,
+    pub conflicts: usize,
+    pub stored_only: usize,
     pub missing: usize,
     pub written: usize,
     pub first: Option<String>,
@@ -45,6 +47,8 @@ struct Stored {
 #[derive(Deserialize)]
 pub(crate) struct Record {
     pub(crate) id: String,
+    #[serde(default)]
+    chat: String,
     #[serde(default = "legacy_estimate")]
     pub(crate) sent_at_estimated: bool,
     #[serde(default)]
@@ -90,7 +94,7 @@ fn load_json<T: serde::de::DeserializeOwned>(path: &Path, source: &str) -> Resul
     read_json(path, source).map(|(value, _)| value)
 }
 
-fn entries(path: &Path, source: &str) -> Result<Vec<fs::DirEntry>, String> {
+pub(crate) fn entries(path: &Path, source: &str) -> Result<Vec<fs::DirEntry>, String> {
     let mut files = fs::read_dir(path)
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())
         .map_err(|e| format!("Cannot list {source} ({e}). Check directory access."))?;
@@ -99,6 +103,10 @@ fn entries(path: &Path, source: &str) -> Result<Vec<fs::DirEntry>, String> {
 }
 
 pub(crate) fn history(root: &Path) -> Result<Vec<Record>, String> {
+    history_for_title(root, None)
+}
+
+pub(crate) fn history_for_title(root: &Path, title: Option<&str>) -> Result<Vec<Record>, String> {
     let mut records = Vec::new();
     if !root.try_exists().map_err(|e| {
         format!("Cannot check message history ({e}). Check bus access and available space.")
@@ -133,7 +141,20 @@ pub(crate) fn history(root: &Path) -> Result<Vec<Record>, String> {
             }
             let (stored, bytes) = read_json::<Stored>(&item.path(), "bus envelope")?;
             let mut r = stored.message;
-            r.digest = Sha256::digest(&bytes).into();
+            if title.is_some_and(|name| rooms::nfc(&r.chat) != name) {
+                continue;
+            }
+            // Moving a byte-identical envelope between two known room
+            // folders changes which records the selected room may update.
+            let mut digest = Sha256::new();
+            digest.update(root.file_name().unwrap_or_default().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(day.file_name().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(item.file_name().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(&bytes);
+            r.digest = digest.finalize().into();
             r.sender = normalize_hash_input(&r.sender);
             r.text = normalize_hash_input(&r.text);
             records.push(r);
@@ -156,8 +177,12 @@ pub(crate) struct Row {
     pub(crate) matched: Option<usize>,
 }
 
+fn minute(time: Timestamp) -> i64 {
+    time.as_second().div_euclid(60)
+}
+
 fn same_minute(a: Timestamp, b: Timestamp) -> bool {
-    a.as_second().div_euclid(60) == b.as_second().div_euclid(60)
+    minute(a) == minute(b)
 }
 
 impl Row {
@@ -222,13 +247,12 @@ impl Row {
     }
 
     fn uncertain_label(&self, old: &Record) -> bool {
-        let minute = same_minute(self.sent, old.sent_at);
-        self.sender == old.sender
-            && (minute || old.sent_at_estimated && old.captured_at >= self.sent)
-            && ((!old.attachments.is_empty() && minute)
-                || preview_prefix(&old.text).is_some_and(|p| self.text.starts_with(p))
-                || (old.text_truncated && self.text.starts_with(&old.text))
-                || preview_prefix(&self.text).is_some_and(|p| old.text.starts_with(p)))
+        old.text_truncated && self.text.starts_with(&old.text)
+            || (old.text != self.text
+                && preview_prefix(&old.text).is_some_and(|p| self.text.starts_with(p)))
+            || (!old.attachments.is_empty()
+                && (self.text == old.text
+                    || (!old.text.is_empty() && self.text.ends_with(&old.text))))
     }
 }
 
@@ -245,6 +269,199 @@ fn preview_prefix(text: &str) -> Option<&str> {
         .filter(|prefix| !prefix.is_empty())
 }
 
+// Only estimated timestamps may be reconciled outside the conflict
+// window. A precise later occurrence on another day is independent.
+const CONFLICT_OFFSETS: [i64; 5] = [0, -1, 1, -2, 2];
+
+type MinuteKey<'a> = (i64, &'a str, &'a str);
+
+#[derive(Default)]
+struct ImportIndex<'a> {
+    ids: HashMap<&'a str, Vec<usize>>,
+    corrected: HashMap<MinuteKey<'a>, usize>,
+    observed: BTreeMap<MinuteKey<'a>, Vec<usize>>,
+    estimated: HashMap<(&'a str, &'a str), Vec<usize>>,
+    labels: HashMap<(i64, &'a str), Vec<usize>>,
+    texts: HashMap<&'a str, HashMap<i64, Vec<usize>>>,
+}
+
+impl<'a> ImportIndex<'a> {
+    fn new(history: &'a [Record]) -> Self {
+        let mut index = Self::default();
+        for (i, old) in history.iter().enumerate() {
+            index.ids.entry(&old.id).or_default().push(i);
+            let when = minute(old.sent_at);
+            if old.supplemented {
+                index
+                    .corrected
+                    .entry((when, &old.sender, &old.text))
+                    .or_insert(i);
+            }
+            if old.text_truncated
+                || preview_prefix(&old.text).is_some()
+                || !old.attachments.is_empty()
+            {
+                index.labels.entry((when, &old.sender)).or_default().push(i);
+            }
+        }
+        index
+    }
+
+    // ID reservations happen before the weaker passes. A large run of
+    // identical messages can therefore be replayed using one lookup per ID.
+    fn identities<'b>(&'b self, row: &'b Row) -> impl Iterator<Item = usize> + 'b {
+        let key = (minute(row.sent), row.sender.as_str(), row.text.as_str());
+        let corrected = self.corrected.get(&key).copied().filter(|_| row.first);
+        let previous = row.previous.iter().flat_map(|p| p.ids());
+        std::iter::once(row.envelope.message.id.as_str())
+            .chain(previous)
+            .filter_map(|id| self.ids.get(id))
+            .flatten()
+            .copied()
+            .chain(corrected)
+    }
+
+    fn remaining(&mut self, history: &'a [Record], used: &[bool]) {
+        for (i, old) in history.iter().enumerate().filter(|(i, _)| !used[*i]) {
+            let when = minute(old.sent_at);
+            self.texts
+                .entry(&old.text)
+                .or_default()
+                .entry(when)
+                .or_default()
+                .push(i);
+            if old.sent_at_estimated {
+                self.estimated
+                    .entry((&old.sender, &old.text))
+                    .or_default()
+                    .push(i);
+            } else {
+                self.observed
+                    .entry((when, &old.sender, &old.text))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for indices in self.estimated.values_mut() {
+            indices.sort_by_key(|&i| std::cmp::Reverse(history[i].captured_at));
+        }
+    }
+
+    // Two plausible candidates already make a row ambiguous. Do not
+    // enumerate a cross-product of common short replies and their estimates.
+    fn possible(&self, row: &Row, history: &[Record]) -> Vec<usize> {
+        let pair = (row.sender.as_str(), row.text.as_str());
+        let dated = self.observed.get(&(minute(row.sent), pair.0, pair.1));
+        let estimates = self
+            .estimated
+            .get(&pair)
+            .into_iter()
+            .flatten()
+            .take_while(|&&i| minute(history[i].captured_at) >= minute(row.sent));
+        dated
+            .into_iter()
+            .flatten()
+            .chain(estimates)
+            .copied()
+            .filter(|&i| row.could_match(&history[i]))
+            .take(2)
+            .collect()
+    }
+
+    fn label_conflict(&self, row: &Row, history: &[Record]) -> bool {
+        let key = (minute(row.sent), row.sender.as_str());
+        if self
+            .labels
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .any(|&i| row.uncertain_label(&history[i]))
+        {
+            return true;
+        }
+        if let Some(prefix) = preview_prefix(&row.text) {
+            return self
+                .observed
+                .range((key.0, key.1, prefix)..)
+                .next()
+                .is_some_and(|(&(when, sender, text), _)| {
+                    when == key.0 && sender == key.1 && text != row.text && text.starts_with(prefix)
+                });
+        }
+        false
+    }
+
+    fn take_conflict(&mut self, row: &Row, used: &mut [bool]) -> bool {
+        let Some(times) = self.texts.get_mut(row.text.as_str()) else {
+            return false;
+        };
+        for offset in CONFLICT_OFFSETS {
+            if let Some(bucket) = times.get_mut(&(minute(row.sent) + offset)) {
+                while let Some(i) = bucket.pop() {
+                    if !used[i] {
+                        used[i] = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+// Reject weak or many-to-one evidence before the usual matching passes.
+// Include out-of-range records when deciding if an estimate is unique.
+fn screen_import(
+    rows: &mut [Row],
+    history: &[Record],
+    index: &ImportIndex<'_>,
+    report: &mut Report,
+) -> Vec<Vec<usize>> {
+    let mut claims = vec![0usize; history.len()];
+    let options: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let possible = index.possible(row, history);
+            for &i in &possible {
+                claims[i] += 1;
+            }
+            possible
+        })
+        .collect();
+    for (row, possible) in rows
+        .iter_mut()
+        .zip(&options)
+        .filter(|(row, _)| row.candidate)
+    {
+        let id = row.envelope.message.id.as_str();
+        let mut ambiguous = row.matched.is_none() && index.ids.contains_key(id);
+        if row.matched.is_some() {
+            report.resaves += possible
+                .iter()
+                .filter(|&&i| {
+                    claims[i] == 1
+                        && (history[i].sent_at_estimated || row.same_identity(&history[i]))
+                })
+                .count();
+        }
+        for i in row.matched.into_iter().chain(possible.iter().copied()) {
+            let old = &history[i];
+            ambiguous |= claims[i] > 1
+                || old.text_truncated
+                || !old.attachments.is_empty()
+                || (old.sent_at_estimated && (!row.first || index.ids[old.id.as_str()].len() > 1));
+        }
+        if possible.len() + usize::from(row.matched.is_some()) > 1
+            || ambiguous
+            || (row.matched.is_none() && index.label_conflict(row, history))
+        {
+            report.ambiguous += 1;
+            row.candidate = false;
+        }
+    }
+    options
+}
+
 pub(crate) fn match_messages(
     rows: &mut [Row],
     history: &[Record],
@@ -252,125 +469,54 @@ pub(crate) fn match_messages(
     mode: Mode,
 ) {
     let mut used = vec![false; history.len()];
-    // Full exports can contain years of messages. Narrow the same passes
-    // by content, except where recovery can also accept a prefix.
-    let mut by_text = HashMap::<&str, Vec<usize>>::new();
-    let mut uncertain = Vec::new();
-    let mut ids = HashMap::new();
-    if mode == Mode::Import {
-        for (i, old) in history.iter().enumerate() {
-            by_text.entry(&old.text).or_default().push(i);
-            *ids.entry(old.id.as_str()).or_insert(0usize) += 1;
-            if old.text_truncated
-                || preview_prefix(&old.text).is_some()
-                || !old.attachments.is_empty()
-            {
-                uncertain.push(i);
-            }
-        }
-    }
-    let all: Vec<_> = (0..history.len()).collect();
-    let candidates = |row: &Row| -> &[usize] {
-        if mode == Mode::Recovery {
-            &all
-        } else {
-            by_text.get(row.text.as_str()).map_or(&[], Vec::as_slice)
-        }
-    };
+    let mut index = (mode == Mode::Import).then(|| ImportIndex::new(history));
     // Reserve exact IDs before allocating identical occurrences. The
     // second of two equal rows can be the only one already on the bus.
     for row in rows.iter_mut() {
-        if let Some(&i) = candidates(row)
-            .iter()
-            .find(|&&i| !used[i] && row.same_identity(&history[i]))
-        {
+        let available = |&i: &usize| !used[i] && row.same_identity(&history[i]);
+        row.matched = match &index {
+            Some(index) => index.identities(row).find(available),
+            None => (0..history.len()).find(available),
+        };
+        if let Some(i) = row.matched {
             used[i] = true;
-            row.matched = Some(i);
             report.matched[0] += 1;
         }
     }
-    if mode == Mode::Import {
-        // Veto weak or many-to-one evidence before the ordinary allocation
-        // passes. Include records outside the range in competing claims.
-        let mut claims = vec![0usize; history.len()];
-        for row in rows.iter() {
-            for &i in candidates(row) {
-                if row.could_match(&history[i]) {
-                    claims[i] += 1;
-                }
-            }
-        }
-        let mut resaves = HashSet::new();
-        for row in rows.iter_mut().filter(|r| r.candidate) {
-            let mut count = 0;
-            // A time row links by full ID only. Two files with a shared
-            // legacy ID cannot be disambiguated by their different text.
-            let mut ambiguous =
-                row.matched.is_none() && ids.contains_key(row.envelope.message.id.as_str());
-            for &i in candidates(row) {
-                let old = &history[i];
-                if used[i] && row.matched != Some(i) {
-                    continue;
-                }
-                if row.could_match(old) {
-                    count += 1;
-                    ambiguous |= (!used[i] && claims[i] != 1)
-                        || (old.sent_at_estimated && (!row.first || ids[old.id.as_str()] > 1))
-                        || old.text_truncated
-                        || !old.attachments.is_empty();
-                    if row.matched.is_some()
-                        && !used[i]
-                        && claims[i] == 1
-                        && (old.sent_at_estimated || row.same_identity(old))
-                    {
-                        resaves.insert(i);
-                    }
-                } else if row.text == old.text
-                    && (old.sender == kakao::UNKNOWN_AUTHOR
-                        || row.sender == kakao::SELF_AUTHOR
-                        || old.sender == kakao::SELF_AUTHOR)
-                    && (same_minute(row.sent, old.sent_at)
-                        || old.sent_at_estimated && old.captured_at >= row.sent)
-                {
-                    ambiguous = true;
-                }
-            }
-            let labels = if preview_prefix(&row.text).is_some() {
-                &all
-            } else {
-                &uncertain
-            };
-            if count > 1
-                || ambiguous
-                || (row.matched.is_none()
-                    && labels.iter().any(|&i| row.uncertain_label(&history[i])))
-            {
-                report.ambiguous += 1;
-                row.candidate = false;
-            }
-        }
-        report.resaves = resaves.len();
-    }
+    let options = index.as_mut().map(|index| {
+        index.remaining(history, &used);
+        screen_import(rows, history, index, report)
+    });
     // Only recovery may fall back to a different sender, a different
     // observed date, or a sender-minute with no text evidence.
     let passes = if mode == Mode::Import { 2 } else { 3 };
     for (pass, matched) in report.matched[..passes].iter_mut().enumerate() {
-        for row in rows
-            .iter_mut()
-            .filter(|r| r.matched.is_none() && (mode == Mode::Recovery || r.candidate))
-        {
-            if let Some(&i) = candidates(row).iter().find(|&&i| {
-                !used[i]
-                    && (pass == 0 || mode == Mode::Recovery || history[i].sent_at_estimated)
-                    && row.fits(&history[i], pass)
-            }) {
+        for (n, row) in rows.iter_mut().enumerate() {
+            if row.matched.is_some() || (mode == Mode::Import && !row.candidate) {
+                continue;
+            }
+            let available = |&i: &usize| !used[i] && row.fits(&history[i], pass);
+            row.matched = match &options {
+                Some(options) => options[n].iter().copied().find(available),
+                None => (0..history.len()).find(available),
+            };
+            if let Some(i) = row.matched {
                 used[i] = true;
-                row.matched = Some(i);
                 *matched += 1;
             }
         }
     }
-    if mode == Mode::Import {
+    if let Some(mut index) = index {
+        for row in rows
+            .iter_mut()
+            .filter(|r| r.candidate && r.matched.is_none())
+        {
+            if index.take_conflict(row, &mut used) {
+                row.candidate = false;
+                report.conflicts += 1;
+            }
+        }
+        report.stored_only = used.iter().filter(|taken| !**taken).count();
         return;
     }
 
@@ -685,6 +831,45 @@ mod tests {
         old.message.captured_at = "2026-09-10T17:00:00+09:00".into();
         poller::write_envelope(dir, &old).unwrap();
         old
+    }
+
+    #[test]
+    fn repeated_text_is_indexed_on_both_sides_of_a_large_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = seed(dir.path());
+        let first = stamp("2026-09-01T00:00:00+09:00");
+        let mut history = Vec::new();
+        let mut rows = Vec::new();
+        for n in 0..35_000_i64 {
+            let sent = first + jiff::SignedDuration::from_secs(n * 60);
+            let mut old: Record =
+                serde_json::from_value(serde_json::to_value(&sample.message).unwrap()).unwrap();
+            old.id = format!("old-{n}");
+            old.sent_at = sent;
+            history.push(old);
+            let mut envelope = sample.clone();
+            envelope.message.id = format!("new-{n}");
+            rows.push(Row {
+                envelope,
+                sent,
+                previous: None,
+                sender: "Seed".into(),
+                text: "Seed".into(),
+                first: true,
+                photo: false,
+                preview: false,
+                candidate: true,
+                matched: None,
+            });
+        }
+        rows.reverse();
+        let mut report = Report::default();
+        match_messages(&mut rows, &history, &mut report, Mode::Import);
+        assert_eq!(report.matched[0], history.len());
+        assert_eq!((report.conflicts, report.stored_only), (0, 0));
+        for (i, row) in rows.iter().rev().enumerate() {
+            assert_eq!(row.matched, Some(i));
+        }
     }
 
     #[test]

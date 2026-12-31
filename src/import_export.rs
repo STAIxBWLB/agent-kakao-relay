@@ -10,7 +10,7 @@ use jiff::{civil::Date, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Read},
     path::Path,
 };
@@ -33,8 +33,9 @@ pub enum Kind {
 
 #[derive(Clone, Serialize)]
 pub struct ExportRecord {
-    pub sender: String,
-    pub sent_at: Timestamp,
+    pub sender: Option<String>,
+    pub sent_at: Option<Timestamp>,
+    pub may_be_cut: bool,
     pub precision: Precision,
     pub kind: Kind,
     pub text: String,
@@ -45,6 +46,11 @@ pub struct Report {
     pub plan_id: String,
     pub missing: usize,
     pub matched: usize,
+    pub incomplete: usize,
+    pub conflicts: usize,
+    pub other_folder: usize,
+    pub stored_only: usize,
+    pub per_month: BTreeMap<String, usize>,
     pub ambiguous: usize,
     pub out_of_range: usize,
     pub times: usize,
@@ -173,6 +179,47 @@ fn room_name(root: &Path, slug: &str) -> Result<String, String> {
     Ok(room.name.clone())
 }
 
+// The registry selects the destination. Old folders can outlive their
+// registry entries, so only the title in each envelope is evidence here.
+fn include_other_folders(
+    root: &Path,
+    slug: &str,
+    name: &str,
+    history: &mut Vec<recover::Record>,
+    evidence: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
+    let messages = root.join("messages");
+    if !messages
+        .try_exists()
+        .map_err(|_| "Cannot inspect messages. Check store access.")?
+    {
+        return Ok(());
+    }
+    let title = rooms::nfc(name);
+    for entry in recover::entries(&messages, "message folders")? {
+        let kind = entry
+            .file_type()
+            .map_err(|_| "Cannot inspect a message folder. Check store access.")?;
+        if kind.is_symlink() {
+            return Err("Linked message folder. Check the store before retrying.".into());
+        }
+        if !kind.is_dir() || entry.file_name() == slug {
+            continue;
+        }
+        let mut other = recover::history_for_title(&entry.path(), Some(&title))?;
+        if !other.is_empty() {
+            let times = Times::read(&entry.path()).map_err(|_| INVALID_TIMES)?;
+            times.supplement(&mut other);
+            let mut digest = sha2::Sha256::new();
+            digest.update(entry.file_name().as_encoded_bytes());
+            digest.update(&times.bytes);
+            evidence.push(digest.finalize().to_vec());
+            history.append(&mut other);
+        }
+    }
+    Ok(())
+}
+
 fn run(
     config: &Config,
     state_dir: &Path,
@@ -215,6 +262,9 @@ fn run(
     }
     let mut store = poller::DedupeStore::for_import(state_dir, &name)?;
     let mut history = recover::history(&room)?;
+    let primary = history.len();
+    let mut evidence = Vec::new();
+    include_other_folders(&root, slug, &name, &mut history, &mut evidence)?;
     let times = Times::read(&room).map_err(|_| INVALID_TIMES)?;
     let now = config.now();
     let zone = now.time_zone();
@@ -223,24 +273,32 @@ fn run(
     // Bound the range by the original files, even after a correction.
     let first = history.iter().map(|old| minute(old.sent_at)).min();
     let last = history.iter().map(|old| minute(old.sent_at)).max();
-    times.supplement(&mut history);
+    times.supplement(&mut history[..primary]);
     // Use the poller's complete transcript for occurrence numbering. A
     // placeholder or notice must never take a text occurrence.
     let mut raw = Vec::new();
     let mut input = Vec::new();
     for record in records {
-        let local = record.sent_at.to_zoned_datetime(zone.clone());
-        let in_range = last.is_some_and(|end| minute(record.sent_at) <= end)
+        let (Some(author), Some(sent)) = (record.sender.as_deref(), record.sent_at) else {
+            report.incomplete += 1;
+            continue;
+        };
+        let sender = normalize_hash_input(author);
+        if sender.is_empty() {
+            report.incomplete += 1;
+            continue;
+        }
+        let local = sent.to_zoned_datetime(zone.clone());
+        let in_range = last.is_some_and(|end| minute(sent) <= end)
             && since.map_or_else(
-                || first.is_some_and(|start| minute(record.sent_at) >= start),
+                || first.is_some_and(|start| minute(sent) >= start),
                 |date| local.date() >= date,
             );
         if !in_range {
             report.out_of_range += 1;
         }
-        let sender = normalize_hash_input(&record.sender);
         if record.kind != Kind::Text
-            || sender.is_empty()
+            || record.may_be_cut
             || sender == kakao::UNKNOWN_AUTHOR
             || (sender == kakao::SELF_AUTHOR && sender != own)
             || normalize_hash_input(&record.text).is_empty()
@@ -252,14 +310,14 @@ fn run(
             author: if sender == own {
                 kakao::SELF_AUTHOR.into()
             } else {
-                record.sender.clone()
+                author.to_owned()
             },
             body: record.text.clone(),
             date: Some(local.date().to_string()),
             time_raw: local.strftime("%H:%M").to_string(),
             ..Default::default()
         });
-        input.push((record, in_range));
+        input.push((sent, record.precision, in_range));
     }
     let filing = poller::filing::filing_plan(
         &raw,
@@ -271,48 +329,53 @@ fn run(
         &mut store,
     );
     let mut rows = Vec::with_capacity(input.len());
-    for (file, (record, in_range)) in filing.into_iter().zip(&input) {
+    drop(raw);
+    for (file, &(sent, _, in_range)) in filing.into_iter().zip(&input) {
         if file.envelope.message.sent_at_estimated {
             return Err(
                 "Unusable local date or time. Check the time zone and export dates.".into(),
             );
         }
-        rows.push(recover::Row::new(
-            file,
-            record.sent_at,
-            false,
-            false,
-            *in_range,
-        ));
+        rows.push(recover::Row::new(file, sent, false, false, in_range));
     }
     let mut matches = recover::Report::default();
     recover::match_messages(&mut rows, &history, &mut matches, recover::Mode::Import);
     report.ambiguous += matches.ambiguous;
     report.resaves = matches.resaves;
+    report.conflicts = matches.conflicts;
+    report.stored_only = matches.stored_only;
     let mut missing = Vec::new();
     let mut additions = Vec::new();
-    for (row, (record, _)) in rows.into_iter().zip(input) {
+    for (row, (sent, precision, _)) in rows.into_iter().zip(input) {
         if !row.candidate {
             continue;
         }
         if let Some(i) = row.matched {
+            if i >= primary {
+                report.other_folder += 1;
+                continue;
+            }
             let old = &history[i];
             report.matched += 1;
             if old.sent_at_estimated {
-                let local = record.sent_at.to_zoned_datetime(zone.clone());
+                let local = sent.to_zoned_datetime(zone.clone());
                 additions.push(TimeRecord {
                     schema: TIME_SCHEMA.into(),
                     message_id: old.id.clone(),
-                    sent_at: match record.precision {
+                    sent_at: match precision {
                         Precision::Minute => local.strftime("%Y-%m-%dT%H:%M:00%:z").to_string(),
                         Precision::Second => state::fmt_time(&local),
                     },
-                    precision: record.precision,
+                    precision,
                     source: kakao::ENGINE_EXPORT.into(),
                     recorded_at: state::fmt_time(&now),
                 });
             }
         } else {
+            *report
+                .per_month
+                .entry(row.envelope.message.sent_at[..7].to_owned())
+                .or_default() += 1;
             missing.push(row.envelope);
         }
     }
@@ -320,12 +383,15 @@ fn run(
     report.times = additions.len();
     // Pin all evidence and ordered inputs, excluding only the wall clock
     // used for captured_at and recorded_at.
-    let mut evidence: Vec<_> = history.iter().map(|old| old.digest.to_vec()).collect();
+    evidence.extend(history.iter().map(|old| old.digest.to_vec()));
     evidence.push(sha2::Sha256::digest(&times.bytes).to_vec());
-    evidence.push(
-        serde_json::to_vec(&(&name, slug, since, &own, zone.iana_name(), records))
-            .map_err(|_| "Cannot encode import evidence. Check the export records.")?,
-    );
+    let mut input_digest = sha2::Sha256::new();
+    serde_json::to_writer(
+        &mut input_digest,
+        &(&name, slug, since, &own, zone.iana_name(), records),
+    )
+    .map_err(|_| "Cannot encode import evidence. Check the export records.")?;
+    evidence.push(input_digest.finalize().to_vec());
     for file in &missing {
         evidence.push(format!("{} {}", file.message.id, file.message.sent_at).into_bytes());
     }

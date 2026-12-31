@@ -41,6 +41,10 @@ pub(crate) fn expanded_prefix(text: &str, preview: bool) -> Option<&str> {
 }
 
 impl PreviousPipe {
+    pub(crate) fn ids(&self) -> [&str; 2] {
+        [&self.dated, &self.undated]
+    }
+
     pub(crate) fn has_id(&self, id: &str) -> bool {
         self.dated == id || self.undated == id
     }

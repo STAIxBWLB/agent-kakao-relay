@@ -5,7 +5,7 @@ use agent_kakao_relay::{
     kakao::{self, KakaoClient, RawMessage},
     poller, repair, state,
 };
-use jiff::{civil::date, tz::TimeZone};
+use jiff::{civil::date, tz::TimeZone, SignedDuration, Timestamp};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
@@ -17,8 +17,9 @@ const MIDNIGHT: &str = "2026-09-11T00:00:00+09:00";
 
 fn record(text: &str) -> ExportRecord {
     ExportRecord {
-        sender: OTHER.into(),
-        sent_at: "2026-09-10T15:00:00Z".parse().unwrap(),
+        sender: Some(OTHER.into()),
+        sent_at: Some("2026-09-10T15:00:00Z".parse().unwrap()),
+        may_be_cut: false,
         precision: Precision::Minute,
         kind: Kind::Text,
         text: text.into(),
@@ -69,6 +70,17 @@ impl Rig {
     }
 
     fn seed(&self, text: &str, estimated: bool, occurrence: u32) {
+        self.seed_in(ROOM, SLUG, text, estimated, occurrence);
+    }
+
+    fn seed_in(
+        &self,
+        room: &str,
+        slug: &str,
+        text: &str,
+        estimated: bool,
+        occurrence: u32,
+    ) -> PathBuf {
         let mut raw = RawMessage {
             author: OTHER.into(),
             body: text.into(),
@@ -79,8 +91,8 @@ impl Rig {
             raw.time_raw = "12:00 AM".into();
         }
         let mut envelope = kakao::build_envelope(
-            ROOM,
-            SLUG,
+            room,
+            slug,
             &raw,
             &self.config.now(),
             occurrence,
@@ -94,7 +106,7 @@ impl Rig {
                 .clone_from(&envelope.message.captured_at);
         }
         envelope.message.text_truncated = text.ends_with('…');
-        poller::write_envelope(&self.config.sync_root(), &envelope).unwrap();
+        poller::write_envelope(&self.config.sync_root(), &envelope).unwrap()
     }
 
     fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -141,7 +153,7 @@ esac
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let own = row.sender == OWN;
+                let own = row.sender.as_deref() == Some(OWN);
                 let mut items = vec![
                     json!({"role":"AXTextArea","value":row.text,"frame":{"x":120,"w":80}}),
                     json!({"role":"AXStaticText","value":"12:00 AM","help":"9/11/26",
@@ -197,7 +209,7 @@ fn native_and_import_agree_on_midnight_twins_and_own_multiline_text() {
         record("echo"),
         record("echo"),
         ExportRecord {
-            sender: OWN.into(),
+            sender: Some(OWN.into()),
             ..record("first line\nsecond line")
         },
     ];
@@ -212,7 +224,6 @@ fn native_and_import_agree_on_midnight_twins_and_own_multiline_text() {
         assert!(!format!("{preview:?}").contains(private));
     }
     assert_eq!(before, imported.snapshot());
-    assert_eq!(fs::read_dir(&imported.state).unwrap().count(), 0);
     assert!(fs::read_dir(&imported.state).unwrap().next().is_none());
     assert_eq!(
         imported.apply(&records, &preview.plan_id).unwrap().written,
@@ -312,8 +323,8 @@ fn only_since_can_extend_the_lower_bound_and_apply_rechecks_the_plan_under_lock(
     let rig = Rig::new();
     rig.seed("range anchor", false, 1);
     let mut rows = [record("earlier"), record("missing"), record("later")];
-    rows[0].sent_at = "2026-09-10T14:59:00Z".parse().unwrap();
-    rows[2].sent_at = "2026-09-10T15:01:00Z".parse().unwrap();
+    rows[0].sent_at = Some("2026-09-10T14:59:00Z".parse().unwrap());
+    rows[2].sent_at = Some("2026-09-10T15:01:00Z".parse().unwrap());
     let preview = rig.preview(&rows);
     assert_eq!((preview.missing, preview.out_of_range), (1, 2));
     let extended = plan(
@@ -392,9 +403,9 @@ fn interrupted_after_times_and_one_message_a_new_plan_finishes_once() {
     let room = rig.config.sync_root().join("messages").join(SLUG);
     let times = room.join("times.jsonl");
     let mut rows = [record("first"), record("second"), record("estimate")];
-    rows[0].sent_at = "2026-09-08T00:00:00+09:00".parse().unwrap();
-    rows[1].sent_at = "2026-09-09T00:00:00+09:00".parse().unwrap();
-    rows[2].sent_at = "2026-09-11T00:00:17+09:00".parse().unwrap();
+    rows[0].sent_at = Some("2026-09-08T00:00:00+09:00".parse().unwrap());
+    rows[1].sent_at = Some("2026-09-09T00:00:00+09:00".parse().unwrap());
+    rows[2].sent_at = Some("2026-09-11T00:00:17+09:00".parse().unwrap());
     rows[2].precision = Precision::Second;
     let since = Some(date(2026, 9, 8));
     let preview = || plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
@@ -543,4 +554,247 @@ fn a_shared_legacy_id_cannot_receive_two_different_times() {
         .join(SLUG)
         .join("times.jsonl")
         .exists());
+}
+
+#[test]
+fn incomplete_rows_and_possible_cuts_are_counted_once_and_never_filed() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let rows = [
+        ExportRecord {
+            sender: None,
+            ..record("no author")
+        },
+        ExportRecord {
+            sent_at: None,
+            ..record("no time")
+        },
+        ExportRecord {
+            sender: None,
+            sent_at: None,
+            ..record("neither")
+        },
+        ExportRecord {
+            may_be_cut: true,
+            ..record("a fragment without punctuation")
+        },
+    ];
+    let before = rig.snapshot();
+    let preview = rig.preview(&rows);
+    assert_eq!(
+        (preview.incomplete, preview.ambiguous, preview.out_of_range),
+        (3, 1, 0)
+    );
+    assert_eq!(
+        (
+            preview.missing,
+            preview.matched,
+            preview.times,
+            preview.conflicts
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(preview.per_month.is_empty());
+    assert_eq!(rig.apply(&rows, &preview.plan_id).unwrap().written, 0);
+    assert_eq!(rig.snapshot(), before);
+}
+
+#[test]
+fn sender_and_clock_conflicts_stop_at_two_minutes_in_both_directions() {
+    let rig = Rig::new();
+    // Distinct stored rows so no conflict can borrow another one's evidence.
+    for text in [
+        "minus three",
+        "minus two",
+        "other sender",
+        "plus two",
+        "plus three",
+    ] {
+        rig.seed(text, false, 1);
+    }
+    rig.seed("upper bound", true, 1);
+    let shifted = |text: &str, minutes: i64| ExportRecord {
+        sent_at: Some(
+            MIDNIGHT.parse::<Timestamp>().unwrap() + SignedDuration::from_secs(minutes * 60),
+        ),
+        ..record(text)
+    };
+    let rows = [
+        shifted("minus three", -3),
+        shifted("minus two", -2),
+        ExportRecord {
+            sender: Some("sender-y".into()),
+            ..record("other sender")
+        },
+        shifted("plus two", 2),
+        shifted("plus three", 3),
+    ];
+    let since = Some(date(2026, 9, 10));
+    let dry = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
+    assert_eq!(
+        (dry.conflicts, dry.ambiguous, dry.matched, dry.missing),
+        (3, 0, 0, 2)
+    );
+    let result = apply(&rig.config, &rig.state, SLUG, &rows, since, &dry.plan_id).unwrap();
+    assert_eq!(result.written, 2);
+    let mut published: Vec<_> = messages(&rig.snapshot())
+        .into_values()
+        .filter(|m| m["engine"] == kakao::ENGINE_EXPORT)
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
+    published.sort();
+    assert_eq!(published, ["minus three", "plus three"]);
+}
+
+#[test]
+fn one_stored_occurrence_covers_only_one_identical_second() {
+    let rig = Rig::new();
+    rig.seed("echo", false, 1);
+    let row = ExportRecord {
+        precision: Precision::Second,
+        sent_at: Some("2026-09-11T00:00:17+09:00".parse().unwrap()),
+        ..record("echo")
+    };
+    let rows = vec![row; 3];
+    let dry = rig.preview(&rows);
+    assert_eq!((dry.matched, dry.missing, dry.conflicts), (1, 2, 0));
+    assert_eq!(rig.apply(&rows, &dry.plan_id).unwrap().written, 2);
+    let next = rig.preview(&rows);
+    assert_eq!((next.matched, next.missing, next.conflicts), (3, 0, 0));
+    assert_eq!(messages(&rig.snapshot()).len(), 3);
+    assert_eq!(rig.poll(&rows), 0);
+}
+
+#[test]
+fn a_conflict_is_consumed_once_and_an_old_repetition_stays_distinct() {
+    let rig = Rig::new();
+    rig.seed("again", false, 1);
+    let twin = ExportRecord {
+        sender: Some("sender-y".into()),
+        sent_at: Some("2026-09-11T00:00:17+09:00".parse().unwrap()),
+        precision: Precision::Second,
+        ..record("again")
+    };
+    let rows = [
+        ExportRecord {
+            sent_at: Some("2026-08-01T12:00:00+09:00".parse().unwrap()),
+            ..record("again")
+        },
+        twin.clone(),
+        twin,
+    ];
+    let since = Some(date(2026, 8, 1));
+    let dry = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
+    assert_eq!((dry.conflicts, dry.missing, dry.ambiguous), (1, 2, 0));
+    assert_eq!(
+        dry.per_month,
+        BTreeMap::from([("2026-08".into(), 1), ("2026-09".into(), 1)])
+    );
+    assert_eq!(
+        apply(&rig.config, &rig.state, SLUG, &rows, since, &dry.plan_id)
+            .unwrap()
+            .written,
+        2
+    );
+    let next = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
+    assert_eq!((next.matched, next.conflicts, next.missing), (2, 1, 0));
+}
+
+#[test]
+fn unregistered_old_folder_blocks_refiling_only_for_the_same_title() {
+    let rig = Rig::new();
+    rig.seed("anchor", false, 1);
+    let sibling = rig.seed_in(ROOM, "old-z", "carried over", false, 1);
+    rig.seed_in("Unrelated test room", "room-y", "new here", false, 1);
+    let rows = [record("carried over"), record("new here")];
+    let dry = rig.preview(&rows);
+    assert_eq!(
+        (
+            dry.other_folder,
+            dry.missing,
+            dry.matched,
+            dry.ambiguous,
+            dry.conflicts
+        ),
+        (1, 1, 0, 0, 0)
+    );
+    assert!(!format!("{dry:?}").contains("old-z"));
+
+    // Only the sibling bytes change. Identical counts do not authorize a stale plan.
+    let mut bytes = fs::read(&sibling).unwrap();
+    bytes.push(b'\n');
+    fs::write(&sibling, &bytes).unwrap();
+    assert!(rig.apply(&rows, &dry.plan_id).is_err());
+    let before = rig.snapshot();
+    assert_eq!(before.len(), 3);
+    let next = rig.preview(&rows);
+    assert_eq!(rig.apply(&rows, &next.plan_id).unwrap().written, 1);
+    let after = rig.snapshot();
+    assert_eq!(after.len(), 4);
+    assert!(before.iter().all(|(p, data)| after.get(p) == Some(data)));
+    let saved = messages(&after);
+    let added = saved
+        .values()
+        .find(|m| m["engine"] == kakao::ENGINE_EXPORT)
+        .unwrap();
+    assert_eq!(added["text"], "new here");
+    assert_eq!(added["room_slug"], SLUG);
+}
+
+#[test]
+fn monthly_counts_cover_only_publishable_rows_on_the_configured_clock() {
+    let rig = Rig::new();
+    rig.seed("end", false, 1);
+    // Starting Aug 17 at midnight in Seoul leaves 15 complete August days.
+    // The first nine hours of local September are still August in UTC.
+    let start: Timestamp = "2026-08-16T15:00:00Z".parse().unwrap();
+    let mut rows: Vec<_> = (0..35_000_i64)
+        .map(|i| ExportRecord {
+            sent_at: Some(start + SignedDuration::from_secs(i * 60)),
+            ..record("synthetic batch")
+        })
+        .collect();
+    rows.push(record("end"));
+    rows.push(ExportRecord {
+        may_be_cut: true,
+        ..record("fragment")
+    });
+    let before = rig.snapshot();
+    let dry = plan(
+        &rig.config,
+        &rig.state,
+        SLUG,
+        &rows,
+        Some(date(2026, 8, 17)),
+    )
+    .unwrap();
+    assert_eq!((dry.missing, dry.matched, dry.ambiguous), (35_000, 1, 1));
+    assert_eq!(
+        dry.per_month,
+        BTreeMap::from([("2026-08".into(), 21_600), ("2026-09".into(), 13_400)])
+    );
+    assert_eq!(rig.snapshot(), before);
+}
+
+#[test]
+fn large_preview_preserves_all_occurrences_of_the_same_frequent_text() {
+    let rig = Rig::new();
+    rig.seed("frequent", false, 1);
+    let start = MIDNIGHT.parse::<Timestamp>().unwrap();
+    // Pairs in the same second, including the occurrence already stored.
+    // The exact ID reserves it before any nearby-minute conflict.
+    let rows: Vec<_> = (0..200_000_i64)
+        .map(|i| ExportRecord {
+            sent_at: Some(start - SignedDuration::from_secs((99_999 - i / 2) * 60)),
+            precision: Precision::Second,
+            ..record("frequent")
+        })
+        .collect();
+    let preview = plan(&rig.config, &rig.state, SLUG, &rows, Some(date(2026, 7, 1))).unwrap();
+    assert_eq!(
+        (preview.missing, preview.matched, preview.conflicts),
+        (199_999, 1, 0)
+    );
+    assert_eq!(preview.per_month.values().sum::<usize>(), preview.missing);
+    assert_eq!(rig.snapshot().len(), 1);
 }

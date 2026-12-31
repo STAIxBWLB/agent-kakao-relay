@@ -314,7 +314,11 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 The import core currently accepts structured records in tests only. There is no file parser or CLI command yet. It needs a unique room slug and maps the configured `kakao.own_name` to `(me)`. By default it covers the oldest through newest stored minute in that room. An explicit start date in the configured time zone can extend the lower bound. Without a stored message there is no range.
 
-A preview returns counts and a plan ID. Apply rechecks the plan under the repair and collection locks. After an interruption, preview again. Only missing text messages are published, with `engine` set to `kakao-export` and the ID of the same dated native occurrence. Uncertain matches, shortened previews, attachment placeholders and notices contribute to the ambiguous count. Existing re-saves are reported and left for `repair-messages`.
+The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
+
+The relay checks other folders for stored messages bearing the selected room title. It counts those matches separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
+
+Apply rechecks the plan under the repair and collection locks. Only missing messages are published, with `engine` set to `kakao-export` and the ID of the same dated native occurrence. After an interruption, preview again and apply the remaining work with the new plan ID.
 
 For an unambiguous match to an estimated time, the relay appends a line to `messages/<room-slug>/times.jsonl`. The original message file and ID stay unchanged. Readers must join each line to that room's message by its full `message_id` and use the supplied `sent_at` with the stated precision. A batch preserves all earlier bytes and publishes the complete suffix atomically.
 
