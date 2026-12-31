@@ -64,7 +64,7 @@ A read that is over the limit is refused with `[DUMP_TOO_LARGE]`. It is never cu
 
 `accessibility` is `false` when macOS does not allow the helper, and also when KakaoTalk is running and macOS refuses to let the helper read it. While KakaoTalk is not running, or several copies of it are, `true` means only that macOS allows the helper in general. The other actions then answer `[ACCESSIBILITY_DENIED]` in both cases, also when the permission goes away during an action. Only `[WINDOW_LEFT_OPEN]` comes before it.
 
-KakaoTalk is the app with the bundle identifier `com.kakao.KakaoTalkMac`. `running` is also `true` when several copies of it are running. The helper does not choose one and reads none of them: `protected_dialog` is then `null`, and all but `check` and `status` answer `[APP_NOT_READY]`, also when one of the copies would refuse to be read.
+KakaoTalk is the app with the bundle identifier `com.kakao.KakaoTalkMac`. `running` is also `true` when several copies of it are running. The helper does not choose one and reads none of them: `protected_dialog` is then `null`, and all but `check` and `status` answer `[APP_NOT_READY]`. That comes before every other check, also before `[ACCESSIBILITY_DENIED]`.
 
 `check` has no `automation` field. That permission is for System Events, which reading does not use. Its state is also unknown while System Events is not running, so requiring it would block a working helper.
 
@@ -115,8 +115,8 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 - A later `open` of the room takes over a window that is still open. It promises the same window, but not the same `window_id`.
 - **A window that was already open is never closed.** The helper cannot tell a window left by a killed call from one the user opened. For both, `close` checks the window, leaves it alone and answers `closed: false`. At most one window per room stays behind.
 - `closed` is `true` only after the window has disappeared, also from the list of hidden windows. If KakaoTalk only hides a window that is closed, `close` answers `[WINDOW_LEFT_OPEN]`. That has not been tried yet.
-- If a window was added and another one has the focus, `open` refuses.
-- If the Return adds no window and another room's window that was already open gets the focus, `open` takes it for the room's window. It cannot tell the two apart.
+- If an ordinary window was added and another one has the focus, `open` refuses. The small windows above the others do not count here, only when a window is closed.
+- If the Return adds no ordinary window and another room's window that was already open gets the focus, `open` takes it for the room's window. It cannot tell the two apart.
 
 ## Read
 

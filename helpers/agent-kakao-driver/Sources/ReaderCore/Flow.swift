@@ -86,7 +86,7 @@ public struct Flow<S: Screen> {
     public func answer(_ request: Request, version: String) throws -> String {
         do {
             return try act(request, version: version)
-        } catch where error as? Refusal != .windowLeftOpen {
+        } catch where error as? Refusal != .windowLeftOpen && error as? Refusal != .severalCopies {
             // Without the permission every read fails, and each one looks like something else.
             throw isAllowed ? error : Refusal.accessibilityDenied
         }
@@ -106,7 +106,8 @@ public struct Flow<S: Screen> {
     // MARK: - actions
 
     func status() throws -> String {
-        let running = screen.process() != nil
+        // The first of several copies says nothing about the others.
+        let running = screen.copies() > 1 || screen.process() != nil
         let readable = running && screen.copies() == 1 && isAllowed && screen.isFront()
         return try statusLine(
             running: running,
@@ -128,9 +129,9 @@ public struct Flow<S: Screen> {
         // The driver waits one second for the focus and for the selection too, in daily use.
         // Nothing is open yet, so an answer that comes later only skips the room.
         screen.focus(list)
-        guard poll(1, { screen.hasFocus(list) }) else { throw Refusal.selectionChanged }
+        try waitOneSecond { screen.hasFocus(list) }
         screen.select(row, in: list)
-        guard poll(1, { screen.selectedRows(of: list) == [row] }) else { throw Refusal.selectionChanged }
+        try waitOneSecond { screen.selectedRows(of: list) == [row] }
 
         // The same rows as in the last pass: one that came in since can have the same title.
         guard screen.chatList(in: main) == list, isTitled(row, title), screen.rows(of: list) == rows
@@ -202,6 +203,13 @@ public struct Flow<S: Screen> {
         return true
     }
 
+    /// For the focus and the selection. One read can take longer than the second, and what it
+    /// says is then too late as well.
+    func waitOneSecond(_ done: () -> Bool) throws {
+        let end = screen.clock() + 1
+        guard poll(1, done), screen.clock() < end else { throw Refusal.selectionChanged }
+    }
+
     func check(focus window: S.Element) throws {
         guard screen.isFront() else { throw Refusal.otherApp }
         guard screen.hasDialog(on: window) == false else { throw Refusal.dialog }
@@ -212,9 +220,9 @@ public struct Flow<S: Screen> {
     var isAllowed: Bool { screen.isTrusted() && !(screen.copies() == 1 && screen.isDenied()) }
 
     func checkRunning() throws {
+        guard screen.copies() <= 1 else { throw Refusal.severalCopies }
         guard isAllowed else { throw Refusal.accessibilityDenied }
         guard screen.process() != nil else { throw Refusal.appNotRunning }
-        guard screen.copies() == 1 else { throw Refusal.severalCopies }
     }
 
     /// Brings KakaoTalk's main window forward.
