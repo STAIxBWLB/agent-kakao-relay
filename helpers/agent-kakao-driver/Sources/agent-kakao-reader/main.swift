@@ -130,9 +130,6 @@ func tableRows(_ table: AXUIElement) -> [AXUIElement]? {
     return elements(table, "AXChildren").flatMap { rowsAmong($0) { text($0, "AXRole") } }
 }
 
-/// KakaoTalk answers for these with attributes of their own. Nothing in them is a text to read.
-let opaqueRoles: Set = ["AXButton", "AXLink", "AXImage"]
-
 // MARK: - KakaoTalk
 
 struct KakaoTalk: Screen {
@@ -257,40 +254,22 @@ struct KakaoTalk: Screen {
     func rows(of list: AXUIElement) -> [AXUIElement]? { tableRows(list) }
 
     func title(ofRow row: AXUIElement) -> RowRead {
-        func walk(_ elements: [AXUIElement], depth: Int) -> RowRead {
-            // What is left out can be the title.
-            if depth > 4 { return elements.isEmpty ? .untitled : .unreadable }
-            for element in elements {
-                guard
-                    let found = attributes(
-                        element,
-                        [
-                            "AXRole", "AXValue", "AXTitle", "AXDescription", "AXNumberOfCharacters",
-                            "AXChildren",
-                        ]), let role = found["AXRole"] as? String
-                else { return .unreadable }
-                let label = ["AXValue", "AXTitle", "AXDescription"].lazy
-                    .compactMap { found[$0] as? String }
-                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                if role == "AXStaticText", let label, isRowTitle(label) {
-                    guard let shown = shownTitle(element, found, label: label) else { return .unreadable }
-                    return .title(normalizedTitle(shown))
-                }
-                if opaqueRoles.contains(role) { continue }
-                let inner = walk(found["AXChildren"] as? [AXUIElement] ?? [], depth: depth + 1)
-                if inner != .untitled { return inner }
-            }
-            return .untitled
-        }
-        return elements(row, "AXChildren").map { walk($0, depth: 1) } ?? .unreadable
+        elements(row, "AXChildren").map { rowTitle($0, part: part) } ?? .unreadable
     }
 
-    /// The title without KakaoTalk's room-kind label. nil when it is not certain.
-    func shownTitle(_ element: AXUIElement, _ found: [String: AnyObject], label: String) -> String? {
-        // The label is in the value only.
-        guard found["AXValue"] as? String == label else { return label }
+    func part(_ element: AXUIElement) -> RowPart<AXUIElement>? {
+        guard
+            let found = attributes(
+                element,
+                ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXNumberOfCharacters", "AXChildren"]),
+            let role = found["AXRole"] as? String
+        else { return nil }
         let characters = found["AXNumberOfCharacters"] as? Int
-        return ReaderCore.shownTitle(label, characters: characters) {
+        return RowPart(
+            role: role, value: found["AXValue"] as? String,
+            otherLabels: ["AXTitle", "AXDescription"].compactMap { found[$0] as? String },
+            characters: characters, children: found["AXChildren"] as? [AXUIElement] ?? []
+        ) {
             var range = CFRange(location: 0, length: characters ?? 0)
             var shown: CFTypeRef?
             guard let argument = AXValueCreate(.cfRange, &range),

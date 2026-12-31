@@ -212,7 +212,7 @@ public func chatsLine(rows: [RowRead], reachedEnd: Bool, fetchedAt: Date) throws
     struct Result: Encodable { let fetchedAt: String, complete: Bool, rows: [Row] }
     var complete = reachedEnd && rows.count <= 200
     var listed: [Row] = []
-    for (index, row) in rows.enumerated() where row != .untitled {
+    for (index, row) in rows.enumerated() {
         if let title = row.title, isTitle(title), listed.count < 200 {
             listed.append(Row(index: index, title: title))
         } else {
@@ -368,6 +368,53 @@ public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) 
     guard let shown = shown(), shown.utf16.count == characters else { return nil }
     let title = titleWithoutLabel(value, shown: shown)
     return title == value ? nil : title
+}
+
+/// KakaoTalk answers for these with attributes of their own. Nothing in them is a text to read.
+public let opaqueRoles: Set = ["AXButton", "AXLink", "AXImage"]
+
+/// One element inside a row of the chat list.
+public struct RowPart<E> {
+    let role: String, value: String?, otherLabels: [String], characters: Int?, children: [E]
+    let shown: () -> String?
+
+    public init(
+        role: String, value: String?, otherLabels: [String] = [], characters: Int?, children: [E],
+        shown: @escaping () -> String?
+    ) {
+        (self.role, self.value, self.otherLabels) = (role, value, otherLabels)
+        (self.characters, self.children, self.shown) = (characters, children, shown)
+    }
+}
+
+/// The title of a row, from the elements in it. It is the first text of the row. When that one is
+/// not certain to be a title, no later one is taken: a member count, a date or a badge such as
+/// `300+` follows. `part` is nil for an element that could not be read.
+public func rowTitle<E>(_ elements: [E], part: (E) -> RowPart<E>?) -> RowRead {
+    /// nil if there is no text.
+    func first(_ elements: [E], depth: Int) -> RowRead? {
+        // What is left out can be the title.
+        if depth > 4 { return elements.isEmpty ? nil : .unreadable }
+        for element in elements {
+            guard let part = part(element) else { return .unreadable }
+            if part.role == "AXStaticText" {
+                let blank = { (text: String) in text.allSatisfy(\.isWhitespace) }
+                // The room-kind label is in the value only.
+                let title =
+                    if let value = part.value, !blank(value) {
+                        shownTitle(value, characters: part.characters, shown: part.shown)
+                    } else {
+                        part.otherLabels.first { !blank($0) }
+                    }
+                guard let title, isRowTitle(title) else { return .unreadable }
+                return .title(normalizedTitle(title))
+            }
+            if opaqueRoles.contains(part.role) { continue }
+            if let read = first(part.children, depth: depth + 1) { return read }
+        }
+        return nil
+    }
+    return first(elements, depth: 1) ?? .unreadable
 }
 
 /// The rows among the children of a list, or nil when the role of one is not known. It could be a

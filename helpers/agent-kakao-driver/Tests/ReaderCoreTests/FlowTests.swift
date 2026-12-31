@@ -218,6 +218,33 @@ let lunch = Request.open(title: "Lunch")
     }
 }
 
+@Test func aRowWithoutAKnownTitleIsNotPassedOver() {
+    for read in [RowRead.untitled, .unreadable] {
+        for titles in [[.title("Lunch"), read], [.title("Books"), read]] {
+            let fake = fake { $0.rowTitles = titles }
+            #expect(throws: Refusal.listUnreadable) { try run(fake, lunch).get() }
+            #expect(!fake.did.contains("return"))
+        }
+    }
+}
+
+@Test func aSearchThatBeginsDuringThePassesCounts() {
+    for request in [Request.chats, lunch, .open(title: "Missing")] {
+        let fake = fake { $0.onTitleRead = { if $0.titleReads == 6 { $0.list = nil } } }
+        #expect(throws: Refusal.listUnreadable) { try run(fake, request).get() }
+        #expect(!fake.did.contains("return"))
+    }
+}
+
+@Test func theListStillHasTheFocusAfterTheLastReads() {
+    let changes: [(Fake) -> Void] = [{ $0.listFocus = false }, { $0.selected = [1] }, { $0.selected = [0, 1] }]
+    for change in changes {
+        let fake = fake { $0.onTitleRead = { if $0.titleReads == 7 { change($0) } } }
+        #expect(throws: Refusal.selectionChanged) { try run(fake, lunch).get() }
+        #expect(!fake.did.contains("return"))
+    }
+}
+
 @Test func openNeedsToKnowTheWindowsBeforeTheReturn() {
     let unknown: [(Fake) -> Void] = [
         { $0.numbersReadable = false },

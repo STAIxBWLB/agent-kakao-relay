@@ -161,7 +161,7 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
         let listed = try #require(result["rows"] as? [NSDictionary])
         return (result["complete"] as! Bool, listed.map { $0["index"] as! Int })
     }
-    #expect(try result([.title("Reed"), .untitled, .title("Reed")]) == (true, [0, 2]))
+    #expect(try result([.title("Reed"), .untitled, .title("Reed")]) == (false, [0, 2]))
     #expect(try result([.title("Reed")], reachedEnd: false) == (false, [0]))
     #expect(try result([.unreadable, .title("Reed")]) == (false, [1]))
     #expect(try result([.title("a\nb"), .title("Reed")]) == (false, [1]))
@@ -296,6 +296,43 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(shownTitle(value, characters: nil) { "Garden Club" } == nil)
     #expect(shownTitle(value, characters: 0) { "" } == nil)
     #expect(shownTitle("Team Chat, 2026", characters: 4) { "2026" } == nil)
+}
+
+@Test func theTitleOfARowIsItsFirstTextOrNotKnown() {
+    // The shape of a captured row: the title, the members, the date, the preview and the badge.
+    func text(_ value: String?, characters: Int? = nil) -> RowPart<Int> {
+        RowPart(role: "AXStaticText", value: value, characters: characters, children: []) { nil }
+    }
+    func other(_ role: String, _ children: [Int] = []) -> RowPart<Int> {
+        RowPart(role: role, value: nil, characters: nil, children: children) { nil }
+    }
+    func read(_ title: RowPart<Int>?, badge: String = "300+") -> RowRead {
+        let parts: [Int: RowPart<Int>?] = [
+            0: other("AXCell", [1, 2, 3, 4, 5, 6]), 1: other("AXButton", [9]), 2: title, 3: text("10"),
+            4: text("Sep 16"), 5: other("AXTextArea"), 6: text(badge), 9: text("Not a title"),
+        ]
+        return rowTitle([0]) { parts[$0]! }
+    }
+    #expect(read(text("Garden  Club ")) == .title("Garden Club"))
+    // With and without a later text that reads as a title.
+    for badge in ["300+", "71"] {
+        for title in ["2026", "300", "Sep 16", " ", nil] {
+            #expect(read(text(title), badge: badge) == .unreadable, "\(title ?? "nil"), \(badge)")
+        }
+        #expect(read(text("Team Chat, 2026", characters: 4), badge: badge) == .unreadable)
+        #expect(read(nil, badge: badge) == .unreadable)
+    }
+    // An element that could not be read, or one that is nested deeper than the walk goes, before a
+    // text that reads as a title.
+    #expect(rowTitle([1, 2]) { $0 == 1 ? nil : text("300+") } == .unreadable)
+    #expect(rowTitle([1, 2]) { $0 == 1 ? other("AXGroup", [1]) : text("300+") } == .unreadable)
+    // No text at all.
+    #expect(rowTitle([0]) { _ in other("AXImage") } == .unreadable)
+    #expect(rowTitle([Int]()) { _ in nil } == .unreadable)
+    let described = RowPart<Int>(
+        role: "AXStaticText", value: "", otherLabels: ["", "Garden Club"], characters: 0, children: []
+    ) { nil }
+    #expect(rowTitle([0]) { _ in described } == .title("Garden Club"))
 }
 
 @Test func aSearchIsRuledOutOnlyByACompleteLook() {

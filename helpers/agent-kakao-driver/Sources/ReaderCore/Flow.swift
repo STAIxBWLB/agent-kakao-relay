@@ -100,14 +100,14 @@ public struct Flow<S: Screen> {
 
     func chats() throws -> String {
         let (main, list) = try chatWindow()
-        let (rows, reads) = try settledRows(of: list, limit: 200)
+        let (rows, reads) = try settledRows(of: list, in: main, limit: 200)
         try check(focus: main)
         return try chatsLine(rows: reads, reachedEnd: rows.count <= 200, fetchedAt: screen.date())
     }
 
     func open(_ title: String) throws -> String {
         let (main, list) = try chatWindow()
-        let (row, rows) = try match(title, in: list)
+        let (row, rows) = try match(title, in: list, of: main)
 
         try check(focus: main)
         screen.focus(list)
@@ -117,12 +117,15 @@ public struct Flow<S: Screen> {
         _ = poll(1) { screen.selectedRows(of: list) == [row] }
 
         // The same rows as in the last pass: one that came in since can have the same title.
-        guard screen.chatList(in: main) == list, screen.hasFocus(list), isTitled(row, title),
-            screen.rows(of: list) == rows, screen.selectedRows(of: list) == [row]
+        guard screen.chatList(in: main) == list, isTitled(row, title), screen.rows(of: list) == rows
         else { throw Refusal.selectionChanged }
         // Without it nothing could tell afterwards which window the Return opened.
         guard let before = windowsNow(main: main) else { throw Refusal.windowNotReady }
         try check(focus: main)
+        // The Return goes to what has the focus now, and the reads above can take seconds.
+        guard screen.selectedRows(of: list) == [row], screen.hasFocus(list) else {
+            throw Refusal.selectionChanged
+        }
         // What follows the Return has to fit before the deadline, or a window would stay open.
         // Last, because each check above can take seconds.
         guard screen.clock() - started < Request.open(title: title).deadline - 25 else {
@@ -226,7 +229,9 @@ public struct Flow<S: Screen> {
     /// the same. A room that moves during a pass can be missed by it, and with it a second room of
     /// the same title. So every other pass reads upwards: a move that hides a room from one
     /// direction shows it twice to the other.
-    func settledRows(of list: S.Element, limit: Int = .max) throws -> (rows: [S.Element], reads: [RowRead]) {
+    func settledRows(
+        of list: S.Element, in main: S.Element, limit: Int = .max
+    ) throws -> (rows: [S.Element], reads: [RowRead]) {
         /// nil if the rows changed meanwhile.
         func pass(upwards: Bool) throws -> (rows: [S.Element], reads: [RowRead])? {
             let rows = try self.rows(of: list)
@@ -237,19 +242,25 @@ public struct Flow<S: Screen> {
         var last = try pass(upwards: false)
         for number in 1...3 {
             let next = try pass(upwards: number % 2 == 1)
-            if let next, let last, next == last { return next }
+            if let next, let last, next == last {
+                // A search that began meanwhile would leave rows out.
+                guard screen.chatList(in: main) == list else { throw Refusal.listUnreadable }
+                return next
+            }
             last = next
         }
         throw Refusal.listUnreadable
     }
 
     /// The one row of the whole list with this title, and all rows.
-    func match(_ title: String, in list: S.Element) throws -> (row: S.Element, rows: [S.Element]) {
-        let (rows, reads) = try settledRows(of: list)
+    func match(
+        _ title: String, in list: S.Element, of main: S.Element
+    ) throws -> (row: S.Element, rows: [S.Element]) {
+        let (rows, reads) = try settledRows(of: list, in: main)
         let matches = exactTitleRows(reads.map(\.title), title: title)
         if matches.count > 1 { throw Refusal.ambiguous }
-        // A row that could not be read can be the room or a second one with its title.
-        if reads.contains(.unreadable) { throw Refusal.listUnreadable }
+        // A row without a known title can be the room or a second one with its title.
+        if reads.contains(where: { $0.title == nil }) { throw Refusal.listUnreadable }
         guard let index = matches.first else { throw Refusal.notFound }
         return (rows[index], rows)
     }

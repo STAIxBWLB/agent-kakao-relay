@@ -82,6 +82,8 @@ The list counts only once two passes in a row gave the same rows and titles, one
 
 KakaoTalk puts the room kind before some titles, in a text that Accessibility gives but the list does not show. A title counts as read only when the shown text confirms where it starts. If that text cannot be read, or is only a number or a date, the title is not known.
 
+The title is the first text of a row. If that text is only a number or a date, or the row has no text, the title is not known either. The helper does not go on to a later text, which can be a member count, a date or a badge. So one room that is named only with a number or a date makes `open` answer `[LIST_UNREADABLE]` for every room.
+
 - Two or more matches: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.
 - The list could not be read to its end, a title in it is not known, it kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
