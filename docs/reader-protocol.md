@@ -72,7 +72,7 @@ In `status`, `locked` and `protected_dialog` are `true`, `false` or `null`. `nul
 
 The consumer stops when `running` is `false` or one of the other two is `true`. It goes on after `null`. `open` then checks with KakaoTalk in front, and refuses unless it sees the normal chat window without a dialog.
 
-**chats** lists the exact strings that `open` accepts. `complete` is `false` when the list was longer than 200 rows or a title could not be read. No consumer needs this action yet, so it can be built last.
+**chats** lists the exact strings that `open` accepts. `complete` is `false` when the list was longer than 200 rows or a title could not be read or is one that `open` does not accept; such a row is left out. No consumer needs this action yet, so it can be built last.
 
 ## Room titles
 

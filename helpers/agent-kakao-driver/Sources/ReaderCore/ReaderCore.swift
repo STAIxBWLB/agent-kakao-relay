@@ -128,9 +128,20 @@ public struct WindowIdentity {
         return "\(number).\(digest).\(origin)"
     }
 
-    /// Where to look for the window of a token and who opened it. It proves nothing before
-    /// the whole token was compared. nil: this helper did not make the token.
-    public static func parts(of token: String) -> (number: Int, openedByHelper: Bool)? {
+    /// The window of `token`, if it is still the same one. `seen` gives what is there now under
+    /// a window number, or nil when there is no such window. Its `openedByHelper` is not used:
+    /// only the token knows that.
+    public static func of(_ token: String, seen: (Int) throws -> WindowIdentity?) throws -> WindowIdentity {
+        guard let parts = parts(of: token) else { throw Refusal.windowChanged }
+        guard var now = try seen(parts.number) else { throw Refusal.windowGone }
+        now.openedByHelper = parts.openedByHelper
+        guard now.token == token else { throw Refusal.windowChanged }
+        return now
+    }
+
+    /// The parts of a token that are not in its digest alone. They prove nothing before the
+    /// whole token was compared. nil: this helper did not make the token.
+    static func parts(of token: String) -> (number: Int, openedByHelper: Bool)? {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, let number = Int(parts[0]), ["o", "a"].contains(parts[2]) else {
             return nil
@@ -199,7 +210,7 @@ public func statusLine(running: Bool, protectedDialog: Bool?) throws -> String {
 public func chatsLine(rows: [RowRead], reachedEnd: Bool, fetchedAt: Date) throws -> String {
     struct Row: Encodable { let index: Int, title: String }
     struct Result: Encodable { let fetchedAt: String, complete: Bool, rows: [Row] }
-    var complete = reachedEnd
+    var complete = reachedEnd && rows.count <= 200
     var listed: [Row] = []
     for (index, row) in rows.enumerated() where row != .untitled {
         if let title = row.title, isTitle(title), listed.count < 200 {
@@ -235,6 +246,17 @@ public struct Frame: Codable, Equatable {
         guard [x, y, w, h].allSatisfy(\.isFinite), w > 0, h > 0 else { return nil }
         (self.x, self.y, self.w, self.h) = (x, y, w, h)
     }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        func field(_ key: CodingKeys) throws -> Double { try fields.decode(Double.self, forKey: key) }
+        guard let frame = Frame(x: try field(.x), y: try field(.y), w: try field(.w), h: try field(.h))
+        else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "a frame without a size"))
+        }
+        self = frame
+    }
 }
 
 /// One element as KakaoTalk exposes it. A field that is not known is left out of the JSON,
@@ -251,12 +273,14 @@ public struct Item: Codable, Equatable {
         role: String?, frame: Frame?, value: String? = nil, title: String? = nil,
         description: String? = nil, help: String? = nil
     ) {
+        // An empty text says no more than a missing one.
+        func shown(_ text: String?) -> String? { text?.isEmpty == false ? text : nil }
         self.role = role ?? ""
         self.frame = frame
-        self.value = value
-        self.title = title
-        self.description = description
-        self.help = help
+        self.value = shown(value)
+        self.title = shown(title)
+        self.description = shown(description)
+        self.help = shown(help)
     }
 
     var hasText: Bool {

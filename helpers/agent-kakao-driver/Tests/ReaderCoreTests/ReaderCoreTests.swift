@@ -76,7 +76,7 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(Array(title.utf8) == Array(mark.utf8) && window == "w")
 }
 
-@Test func aTokenFitsOnlyTheSameWindowProcessTitleAndOrigin() {
+@Test func aTokenFitsOnlyTheSameWindowProcessTitleAndOrigin() throws {
     let opened = WindowIdentity(
         number: 7, process: 42, processStarted: 1_000, title: "Caf\u{e9}", windowTitle: "Reed",
         openedByHelper: true)
@@ -95,8 +95,28 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
         #expect(other.token != opened.token)
         // Nor does a token whose ends were swapped with those of the other.
         let digest = opened.token.split(separator: ".")[1]
-        #expect(other.token != "\(other.number).\(digest).\(other.openedByHelper ? "o" : "a")")
+        let forged = "\(other.number).\(digest).\(other.openedByHelper ? "o" : "a")"
+        #expect(throws: Refusal.windowChanged) { try WindowIdentity.of(forged) { _ in other } }
+        // Only the number and the origin stand outside the digest; for the others it is the real one.
+        if forged != opened.token {
+            #expect(throws: Refusal.windowChanged) { try WindowIdentity.of(forged) { _ in opened } }
+        }
+        // Who opened it comes from the token, so that one change does not count here.
+        if other.openedByHelper {
+            #expect(throws: Refusal.windowChanged) { try WindowIdentity.of(opened.token) { _ in other } }
+        }
     }
+    for byHelper in [true, false] {
+        var made = opened
+        made.openedByHelper = byHelper
+        let found = try WindowIdentity.of(made.token) { number in
+            #expect(number == 7)
+            return opened
+        }
+        #expect(found.openedByHelper == byHelper)
+    }
+    #expect(throws: Refusal.windowGone) { try WindowIdentity.of(opened.token) { _ in nil } }
+    #expect(throws: Refusal.windowChanged) { try WindowIdentity.of("k1.4f2a.7.o") { _ in opened } }
     #expect(WindowIdentity.parts(of: opened.token)! == (7, true))
     #expect(WindowIdentity.parts(of: "7.00.a")! == (7, false))
     for foreign in ["", "7", "x.00.o", "7.00.b", "7.00.o.o", "k1.4f2a.7.o"] {
@@ -122,6 +142,11 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     try expect("missing-permission", checkLine(version: "1.0.0", accessibility: false))
     try expect("status", statusLine(running: true, protectedDialog: nil))
     try expect("not-running", statusLine(running: false, protectedDialog: nil))
+    try expect(
+        "chats",
+        chatsLine(
+            rows: [.title("Fixture A"), .title("Fixture B")], reachedEnd: true,
+            fetchedAt: date.addingTimeInterval(-1)))
     try expect("open", openLine(windowID: "k1.4f2a.7.o"))
     try expect("close", closeLine(windowID: "k1.4f2a.7.o", scanID: 1002, closed: true))
     try expect("close-user-window", closeLine(windowID: "k1.4f2a.7.a", scanID: 1003, closed: false))
@@ -143,6 +168,7 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     let worst = RowRead.title(String(repeating: "\"", count: 256))
     #expect(try result(Array(repeating: worst, count: 200)) == (true, Array(0..<200)))
     #expect(try result(Array(repeating: worst, count: 201)) == (false, Array(0..<200)))
+    #expect(try result(Array(repeating: worst, count: 200) + [.untitled]) == (false, Array(0..<200)))
 }
 
 /// Builds each sample dump again from its rows. Where the sample shows a consumer that must
@@ -205,6 +231,14 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     #expect(isReady([photo], transcript: area))
     #expect(Frame(x: 0, y: 0, w: 0, h: 5) == nil)
     #expect(Frame(x: .nan, y: 0, w: 5, h: 5) == nil)
+    #expect(throws: DecodingError.self) {
+        try JSONDecoder().decode(Frame.self, from: Data(#"{"x":0,"y":0,"w":0,"h":5}"#.utf8))
+    }
+}
+
+@Test func emptyTextsAreLeftOut() {
+    let item = Item(role: "AXTextArea", frame: area, value: "", title: "", description: " ", help: "")
+    #expect(item == Item(role: "AXTextArea", frame: area, description: " "))
 }
 
 @Test func containersAreLeftOutAndTheirContentsKept() {
@@ -216,21 +250,20 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
 }
 
 @Test func aReadOverTheLimitIsRefusedAndTheLargestOneFitsItsLine() throws {
-    func line(_ count: Int, disturbed: Bool = false) throws -> String {
+    func line(_ count: Int, of text: String = "a", disturbed: Bool = false) throws -> String {
         try readLine(
             title: "Reed", windowID: token, scanID: 1, fetchedAt: date, transcript: area,
-            rows: [message(1, String(repeating: "\"", count: count))], disturbed: disturbed)
+            rows: [message(1, String(repeating: text, count: count))], disturbed: disturbed)
     }
     func size(_ line: String) throws -> Int {
         ((try object(line)["result"] as! NSDictionary)["dump"] as! String).utf8.count
     }
     let limit = 1024 * 1024
+    let room = limit - (try size(line(1))) + 1
+    #expect(try size(line(room)) == limit)
+    #expect(throws: Refusal.dumpTooLarge) { try line(room + 1) }
     // Every quote takes two bytes in the dump and four in the line.
-    let count = (limit - (try size(line(0)))) / 2
-    let largest = try line(count)
-    #expect(try size(largest) > limit - 2)
-    #expect(largest.utf8.count <= 2 * limit + 4096)
-    #expect(throws: Refusal.dumpTooLarge) { try line(count + 1) }
+    #expect(try line(room / 2, of: "\"").utf8.count <= 2 * limit + 4096)
     #expect(try line(1).contains("\\\"ready\\\":true"))
     #expect(try line(1, disturbed: true).contains("\\\"ready\\\":false"))
 }

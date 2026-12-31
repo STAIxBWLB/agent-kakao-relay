@@ -333,7 +333,7 @@
       "exit": 0,
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1010,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1010,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[]}\"}}\n",
       "consumer": "retry-room",
-      "note": "There is nothing to store."
+      "note": "There is nothing to store. The helper says ready false here. This sample is for a consumer that must not rely on it."
     },
     {
       "name": "no-message",
@@ -357,7 +357,7 @@
       "exit": 0,
       "stdout": "{\"protocol\":\"agent-kakao-reader/v1\",\"action\":\"read\",\"result\":{\"window_id\":\"k1.4f2a.7.o\",\"scan_id\":1012,\"dump\":\"{\\\"chat\\\":\\\"Fixture A\\\",\\\"window_id\\\":\\\"k1.4f2a.7.o\\\",\\\"scan_id\\\":1012,\\\"fetched_at\\\":\\\"2026-01-10T02:45:01.000Z\\\",\\\"ready\\\":true,\\\"first_minute_complete\\\":null,\\\"transcript\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"rows\\\":[{\\\"index\\\":10,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":60},\\\"items\\\":[{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"fixture-source\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":0,\\\"w\\\":100,\\\"h\\\":12}},{\\\"role\\\":\\\"AXTextArea\\\",\\\"frame\\\":{\\\"x\\\":5,\\\"y\\\":15,\\\"w\\\":170,\\\"h\\\":30}},{\\\"role\\\":\\\"AXStaticText\\\",\\\"value\\\":\\\"2\\\\n오전 11:40\\\",\\\"help\\\":\\\"2026. 1. 10.\\\",\\\"frame\\\":{\\\"x\\\":180,\\\"y\\\":30,\\\"w\\\":50,\\\"h\\\":12}}]},{\\\"index\\\":11,\\\"frame\\\":{\\\"x\\\":0,\\\"y\\\":0,\\\"w\\\":400,\\\"h\\\":640},\\\"items\\\":[]}]}\"}}\n",
       "consumer": "retry-room",
-      "note": "The message area of the row has no text field at all."
+      "note": "The message area of the row has no text field at all. The helper says ready false here. This sample is for a consumer that must not rely on it."
     },
     {
       "name": "locked-screen",
