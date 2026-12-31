@@ -8,20 +8,27 @@ import Testing
 /// An invented KakaoTalk. Windows are the numbers from 100, rows the ones below, the list is 99.
 /// `did` has everything that was done to it.
 final class Fake: Screen {
-    var trusted = true, running = true, front = true, activates = true, dialog: Bool? = false
+    var trusted = true, denied = false, running = true, processKnown = true, count = 1, front = true, activates = true, dialog: Bool? = false
     var started: UInt64 = 5
     var windowList: [Int]? = [100], focused: Int? = 100, main: Int? = 100
     var titles = [100: "KakaoTalk"]
     /// Windows that only the window server knows, such as one in another Space.
     var hidden: Set<Int> = [], numbersReadable = true, shownReadable = true
+    /// The layers of windows that are not on layer 0, by window number.
+    var layers: [Int: Int] = [:]
     var list: Int? = 99, rowTitles: [RowRead] = [.title("Lunch"), .title("Books"), .title("Trip")]
     var order: [Int]?, selected: [Int] = [], listFocus = false, closes = true
     var capture: Capture? = Capture(transcript: area, rows: [message(0, "hello")], disturbed: false)
-    var now = 0.0, titleReads = 0, did: [String] = []
+    /// Frames of windows that are not at their usual place.
+    var frames: [Int: CGRect] = [:]
+    /// How long one read of the focus or of the selection takes.
+    var focusReadTakes = 0.0, selectionReadTakes = 0.0
+    var now = 0.0, titleReads = 0, probes = 0, did: [String] = []
     /// What the Return does, and what happens after a title was read or while time passes.
     var onReturn: (Fake) -> Void = { $0.show(101, "Room") }
     var onTitleRead: (Fake) -> Void = { _ in }, onWait: (Fake) -> Void = { _ in }
-    var onSelect: (Fake) -> Void = { _ in }
+    var onFocus: (Fake) -> Void = { _ in }, onSelect: (Fake) -> Void = { _ in }
+    var onCapture: (Fake) -> Void = { _ in }
 
     func show(_ window: Int, _ title: String) {
         if windowList?.contains(window) == false { windowList?.append(window) }
@@ -30,19 +37,29 @@ final class Fake: Screen {
     }
 
     func isTrusted() -> Bool { trusted }
-    func process() -> (id: Int32, started: UInt64)? { running ? (7, started) : nil }
+    func isDenied() -> Bool {
+        probes += 1
+        return denied
+    }
+    func copies() -> Int { running ? count : 0 }
+    func process() -> (id: Int32, started: UInt64)? { running && processKnown ? (7, started) : nil }
     func isFront() -> Bool { front }
     func hasDialog(on window: Int?) -> Bool? { dialog }
     func windows() -> [Int]? { windowList }
     func focusedWindow() -> Int? { focused }
     func mainWindow() -> Int? { main }
     func title(of window: Int) -> String? { titles[window] }
-    func frame(of window: Int) -> CGRect? { CGRect(x: window * 50, y: 0, width: 300, height: 400) }
-    func shownWindows() -> [(number: Int, frame: CGRect)]? {
-        shownReadable ? titles.keys.sorted(by: >).map { ($0 + 1000, frame(of: $0)!) } : nil
+    func frame(of window: Int) -> CGRect? {
+        frames[window] ?? CGRect(x: window * 50, y: 0, width: 300, height: 400)
     }
-    func windowNumbers() -> Set<Int>? {
-        numbersReadable ? Set(titles.keys.map { $0 + 1000 }).union(hidden) : nil
+    func shownWindows() -> [(number: Int, layer: Int, frame: CGRect)]? {
+        guard shownReadable else { return nil }
+        return titles.keys.sorted(by: >).map { ($0 + 1000, layers[$0 + 1000] ?? 0, frame(of: $0)!) }
+    }
+    func windowLayers() -> [Int: Int]? {
+        guard numbersReadable else { return nil }
+        let numbers = Set(titles.keys.map { $0 + 1000 }).union(hidden)
+        return Dictionary(uniqueKeysWithValues: numbers.map { ($0, layers[$0] ?? 0) })
     }
     func chatList(in main: Int) -> Int? { list }
     func rows(of list: Int) -> [Int]? { order ?? Array(rowTitles.indices) }
@@ -51,9 +68,18 @@ final class Fake: Screen {
         defer { onTitleRead(self) }
         return rowTitles[row]
     }
-    func hasFocus(_ list: Int) -> Bool { listFocus }
-    func selectedRows(of list: Int) -> [Int]? { selected }
-    func messageArea(of window: Int) -> Capture? { capture }
+    func hasFocus(_ list: Int) -> Bool {
+        now += focusReadTakes
+        return listFocus
+    }
+    func selectedRows(of list: Int) -> [Int]? {
+        now += selectionReadTakes
+        return selected
+    }
+    func messageArea(of window: Int) -> Capture? {
+        defer { onCapture(self) }
+        return capture
+    }
 
     func activate() {
         did.append("activate")
@@ -66,6 +92,7 @@ final class Fake: Screen {
     func focus(_ list: Int) {
         did.append("focus")
         listFocus = true
+        onFocus(self)
     }
     func select(_ row: Int, in list: Int) {
         did.append("select \(row)")
@@ -130,11 +157,67 @@ let lunch = Request.open(title: "Lunch")
     }
 }
 
+@Test func aPermissionThatIsMissingForKakaoTalkOnlyIsNotAllowed() throws {
+    for change: (Fake) -> Void in [{ $0.denied = true }, { $0.trusted = false }] {
+        let fake = fake { $0.dialog = true; change($0) }
+        let check = try #require(try run(fake, .check).get()["result"] as? NSDictionary)
+        #expect(check["accessibility"] as? Bool == false)
+        let status = try #require(try run(fake, .status).get()["result"] as? NSDictionary)
+        #expect(status["running"] as? Bool == true)
+        #expect(status["protected_dialog"] is NSNull)
+        #expect(fake.did.isEmpty)
+    }
+}
+
+@Test func aPermissionThatGoesAwayIsNamed() throws {
+    // Every read fails then, as if another app were in front.
+    let lose: (Fake) -> Void = { ($0.denied, $0.front, $0.focused, $0.list) = (true, false, nil, nil) }
+    let before = fake { $0.onSelect = lose }
+    #expect(throws: Refusal.accessibilityDenied) { try run(before, lunch).get() }
+    #expect(!before.did.contains("return"))
+    #expect(refusal(.chats) { $0.onTitleRead = lose } == .accessibilityDenied)
+
+    // The window that may be open is more important.
+    #expect(refusal(lunch) { $0.onReturn = { $0.show(101, "Room"); lose($0); $0.windowList = nil } } == .windowLeftOpen)
+
+    let fake = Fake()
+    let token = try windowID(run(fake, lunch))
+    fake.onCapture = lose
+    #expect(throws: Refusal.accessibilityDenied) {
+        try run(fake, .read(title: "Lunch", window: token)).get()
+    }
+}
+
+@Test func ofSeveralCopiesNoneIsChosen() throws {
+    let fake = Fake()
+    let token = try windowID(run(fake, lunch))
+    // The first one would refuse. It is not even asked for that, nor is anything known about it.
+    (fake.count, fake.did, fake.dialog, fake.denied, fake.probes) = (2, [], true, true, 0)
+    fake.processKnown = false
+    for trusted in [false, true] {
+        fake.trusted = trusted
+        for request in [
+            Request.chats, lunch, .read(title: "Lunch", window: token), .close(title: "Lunch", window: token),
+        ] {
+            #expect(throws: Refusal.severalCopies) { try run(fake, request).get() }
+        }
+    }
+    let status = try #require(try run(fake, .status).get()["result"] as? NSDictionary)
+    #expect(status["running"] as? Bool == true)
+    #expect(status["protected_dialog"] is NSNull)
+    let check = try #require(try run(fake, .check).get()["result"] as? NSDictionary)
+    #expect(check["accessibility"] as? Bool == true)
+    #expect(fake.did.isEmpty)
+    #expect(fake.probes == 0)
+}
+
 @Test func theChatWindowIsCheckedInOrder() throws {
     // Each change alone is refused. Together with the ones after it, it still comes first.
     let steps: [((Fake) -> Void, Refusal)] = [
+        ({ $0.count = 2 }, .severalCopies),
         ({ $0.trusted = false }, .accessibilityDenied),
-        ({ $0.running = false }, .appNotRunning),
+        ({ $0.denied = true }, .accessibilityDenied),
+        ({ $0.processKnown = false }, .appNotRunning),
         ({ ($0.front, $0.activates) = (false, false) }, .otherApp),
         ({ $0.dialog = true }, .dialog),
         ({ $0.main = nil }, .windowNotReady),
@@ -146,6 +229,7 @@ let lunch = Request.open(title: "Lunch")
             #expect(refusal(request) { fake in steps[index...].forEach { $0.0(fake) } } == step.1)
         }
         #expect(refusal(request) { $0.dialog = nil } == .dialog)
+        #expect(refusal(request) { $0.running = false } == .appNotRunning)
     }
     // `status` cannot tell after a failed read.
     #expect((try run(fake { $0.dialog = nil }, .status).get()["result"] as? NSDictionary)?["protected_dialog"] is NSNull)
@@ -254,6 +338,7 @@ let lunch = Request.open(title: "Lunch")
         { $0.onSelect = { $0.windowList = nil } },
         { $0.onSelect = { $0.windowList = [] } },
         { $0.titles = [:] },
+        { $0.titles = [:]; $0.hidden = [1103]; $0.layers = [1103: 3] },
     ]
     for (index, change) in unknown.enumerated() {
         let fake = fake(change)
@@ -324,6 +409,10 @@ let lunch = Request.open(title: "Lunch")
     let doubts: [(Fake) -> Void] = [
         { $0.show(101, "Room") },  // open before
         { $0.hidden = [1101] },  // in another Space before
+        {  // on another layer before
+            ($0.hidden, $0.layers) = ([1101], [1101: 3])
+            $0.onReturn = { $0.layers = [:]; $0.show(101, "Room") }
+        },
         { $0.windowList = [100, 101] },  // before, but without a number
     ]
     for (index, doubt) in doubts.enumerated() {
@@ -335,6 +424,48 @@ let lunch = Request.open(title: "Lunch")
             try run(fake, .close(title: "Lunch", window: token)).get()["result"] as? NSDictionary)
         #expect(result["closed"] as? Bool == false)
         #expect(!fake.did.contains("close 101"))
+    }
+}
+
+@Test func aNewWindowOnAnotherLayerIsNeitherTheRoomNorAReasonToRefuse() throws {
+    // KakaoTalk shows a small window of its own next to the room.
+    let beside = fake { $0.onReturn = { $0.show(101, "Room"); $0.hidden = [1103]; $0.layers = [1103: 3] } }
+    #expect(try windowID(run(beside, lunch)).hasSuffix(".o"))
+
+    // Accessibility lists it too.
+    let small: (Fake) -> Void = {
+        $0.show(103, "")
+        $0.layers = [1103: 3]
+        $0.show(101, "Room")
+    }
+    #expect(try windowID(run(fake { $0.onReturn = small }, lunch)).hasSuffix(".o"))
+    // Not certainly a small one: it is not on the screen, or an ordinary one has its frame.
+    #expect(refusal(lunch) { $0.onReturn = { small($0); $0.titles[103] = nil } } == .windowLeftOpen)
+    #expect(
+        refusal(lunch) { fake in
+            fake.frames[103] = fake.frame(of: 100)
+            fake.onReturn = small
+        } == .windowLeftOpen)
+
+    // One that has the focus and the frame of an ordinary one does not get its number.
+    let above = fake { fake in
+        fake.frames[103] = fake.frame(of: 100)
+        fake.onReturn = { $0.show(103, "Room"); $0.layers = [1103: 3] }
+    }
+    #expect(throws: Refusal.windowLeftOpen) { try run(above, lunch).get() }
+
+    // But then two windows are new, and none is closed.
+    let two = fake {
+        $0.onReturn = { $0.show(101, "Room"); $0.focused = 100; $0.hidden = [1103]; $0.layers = [1103: 3] }
+    }
+    #expect(throws: Refusal.windowLeftOpen) { try run(two, lunch).get() }
+    #expect(!two.did.contains { $0.hasPrefix("close") })
+
+    // The one new window is not an ordinary one, with the focus or without it.
+    for focused in [100, 101] {
+        let other = fake { $0.onReturn = { $0.show(101, "Room"); $0.focused = focused; $0.layers = [1101: 3] } }
+        #expect(throws: Refusal.windowLeftOpen) { try run(other, lunch).get() }
+        #expect(!other.did.contains { $0.hasPrefix("close") })
     }
 }
 
@@ -459,6 +590,56 @@ let lunch = Request.open(title: "Lunch")
     }
 }
 
+@Test func noAttemptStartsAfterTheTimeIsOver() throws {
+    let fake = Fake()
+    let token = try windowID(run(fake, lunch))
+    var starts: [Double] = [], pauses: [Double] = []
+    (fake.now, fake.capture) = (0, nil)
+    fake.onCapture = { starts.append($0.now); $0.now += 1.125 }
+    var last = 0.0
+    fake.onWait = { pauses.append($0.now - max(last, starts.last! + 1.125)); last = $0.now }
+    #expect(throws: Refusal.windowNotReady) { try run(fake, .read(title: "Lunch", window: token)).get() }
+    #expect(starts == [0, 1.375, 2.75])
+    #expect(pauses == [0.25, 0.25, 0.125])
+    #expect(fake.now == 4)
+}
+
+@Test func aFocusOrASelectionThatComesLateSkipsTheRoom() {
+    for (delay, opens) in [(0.95, true), (1.0, false)] {
+        let focus = fake { fake in
+            fake.onFocus = { fake in
+                fake.listFocus = false
+                let end = fake.now + delay
+                fake.onWait = { if $0.now >= end { $0.listFocus = true } }
+            }
+        }
+        let selection = fake { fake in
+            fake.onSelect = { fake in
+                fake.selected = []
+                let end = fake.now + delay
+                fake.onWait = { if $0.now >= end { $0.selected = [0] } }
+            }
+        }
+        for fake in [focus, selection] {
+            let answer = run(fake, lunch)
+            #expect(((try? answer.get()) != nil) == opens)
+            #expect(opens || answer == .failure(.selectionChanged))
+            #expect(fake.did.contains("return") == opens)
+        }
+        #expect(focus.did.contains("select 0") == opens)
+    }
+    // The answer is right, but the read that brought it took too long.
+    for (time, opens) in [(0.95, true), (1.0, false)] {
+        for slow: (Fake) -> Void in [{ $0.focusReadTakes = time }, { $0.selectionReadTakes = time }] {
+            let fake = fake(slow)
+            let answer = run(fake, lunch)
+            #expect(((try? answer.get()) != nil) == opens)
+            #expect(opens || answer == .failure(.selectionChanged))
+            #expect(fake.did.contains("return") == opens)
+        }
+    }
+}
+
 @Test func closeAnswersOnlyAfterTheWindowIsGone() throws {
     for closes in [true, false] {
         let fake = Fake()
@@ -512,6 +693,13 @@ let lunch = Request.open(title: "Lunch")
             "down.postToPid(app.processIdentifier)",
             "up.postToPid(app.processIdentifier)",
             #"if let button { AXUIElementPerformAction(button, "AXPress" as CFString) }"#,
+        ])
+    // KakaoTalk is looked up once, by its exact identifier and not by a name.
+    let lookups = shell.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { $0.contains("unningApplications") || $0.contains("localizedName") }
+    #expect(
+        lookups == [
+            #"apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.kakao.KakaoTalkMac")"#
         ])
 }
 
