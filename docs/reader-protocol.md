@@ -60,7 +60,11 @@ A read that is over the limit is refused with `[DUMP_TOO_LARGE]`. It is never cu
 | `read` | `--title=`, `--window=` | `window_id`, `scan_id`, `dump` |
 | `close` | `--title=`, `--window=` | `window_id`, `scan_id`, `closed` |
 
-**check** and **status** are passive. They do not start KakaoTalk, bring it forward or show a permission prompt.
+**check** and **status** are passive. They do not start KakaoTalk, bring it forward or show a permission prompt. macOS 27.3 can allow Accessibility for single apps. Whether it shows a prompt of its own when the helper asks KakaoTalk is not known, because the helper has not run there.
+
+`accessibility` is `false` when macOS does not allow the helper, and also when KakaoTalk is running and macOS refuses to let the helper read it. While KakaoTalk is not running, `true` means only that macOS allows the helper in general. The other actions then answer `[ACCESSIBILITY_DENIED]` in both cases, also when the permission goes away during an action. Only `[WINDOW_LEFT_OPEN]` comes before it.
+
+KakaoTalk is the app with the bundle identifier `com.kakao.KakaoTalkMac`. `running` is also `true` when several copies of it are running. The helper does not choose one: `protected_dialog` is then `null`, and all but `check` and `status` answer `[APP_NOT_READY]` before they do anything.
 
 `check` has no `automation` field. That permission is for System Events, which reading does not use. Its state is also unknown while System Events is not running, so requiring it would block a working helper.
 
@@ -88,7 +92,7 @@ The title is the first text of a row. If that text is only a number or a date, o
 - No match after a complete pass: `[NOT_FOUND]`.
 - The list could not be read to its end, a title in it is not known, it kept changing or may be in a search: `[LIST_UNREADABLE]`. A search counts even while its field is empty. This is not evidence that the room is missing.
 
-Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. Before it returns, the room's window must have the focus, also when it was already open.
+Right before it opens the row, `open` checks again that KakaoTalk is in front, its chat window has the focus, exactly that row is selected and the list has the same rows as in the last pass. If one of these has changed, it answers `[REFUSED]` or `[NOT_FRONTMOST]`. If it cannot read which windows exist, it answers `[WINDOW_NOT_READY]`, because it could not tell afterwards which one it opened. In all these cases nothing was opened. It waits one second each for the list to take the focus and the selection. The driver uses the same two waits every day, and a KakaoTalk that answers later only costs the room for this cycle. Before it returns, the room's window must have the focus, also when it was already open.
 
 The title of the room's own window is not compared with `--title`, because group windows can show another name. The helper identifies the window by the selection that opened it. `chat` in the dump repeats the bytes of `--title`.
 
@@ -106,7 +110,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 ## Open, failure and close
 
-- A refused `open` closes the window only if that same call opened it. It does so only when exactly one window was added, hidden ones included. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
+- A refused `open` closes the window only if that same call opened it. It does so only when exactly one window was added, hidden ones and the small ones that KakaoTalk keeps above the others included. If it cannot, because a sheet is in the way for example, it answers `[WINDOW_LEFT_OPEN]`.
 - This cannot hold when the helper is killed. The helper's deadline is shorter than the consumer's limit so that this stays rare.
 - A later `open` of the room takes over a window that is still open. It promises the same window, but not the same `window_id`.
 - **A window that was already open is never closed.** The helper cannot tell a window left by a killed call from one the user opened. For both, `close` checks the window, leaves it alone and answers `closed: false`. At most one window per room stays behind.
@@ -118,7 +122,7 @@ A bare window number would not be enough. macOS can reuse a number, and each cal
 
 `read` checks before and after the capture that KakaoTalk is in front, the window is the one in the token, that window has the focus and no dialog covers it. `close` makes the same checks before it acts. If KakaoTalk is not in front, another of its windows has the focus or the focus cannot be read, the answer is `[NOT_FRONTMOST]`.
 
-`read` waits up to 4 seconds for the rows to be drawn. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer checks its age. It treats a dump that is more than 5 seconds old like `ready: false`, and ends the cycle if the time is in the future.
+`read` waits up to 4 seconds for the rows to be drawn. It does not start another capture after that. `fetched_at` is the time when the capture ended, in UTC with milliseconds. The helper prints the line right after it, because the consumer checks its age. It treats a dump that is more than 5 seconds old like `ready: false`, and ends the cycle if the time is in the future.
 
 `dump` is a string that holds a JSON document, so its bytes can be stored and checked unchanged. The document has exactly these fields:
 

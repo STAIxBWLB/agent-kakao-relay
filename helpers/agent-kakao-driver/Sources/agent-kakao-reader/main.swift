@@ -133,23 +133,32 @@ func tableRows(_ table: AXUIElement) -> [AXUIElement]? {
 // MARK: - KakaoTalk
 
 struct KakaoTalk: Screen {
-    let app: NSRunningApplication?
+    let apps: [NSRunningApplication]
+    var app: NSRunningApplication? { apps.first }
     let root: AXUIElement
     let output: Output
 
     init(output: Output) {
         self.output = output
-        app = NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier?.lowercased().contains("kakaotalk") == true
-                || $0.localizedName == "KakaoTalk"
-        }
-        root = AXUIElementCreateApplication(app?.processIdentifier ?? 0)
+        // By the exact identifier: another app can have the name.
+        apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.kakao.KakaoTalkMac")
+        root = AXUIElementCreateApplication(apps.first?.processIdentifier ?? 0)
         // For every element of this process: a stalled KakaoTalk then costs one call.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
     }
 
     /// Does not ask for the permission.
     func isTrusted() -> Bool { AXIsProcessTrusted() }
+
+    /// From macOS 27.3 on, isTrusted() is also true when only some apps may be read. The option that
+    /// asks about one app is missing in older SDKs, so KakaoTalk is asked for something it always has.
+    func isDenied() -> Bool {
+        var role: CFTypeRef?
+        return app != nil
+            && AXUIElementCopyAttributeValue(root, "AXRole" as CFString, &role) == .apiDisabled
+    }
+
+    func copies() -> Int { apps.count }
 
     func process() -> (id: Int32, started: UInt64)? {
         guard let id = app?.processIdentifier else { return nil }
@@ -217,24 +226,30 @@ struct KakaoTalk: Screen {
     func serverWindows(_ options: CGWindowListOption) -> [[String: Any]]? {
         guard let app, let all = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
         else { return nil }
-        return all.filter {
-            $0[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier
-                && $0[kCGWindowLayer as String] as? Int == 0
-        }
+        return all.filter { $0[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier }
     }
 
-    func shownWindows() -> [(number: Int, frame: CGRect)]? {
+    func shownWindows() -> [(number: Int, layer: Int, frame: CGRect)]? {
         serverWindows([.optionOnScreenOnly, .excludeDesktopElements])?.compactMap { info in
             guard let number = info[kCGWindowNumber as String] as? Int,
+                let layer = info[kCGWindowLayer as String] as? Int,
                 let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                 let frame = CGRect(dictionaryRepresentation: bounds)
             else { return nil }
-            return (number, frame)
+            return (number, layer, frame)
         }
     }
 
-    func windowNumbers() -> Set<Int>? {
-        serverWindows(.optionAll).map { Set($0.compactMap { $0[kCGWindowNumber as String] as? Int }) }
+    func windowLayers() -> [Int: Int]? {
+        guard let all = serverWindows(.optionAll) else { return nil }
+        var layers: [Int: Int] = [:]
+        for info in all {
+            guard let number = info[kCGWindowNumber as String] as? Int,
+                let layer = info[kCGWindowLayer as String] as? Int
+            else { return nil }
+            layers[number] = layer
+        }
+        return layers
     }
 
     func chatList(in main: AXUIElement) -> AXUIElement? {

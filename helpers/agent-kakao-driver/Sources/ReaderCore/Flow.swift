@@ -10,6 +10,11 @@ public protocol Screen {
     associatedtype Element: Equatable
 
     func isTrusted() -> Bool
+    /// Whether KakaoTalk itself answers that Accessibility is not allowed. The permission can be
+    /// missing for one app only.
+    func isDenied() -> Bool
+    /// How many copies of KakaoTalk are running. The rest is about the first.
+    func copies() -> Int
     /// nil when KakaoTalk is not running.
     func process() -> (id: Int32, started: UInt64)?
     func isFront() -> Bool
@@ -21,9 +26,10 @@ public protocol Screen {
     func title(of window: Element) -> String?
     func frame(of window: Element) -> CGRect?
     /// The windows on the screen as the window server lists them, front to back.
-    func shownWindows() -> [(number: Int, frame: CGRect)]?
-    /// The numbers of all its windows, also those that are hidden or in another Space.
-    func windowNumbers() -> Set<Int>?
+    func shownWindows() -> [(number: Int, layer: Int, frame: CGRect)]?
+    /// The layer of each of its windows by number, also of those that are hidden or in another
+    /// Space. Ordinary windows are on layer 0.
+    func windowLayers() -> [Int: Int]?
     /// The regular chat list, or nil when it may be another list or not the whole one.
     func chatList(in main: Element) -> Element?
     func rows(of list: Element) -> [Element]?
@@ -78,8 +84,17 @@ public struct Flow<S: Screen> {
     }
 
     public func answer(_ request: Request, version: String) throws -> String {
+        do {
+            return try act(request, version: version)
+        } catch where error as? Refusal != .windowLeftOpen {
+            // Without the permission every read fails, and each one looks like something else.
+            throw isAllowed ? error : Refusal.accessibilityDenied
+        }
+    }
+
+    func act(_ request: Request, version: String) throws -> String {
         switch request {
-        case .check: return try checkLine(version: version, accessibility: screen.isTrusted())
+        case .check: return try checkLine(version: version, accessibility: isAllowed)
         case .status: return try status()
         case .chats: return try chats()
         case .open(let title): return try open(title)
@@ -92,7 +107,7 @@ public struct Flow<S: Screen> {
 
     func status() throws -> String {
         let running = screen.process() != nil
-        let readable = running && screen.isTrusted() && screen.isFront()
+        let readable = running && screen.copies() == 1 && isAllowed && screen.isFront()
         return try statusLine(
             running: running,
             protectedDialog: readable ? screen.hasDialog(on: screen.focusedWindow()) : nil)
@@ -110,6 +125,8 @@ public struct Flow<S: Screen> {
         let (row, rows) = try match(title, in: list, of: main)
 
         try check(focus: main)
+        // The driver waits one second for the focus and for the selection too, in daily use.
+        // Nothing is open yet, so an answer that comes later only skips the room.
         screen.focus(list)
         _ = poll(1) { screen.hasFocus(list) }
         guard screen.hasFocus(list) else { throw Refusal.selectionChanged }
@@ -174,12 +191,14 @@ public struct Flow<S: Screen> {
 
     // MARK: - checks
 
-    /// True as soon as `done` is, false after `seconds`. It is asked at least once.
+    /// True as soon as `done` is, false after `seconds`. It is asked at least once, and not again
+    /// once the time is over.
     func poll(_ seconds: Double, every step: Double = 0.1, _ done: () -> Bool) -> Bool {
         let end = screen.clock() + seconds
         while !done() {
+            let left = end - screen.clock()
+            if left > 0 { screen.wait(min(step, left)) }
             if screen.clock() >= end { return false }
-            screen.wait(step)
         }
         return true
     }
@@ -190,9 +209,12 @@ public struct Flow<S: Screen> {
         guard screen.focusedWindow() == window else { throw Refusal.otherWindow }
     }
 
+    var isAllowed: Bool { screen.isTrusted() && !screen.isDenied() }
+
     func checkRunning() throws {
-        guard screen.isTrusted() else { throw Refusal.accessibilityDenied }
+        guard isAllowed else { throw Refusal.accessibilityDenied }
         guard screen.process() != nil else { throw Refusal.appNotRunning }
+        guard screen.copies() == 1 else { throw Refusal.severalCopies }
     }
 
     /// Brings KakaoTalk's main window forward.
@@ -269,7 +291,7 @@ public struct Flow<S: Screen> {
     /// The number of the window that has the focus. Another one with the same frame is behind it.
     func number(ofFocused window: S.Element) -> Int? {
         guard let frame = screen.frame(of: window) else { return nil }
-        return screen.shownWindows()?.first { sameFrame($0.frame, frame) }?.number
+        return screen.shownWindows()?.first { $0.layer == 0 && sameFrame($0.frame, frame) }?.number
     }
 
     /// The window that got the focus after the Return, once it has kept its number and its own
@@ -305,10 +327,10 @@ public struct Flow<S: Screen> {
         guard screen.hasDialog(on: focused) == false else { throw Refusal.dialog }
         let identity = try WindowIdentity.of(token) { number in
             // Of all windows: one that is minimised or in another Space is not gone.
-            guard let numbers = screen.windowNumbers(), screen.shownWindows() != nil else {
+            guard let layers = screen.windowLayers(), screen.shownWindows() != nil else {
                 throw Refusal.windowNotReady
             }
-            guard numbers.contains(number) else { return nil }
+            guard layers[number] != nil else { return nil }
             guard let focused, self.number(ofFocused: focused) == number else {
                 throw Refusal.otherWindow
             }
@@ -325,36 +347,38 @@ public struct Flow<S: Screen> {
 
     // MARK: - closing
 
-    /// The windows at one moment: the ones that Accessibility lists, and the numbers of all, also
-    /// hidden ones.
+    /// The windows at one moment: the ones that Accessibility lists, and the layers of all by
+    /// number, also of hidden ones.
     struct Windows {
-        let listed: [S.Element], numbers: Set<Int>, main: S.Element
+        let listed: [S.Element], layers: [Int: Int], main: S.Element
 
         /// Whether the window was certainly not there. A window that was is never closed.
         func lacks(_ window: S.Element, number: Int) -> Bool {
-            !listed.contains(window) && !numbers.contains(number)
+            !listed.contains(window) && layers[number] == nil
         }
 
         /// The ones that are there `now` and were not before.
         func added(_ now: Windows) -> (listed: [S.Element], numbers: Set<Int>) {
-            (now.listed.filter { !listed.contains($0) }, now.numbers.subtracting(numbers))
+            (now.listed.filter { !listed.contains($0) }, Set(now.layers.keys).subtracting(layers.keys))
         }
 
         /// Whether the window can be the one of the row. If a window was added, it is that one and
-        /// not another that took the focus.
+        /// not another that took the focus. KakaoTalk also has small windows of its own on other
+        /// layers. They do not count here, or one of them would refuse a good room.
         func allows(_ window: S.Element, number: Int, now: Windows) -> Bool {
             let added = added(now)
+            let numbers = added.numbers.filter { now.layers[$0] == 0 }
             return (added.listed.isEmpty || added.listed == [window])
-                && (added.numbers.isEmpty || added.numbers == [number])
+                && (numbers.isEmpty || numbers == [number])
         }
     }
 
     /// nil if they could not be read. A list without the main window was not read properly.
     func windowsNow(main: S.Element) -> Windows? {
-        guard let listed = screen.windows(), listed.contains(main), let numbers = screen.windowNumbers(),
-            !numbers.isEmpty
+        guard let listed = screen.windows(), listed.contains(main), let layers = screen.windowLayers(),
+            layers.values.contains(0)
         else { return nil }
-        return Windows(listed: listed, numbers: numbers, main: main)
+        return Windows(listed: listed, layers: layers, main: main)
     }
 
     /// Closes the window that a refused `open` opened. True when none is left.
@@ -362,10 +386,10 @@ public struct Flow<S: Screen> {
         guard let now = windowsNow(main: before.main) else { return false }
         let added = before.added(now)
         if added.listed.isEmpty && added.numbers.isEmpty { return true }
-        // A second new one can be hidden, and then either can be the room's. A dialog is for the
-        // user to answer.
+        // A second new one can be hidden or on another layer, and then either can be the room's. A
+        // dialog is for the user to answer.
         guard added.numbers.count == 1, added.listed.count == 1, let window = added.listed.first,
-            let new = screen.shownWindows()?.first(where: { added.numbers.contains($0.number) }),
+            let new = screen.shownWindows()?.first(where: { $0.layer == 0 && added.numbers.contains($0.number) }),
             let frame = screen.frame(of: window), sameFrame(frame, new.frame),
             screen.hasDialog(on: window) == false
         else { return false }
@@ -376,8 +400,8 @@ public struct Flow<S: Screen> {
     func close(_ window: S.Element, number: Int) -> Bool {
         screen.pressClose(window)
         return poll(3) {
-            guard let numbers = screen.windowNumbers(), let windows = screen.windows() else { return false }
-            return !numbers.contains(number) && !windows.contains(window)
+            guard let layers = screen.windowLayers(), let windows = screen.windows() else { return false }
+            return layers[number] == nil && !windows.contains(window)
         }
     }
 }
