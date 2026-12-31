@@ -303,12 +303,15 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     for label in [
         "2026", " 71 ", "Yesterday", "어제", "monday", "월요일", "9:15 AM", "9:15\u{202f}pm", "오후 3:22", "15:22",
         "Sep 16", "sept. 6", "March 2", "May 5, 2026", "9월 16일", "2026년 9월 16일", "2026-09-16", "2026. 9. 16.",
-        "9/16/26", "9월 16일".decomposedStringWithCanonicalMapping,
+        "9/16/26", "16/9/2026", "16.9.26.", "26-1-31", "0:00", "23:59", "12:59 AM", "Dec 31", "12월 31일",
+        "9월 16일".decomposedStringWithCanonicalMapping,
     ] { #expect(isCountOrDate(label), "\(label)") }
     for title in [
         "Marketing 2", "Marketing 2026", "Junior 3", "1팀 월간 일정", "9월 16일 모임", "Sep 16 trip", "Team 3:4",
         "3:4", "Book club 9:15", "2026 class", "Monday club", "월요일 모임", "v 1.2.3", "1.2-3", "300+", "March",
-        "Mayor 5", "Friday 5", "",
+        "Mayor 5", "Friday 5", "", "2.0.0", "2.1.1", "25:61", "24:00", "9:60", "13:05 PM", "오후 13:05",
+        "2026/14/5", "2026. 0. 9.", "2026/6/32", "13/13/26", "9/0/26", "9/16-26", "123.4.5", "Sep 0",
+        "Sep 32", "0월 1일", "13월 1일", "9월 32일", "202년 9월 16일",
     ] { #expect(!isCountOrDate(title), "\(title)") }
 }
 
@@ -331,6 +334,8 @@ func message(_ index: Int, _ text: String?, y: Double = 0) -> Row {
     }
     #expect(read(text("Garden  Club ")) == .title("Garden Club"))
     #expect(read(text("Marketing 2")) == .title("Marketing 2"))
+    #expect(read(text("2.0.0")) == .title("2.0.0"))
+    #expect(read(text("Team Chat, 25:61", characters: 5) { "25:61" }) == .title("25:61"))
     #expect(read(text("1팀 월간 일정")) == .title("1팀 월간 일정"))
     #expect(read(text("Team Chat, 2026", characters: 4) { "2026" }) == .unreadable)
     #expect(read(text("Team Chat,  ", characters: 1) { " " }) == .unreadable)

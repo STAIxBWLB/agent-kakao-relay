@@ -82,7 +82,7 @@ The list counts only once two passes in a row gave the same rows and titles, one
 
 KakaoTalk puts the room kind before some titles, in a text that Accessibility gives but the list does not show. A title counts as read only when the shown text confirms where it starts. If that text cannot be read, or is only a number or a date, the title is not known.
 
-The title is the first text of a row. If that text is only a number or a date, or the row has no text, the title is not known either. The helper does not go on to a later text, which can be a member count, a date or a badge. So one room that is named only with a number or a date makes `open` answer `[LIST_UNREADABLE]` for every room, also for one whose title appears twice. Only a text that is a number or a date as a whole counts: `Sep 16` is not known, `Marketing 2` is a title.
+The title is the first text of a row. If that text is only a number or a date, or the row has no text, the title is not known either. The helper does not go on to a later text, which can be a member count, a date or a badge. So one room that is named only with a number or a date makes `open` answer `[LIST_UNREADABLE]` for every room, also for one whose title appears twice. Only a text that is a number or a date as a whole counts: `Sep 16` is not known, `Marketing 2` is a title. A date has a month from 1 to 12 and a day from 1 to 31, and a time an hour up to 23 and a minute up to 59, so `2.0.0` and `25:61` are titles too.
 
 - Two or more matches, and every title is known: `[AMBIGUOUS]`.
 - No match after a complete pass: `[NOT_FOUND]`.

@@ -376,16 +376,20 @@ public func shownTitle(_ value: String, characters: Int?, shown: () -> String?) 
 /// also takes titles such as `Marketing 2`. It can go on to the next text. Here a title that is not
 /// known stops the whole list.
 public func isCountOrDate(_ text: String) -> Bool {
-    let clock = "(?:(?:am|pm|오전|오후)\\s*)?[0-9]{1,2}:[0-9]{2}(?:\\s*(?:am|pm))?"
-    let day = "today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|오늘|어제|[월화수목금토일]요일"
-    let month =
+    let hour = "(?:[01]?[0-9]|2[0-3])", hour12 = "(?:0?[0-9]|1[0-2])", minute = "[0-5][0-9]"
+    let month = "(?:0?[1-9]|1[0-2])", day = "(?:0?[1-9]|[12][0-9]|3[01])", year = "(?:[0-9]{2}|[0-9]{4})"
+    let clock =
+        "\(hour):\(minute)|(?:am|pm|오전|오후)\\s*\(hour12):\(minute)|\(hour12):\(minute)\\s*(?:am|pm)"
+    let dayName = "today|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|오늘|어제|[월화수목금토일]요일"
+    let monthName =
         "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
         + "|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?"
     let date =
-        "\(month)\\s+[0-9]{1,2}(?:,\\s*[0-9]{4})?|(?:[0-9]{2,4}년\\s*)?[0-9]{1,2}월\\s*[0-9]{1,2}일"
-        + "|[0-9]{1,4}([-./])\\s*[0-9]{1,2}\\1\\s*[0-9]{1,4}\\.?"
+        "\(monthName)\\s+\(day)(?:,\\s*[0-9]{4})?|(?:\(year)년\\s*)?\(month)월\\s*\(day)일"
+        + "|\(year)([-./])\\s*\(month)\\1\\s*\(day)\\.?"
+        + "|(?:\(month)([-./])\\s*\(day)|\(day)([-./])\\s*\(month))(?:\\2|\\3)\\s*\(year)\\.?"
     return text.precomposedStringWithCanonicalMapping.range(
-        of: "^\\s*(?:[0-9]+|\(clock)|\(day)|\(date))\\s*$",
+        of: "^\\s*(?:[0-9]+|\(clock)|\(dayName)|\(date))\\s*$",
         options: [.regularExpression, .caseInsensitive]) != nil
 }
 
