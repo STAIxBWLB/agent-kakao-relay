@@ -1,0 +1,335 @@
+// The order of the checks in each action of docs/reader-protocol.md. Everything it knows about
+// KakaoTalk comes through `Screen`, so the order is tested without KakaoTalk.
+import CoreGraphics
+import DriverCore
+import Foundation
+
+/// What the flow can see of KakaoTalk and do to it. Reads answer nil when they failed, which is
+/// never the same as "nothing there".
+public protocol Screen {
+    associatedtype Element: Equatable
+
+    func isTrusted() -> Bool
+    /// nil when KakaoTalk is not running.
+    func process() -> (id: Int32, started: UInt64)?
+    func isFront() -> Bool
+    /// A dialog on `window` or anywhere else in KakaoTalk.
+    func hasDialog(on window: Element?) -> Bool?
+    func windows() -> [Element]?
+    func focusedWindow() -> Element?
+    func mainWindow() -> Element?
+    func title(of window: Element) -> String?
+    func frame(of window: Element) -> CGRect?
+    /// The windows on the screen as the window server lists them, front to back.
+    func shownWindows() -> [(number: Int, frame: CGRect)]?
+    /// The numbers of all its windows, also those that are hidden or in another Space.
+    func windowNumbers() -> Set<Int>?
+    /// The regular chat list, or nil when it may be another list or not the whole one.
+    func chatList(in main: Element) -> Element?
+    func rows(of list: Element) -> [Element]?
+    func title(ofRow row: Element) -> RowRead
+    func hasFocus(_ list: Element) -> Bool
+    func selectedRows(of list: Element) -> [Element]?
+    func messageArea(of window: Element) -> Capture?
+
+    // All that the reader does to KakaoTalk.
+    func activate()
+    func raise(_ main: Element)
+    func focus(_ list: Element)
+    func select(_ row: Element, in list: Element)
+    func pressReturn()
+    func pressClose(_ window: Element)
+
+    func date() -> Date
+    /// Seconds from any fixed point.
+    func clock() -> Double
+    func wait(_ seconds: Double)
+}
+
+public struct Capture {
+    public var transcript: Frame, rows: [Row], disturbed: Bool
+
+    public init(transcript: Frame, rows: [Row], disturbed: Bool) {
+        (self.transcript, self.rows, self.disturbed) = (transcript, rows, disturbed)
+    }
+
+    var isReady: Bool { !disturbed && ReaderCore.isReady(rows, transcript: transcript) }
+}
+
+extension Request {
+    /// Seconds after which the helper gives up, shorter than the consumer's limits.
+    public var deadline: Double {
+        switch self {
+        case .check, .status, .close: return 8
+        case .read: return 45
+        case .chats, .open: return 75
+        }
+    }
+}
+
+public struct Flow<S: Screen> {
+    let screen: S
+    let started: Double
+
+    public init(_ screen: S) {
+        self.screen = screen
+        started = screen.clock()
+    }
+
+    public func answer(_ request: Request, version: String) throws -> String {
+        switch request {
+        case .check: return try checkLine(version: version, accessibility: screen.isTrusted())
+        case .status: return try status()
+        case .chats: return try chats()
+        case .open(let title): return try open(title)
+        case .read(let title, let window): return try read(title, window)
+        case .close(let title, let window): return try close(title, window)
+        }
+    }
+
+    // MARK: - actions
+
+    func status() throws -> String {
+        let running = screen.process() != nil
+        let readable = running && screen.isTrusted() && screen.isFront()
+        return try statusLine(
+            running: running,
+            protectedDialog: readable ? screen.hasDialog(on: screen.focusedWindow()) : nil)
+    }
+
+    func chats() throws -> String {
+        let (main, list) = try chatWindow()
+        let rows = try self.rows(of: list)
+        let reads = rows.prefix(200).map(titleRead)
+        try check(focus: main)
+        return try chatsLine(rows: reads, reachedEnd: rows.count <= 200, fetchedAt: screen.date())
+    }
+
+    func open(_ title: String) throws -> String {
+        let (main, list) = try chatWindow()
+        // The list can move while it is read. Once more is enough: a second time is refused below.
+        var row = try match(title, in: list)
+        if !isTitled(row, title) { row = try match(title, in: list) }
+
+        try check(focus: main)
+        screen.focus(list)
+        _ = poll(1) { screen.hasFocus(list) }
+        guard screen.hasFocus(list) else { throw Refusal.selectionChanged }
+        screen.select(row, in: list)
+        _ = poll(1) { screen.selectedRows(of: list) == [row] }
+
+        let before = Before(windows: screen.windows(), numbers: screen.windowNumbers(), main: main)
+        // What follows the Return has to fit before the deadline, or a window would stay open.
+        guard screen.clock() - started < Request.open(title: title).deadline - 25 else {
+            throw Refusal.timeout
+        }
+        guard screen.chatList(in: main) == list, screen.hasFocus(list), isTitled(row, title),
+            screen.selectedRows(of: list) == [row]
+        else { throw Refusal.selectionChanged }
+        try check(focus: main)
+        screen.pressReturn()
+
+        do {
+            let (window, number, windowTitle) = try roomWindow(besides: main)
+            guard let process = screen.process() else { throw Refusal.appNotRunning }
+            try check(focus: window)
+            return try openLine(
+                windowID: WindowIdentity(
+                    number: number, process: process.id, processStarted: process.started,
+                    title: title, windowTitle: windowTitle,
+                    openedByHelper: before.lacks(window, number: number)
+                ).token)
+        } catch {
+            guard closeOpened(since: before) else { throw Refusal.windowLeftOpen }
+            throw error
+        }
+    }
+
+    func read(_ title: String, _ token: String) throws -> String {
+        let (window, _) = try confirmed(token, title: title)
+        var last: (capture: Capture, date: Date)?
+        _ = poll(4, every: 0.25) {
+            last = screen.messageArea(of: window).map { ($0, screen.date()) }
+            return last?.capture.isReady ?? false
+        }
+        guard let (capture, date) = last else { throw Refusal.windowNotReady }
+        _ = try confirmed(token, title: title)
+        return try readLine(
+            title: title, windowID: token, scanID: nextScanID(), fetchedAt: date,
+            transcript: capture.transcript, rows: capture.rows, disturbed: capture.disturbed)
+    }
+
+    func close(_ title: String, _ token: String) throws -> String {
+        let (window, identity) = try confirmed(token, title: title)
+        if identity.openedByHelper {
+            guard close(window, number: identity.number) else { throw Refusal.windowLeftOpen }
+        }
+        return try closeLine(windowID: token, scanID: nextScanID(), closed: identity.openedByHelper)
+    }
+
+    // MARK: - checks
+
+    /// True as soon as `done` is, false after `seconds`. It is asked at least once.
+    func poll(_ seconds: Double, every step: Double = 0.1, _ done: () -> Bool) -> Bool {
+        let end = screen.clock() + seconds
+        while !done() {
+            if screen.clock() >= end { return false }
+            screen.wait(step)
+        }
+        return true
+    }
+
+    func check(focus window: S.Element) throws {
+        guard screen.isFront() else { throw Refusal.otherApp }
+        guard screen.hasDialog(on: window) == false else { throw Refusal.dialog }
+        guard screen.focusedWindow() == window else { throw Refusal.otherWindow }
+    }
+
+    func checkRunning() throws {
+        guard screen.isTrusted() else { throw Refusal.accessibilityDenied }
+        guard screen.process() != nil else { throw Refusal.appNotRunning }
+    }
+
+    /// Brings KakaoTalk's main window forward.
+    func chatWindow() throws -> (main: S.Element, list: S.Element) {
+        try checkRunning()
+        screen.activate()
+        // Before the lookup, because its windows can read as empty in the background.
+        guard poll(1, { screen.isFront() }) else { throw Refusal.otherApp }
+        guard screen.hasDialog(on: nil) == false else { throw Refusal.dialog }
+        guard let main = screen.mainWindow() else { throw Refusal.windowNotReady }
+        screen.raise(main)
+        _ = poll(1) { screen.focusedWindow() == main }
+        try check(focus: main)
+        guard let list = screen.chatList(in: main) else { throw Refusal.listUnreadable }
+        return (main, list)
+    }
+
+    func rows(of list: S.Element) throws -> [S.Element] {
+        guard let rows = screen.rows(of: list), !rows.isEmpty else { throw Refusal.listUnreadable }
+        return rows
+    }
+
+    /// Read once more after a failure: one slow answer would otherwise spoil the whole list.
+    func titleRead(_ row: S.Element) -> RowRead {
+        let read = screen.title(ofRow: row)
+        return read == .unreadable ? screen.title(ofRow: row) : read
+    }
+
+    func isTitled(_ row: S.Element, _ title: String) -> Bool {
+        !exactTitleRows([titleRead(row).title], title: title).isEmpty
+    }
+
+    /// The one row of the whole list with this title.
+    func match(_ title: String, in list: S.Element) throws -> S.Element {
+        let rows = try self.rows(of: list)
+        let reads = rows.map(titleRead)
+        let matches = exactTitleRows(reads.map(\.title), title: title)
+        if matches.count > 1 { throw Refusal.ambiguous }
+        // A row that could not be read can be the room or a second one with its title.
+        if reads.contains(.unreadable) { throw Refusal.listUnreadable }
+        guard let index = matches.first else { throw Refusal.notFound }
+        return rows[index]
+    }
+
+    /// The number of the window that has the focus. Another one with the same frame is behind it.
+    func number(ofFocused window: S.Element) -> Int? {
+        guard let frame = screen.frame(of: window) else { return nil }
+        return screen.shownWindows()?.first { sameFrame($0.frame, frame) }?.number
+    }
+
+    /// The window that got the focus after the Return, once it has kept its number and its own
+    /// title for a second. A window can show another title first.
+    func roomWindow(besides main: S.Element) throws -> (window: S.Element, number: Int, title: String) {
+        var seen: (window: S.Element, number: Int, title: String)?
+        var since = screen.clock()
+        let settled = poll(6) {
+            guard let window = screen.focusedWindow(), window != main,
+                let number = number(ofFocused: window),
+                let title = screen.title(of: window), !title.isEmpty
+            else {
+                seen = nil
+                return false
+            }
+            if let seen, seen == (window, number, title) { return screen.clock() - since >= 1 }
+            seen = (window, number, title)
+            since = screen.clock()
+            return false
+        }
+        guard settled, let seen else {
+            guard screen.isFront() else { throw Refusal.otherApp }
+            throw Refusal.selectionChanged
+        }
+        return seen
+    }
+
+    /// The window of `token`, if it is unchanged, has the focus and no dialog covers it.
+    func confirmed(_ token: String, title: String) throws -> (S.Element, WindowIdentity) {
+        try checkRunning()
+        guard screen.isFront() else { throw Refusal.otherApp }
+        let focused = screen.focusedWindow()
+        guard screen.hasDialog(on: focused) == false else { throw Refusal.dialog }
+        let identity = try WindowIdentity.of(token) { number in
+            // Of all windows: one that is minimised or in another Space is not gone.
+            guard let numbers = screen.windowNumbers(), screen.shownWindows() != nil else {
+                throw Refusal.windowNotReady
+            }
+            guard numbers.contains(number) else { return nil }
+            guard let focused, self.number(ofFocused: focused) == number else {
+                throw Refusal.otherWindow
+            }
+            guard let process = screen.process() else { throw Refusal.appNotRunning }
+            guard let windowTitle = screen.title(of: focused) else { throw Refusal.windowNotReady }
+            return WindowIdentity(
+                number: number, process: process.id, processStarted: process.started, title: title,
+                windowTitle: windowTitle, openedByHelper: false)
+        }
+        guard let focused else { throw Refusal.otherWindow }
+        try check(focus: focused)
+        return (focused, identity)
+    }
+
+    // MARK: - closing
+
+    /// What was there right before the Return.
+    struct Before {
+        let windows: [S.Element]?, numbers: Set<Int>?, main: S.Element
+
+        /// Whether the window was certainly not open yet. Any doubt counts as open, because a
+        /// window that was open before is never closed.
+        func lacks(_ window: S.Element, number: Int) -> Bool {
+            // A list without the main window was not read properly.
+            guard let windows, windows.contains(main), let numbers, !numbers.isEmpty else {
+                return false
+            }
+            return !windows.contains(window) && !numbers.contains(number)
+        }
+    }
+
+    /// Closes the window that a refused `open` opened. True when none is left.
+    func closeOpened(since before: Before) -> Bool {
+        guard let known = before.numbers, !known.isEmpty, let numbers = screen.windowNumbers() else {
+            return false
+        }
+        if numbers.isSubset(of: known) { return true }
+        guard let new = screen.shownWindows()?.filter({ !known.contains($0.number) }),
+            new.count == 1, let windows = screen.windows()
+        else { return false }
+        let fitting = windows.filter { window in
+            before.lacks(window, number: new[0].number)
+                && screen.frame(of: window).map { sameFrame($0, new[0].frame) } ?? false
+        }
+        // A dialog is for the user to answer.
+        guard fitting.count == 1, screen.hasDialog(on: fitting[0]) == false else { return false }
+        return close(fitting[0], number: new[0].number)
+    }
+
+    /// True once the window has disappeared.
+    func close(_ window: S.Element, number: Int) -> Bool {
+        screen.pressClose(window)
+        return poll(3) {
+            guard let shown = screen.shownWindows(), let windows = screen.windows() else { return false }
+            return !shown.contains { $0.number == number } && !windows.contains(window)
+        }
+    }
+}
