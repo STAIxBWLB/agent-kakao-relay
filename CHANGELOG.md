@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add the offline import core for missing text messages and estimated times. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The preview counts gaps by month and flags conflicts and matches in earlier room folders. The file parser and CLI are still pending.
+- Add `akakao import-export --room <slug> --file <path>` to preview missing text messages and time corrections from an English Mac CSV. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The preview counts gaps by month and flags conflicts and matches in earlier room folders. Use `--english` on both runs when no undated deletion confirms the language. The command checks the entire file before writing and requires `--apply --plan <id>` to save changes.
 
 ## 0.3.0
 
