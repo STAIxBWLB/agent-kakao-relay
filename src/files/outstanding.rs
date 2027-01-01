@@ -48,6 +48,14 @@ struct Item {
     status: Status,
 }
 
+impl Item {
+    // A capture can happen days later. The dated native ID establishes
+    // the earliest possible minute, even for a file with no visible clock.
+    fn sent_minute(&self) -> i64 {
+        minute(state::parse_rfc3339(&self.sent_at).expect("validated attachment time"))
+    }
+}
+
 type Items = BTreeMap<String, Item>;
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -193,12 +201,14 @@ impl Plan {
         self.manifest = read(&root.join(MANIFEST))?;
         let entries = read_captures(self.manifest.as_slice(), |entry, line| (entry, line))
             .map_err(|_| READ_ERROR)?;
-        let mut saved = HashMap::<String, HashSet<Option<String>>>::new();
-        for (entry, line) in entries.into_iter().filter(|(c, _)| {
-            c.room_slug == slug
-                && !c.saved_path.is_empty()
-                && state::parse_rfc3339(&c.captured_at).is_some()
-        }) {
+        let mut saved = HashMap::<String, HashMap<Option<String>, i64>>::new();
+        for (entry, line) in entries
+            .into_iter()
+            .filter(|(c, _)| c.room_slug == slug && !c.saved_path.is_empty())
+        {
+            let Some(captured) = state::parse_rfc3339(&entry.captured_at).map(minute) else {
+                continue;
+            };
             if let Some(id) = &entry.message_id {
                 if let Some(item) = self.items.get_mut(id).filter(|_| self.active.contains(id)) {
                     item.status = Status::Linked;
@@ -207,8 +217,12 @@ impl Plan {
             }
             let name: String = entry.name.nfc().collect();
             if let Some(id) = index.link(&name, entry.time_raw.as_deref()) {
-                if self.active.contains(&id) && self.items[&id].name.as_ref() == Some(&name) {
-                    self.items.get_mut(&id).unwrap().status = Status::Linked;
+                if let Some(item) = self.items.get_mut(&id).filter(|item| {
+                    self.active.contains(&id)
+                        && item.name.as_ref() == Some(&name)
+                        && item.sent_minute() <= captured
+                }) {
+                    item.status = Status::Linked;
                     self.links.insert(line, id);
                     counts.links += 1;
                     continue;
@@ -219,7 +233,9 @@ impl Plan {
                 saved
                     .entry(name)
                     .or_default()
-                    .insert(MessageIndex::clock(entry.time_raw.as_deref()));
+                    .entry(MessageIndex::clock(entry.time_raw.as_deref()))
+                    .and_modify(|latest| *latest = (*latest).max(captured))
+                    .or_insert(captured);
             }
         }
         // A saved but ambiguous file is not evidence of absence or expiry.
@@ -228,10 +244,13 @@ impl Plan {
                 continue;
             };
             for (time, rows) in by_time {
-                if clocks.contains(&None) || clocks.contains(&Some(time.clone())) {
+                let latest = clocks.get(&None).max(clocks.get(&Some(time.clone())));
+                if let Some(&captured) = latest {
                     for (id, _) in rows {
                         if let Some(item) = self.items.get_mut(id).filter(|i| {
-                            i.status == Status::Pending && i.name.as_ref() == Some(&name)
+                            i.status == Status::Pending
+                                && i.name.as_ref() == Some(&name)
+                                && i.sent_minute() <= captured
                         }) {
                             item.status = Status::Unlinked;
                         }
@@ -310,6 +329,7 @@ impl Plan {
 
 pub(crate) struct Request {
     pub message: kakao::MessageBody,
+    pub sent: Timestamp,
     pub count: u32,
 }
 
@@ -330,34 +350,52 @@ pub(crate) fn plan(
             let message = &request.message;
             let key = (
                 kakao::normalize_hash_input(&message.sender),
-                minute(state::parse_rfc3339(&message.sent_at).ok_or(READ_ERROR)?),
+                minute(request.sent),
                 message.text.nfc().collect::<String>(),
             );
             *occurrences.entry(key).or_insert(0usize) += 1;
         }
     }
     let mut stored = HashMap::<_, HashSet<&str>>::new();
+    let mut estimates = HashMap::<_, Timestamp>::new();
     for (i, old) in history.iter().chain(other).enumerate() {
         let key = (old.sender.as_str(), minute(old.sent_at));
         minutes.insert(key);
         for name in names(old) {
-            let local = stored
-                .entry((key, name.nfc().collect::<String>()))
-                .or_default();
-            if !old.sent_at_estimated && i < history.len() {
+            let name: String = name.nfc().collect();
+            if old.sent_at_estimated {
+                // Its read minute need not be the send minute. Only the
+                // latest capture matters for ruling out every estimate.
+                estimates
+                    .entry((key.0, name))
+                    .and_modify(|latest| *latest = (*latest).max(old.captured_at))
+                    .or_insert(old.captured_at);
+                continue;
+            }
+            let local = stored.entry((key, name)).or_default();
+            if i < history.len() {
                 local.insert(&old.id);
             }
         }
     }
-    for Request { message, count } in requests {
+    for Request {
+        message,
+        sent,
+        count,
+    } in requests
+    {
         let sender = kakao::normalize_hash_input(&message.sender);
-        let key = (
-            sender.as_str(),
-            minute(state::parse_rfc3339(&message.sent_at).ok_or(READ_ERROR)?),
-        );
+        let key = (sender.as_str(), minute(sent));
         let mut id = message.id;
         let name = if count == 0 {
             let name = message.text.nfc().collect::<String>();
+            if estimates
+                .get(&(key.0, name.clone()))
+                .is_some_and(|&latest| latest >= sent)
+            {
+                counts.ambiguous += 1;
+                continue;
+            }
             if let Some(ids) = stored.get(&(key, name.clone())) {
                 // Reserve native occurrences first. An additional occurrence
                 // still competes with the one on disk, but cannot claim it.
@@ -489,6 +527,32 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_complete_pass_cannot_settle_a_newer_request_with_an_older_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let room = root.join("messages/room-z");
+        fs::create_dir_all(&room).unwrap();
+        let item = serde_json::json!({"message_id":"new", "sent_at":"2026-09-11T12:00:00+09:00",
+            "name":"sample-z.png","count":1,"status":"pending"});
+        fs::write(room.join(LIST), format!("{item}\n")).unwrap();
+        let entry = crate::files::tests::manifest_sample();
+        crate::files::append_manifest(root, &entry).unwrap();
+        let before = fs::read(root.join(MANIFEST)).unwrap();
+        let mut index = MessageIndex::default();
+        index.add(&entry.name, "new", "12:00", true);
+        let pass = prepare(root, "room-z", &state::kst(), &mut index, false)
+            .unwrap()
+            .unwrap();
+        let note = pass.finish(root, "room-z", &index, &[]).unwrap();
+        assert_eq!(
+            note,
+            "attachments linked=0 unlinked=1 expired=0 unavailable=1"
+        );
+        assert!(load(&room).unwrap().1["new"].status == Status::Unavailable);
+        assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    }
+
+    #[test]
     fn interrupted_pass_retries_and_terminal_items_do_not_run_again() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -509,7 +573,8 @@ mod tests {
         })
         .collect::<String>();
         fs::write(&list, &data).unwrap();
-        let entry = crate::files::tests::manifest_sample();
+        let mut entry = crate::files::tests::manifest_sample();
+        entry.captured_at = "2026-09-02T12:01:00Z".into();
         crate::files::append_manifest(root, &entry).unwrap();
         let pass = |photos| {
             let mut index = MessageIndex::default();

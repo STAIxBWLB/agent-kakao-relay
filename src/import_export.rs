@@ -392,6 +392,7 @@ fn run(
             if in_range {
                 requests.push(outstanding::Request {
                     message: file.envelope.message,
+                    sent,
                     count: record.photo_count(),
                 });
             }

@@ -1517,6 +1517,83 @@ mod attachments {
     }
 
     #[test]
+    fn late_links_respect_the_absolute_capture_minute_even_without_a_clock() {
+        for (at, raw, expected) in [
+            ("2026-09-01T00:01:15+09:00", Some("00:01"), 0),
+            ("2026-09-01T00:01:15+09:00", None, 0),
+            ("2026-09-10T15:00:59.999Z", Some("00:01"), 0),
+            ("2026-09-10T15:01:00Z", Some("00:01"), 1),
+            ("2026-09-12T00:04:00+09:00", None, 1),
+        ] {
+            let rig = room();
+            let name = "recurring-z.pdf";
+            let id = native_file(&rig, name, "12:01 AM", 1);
+            let mut row = file(name, 1);
+            row.sent_at = Some("2026-09-11T00:01:45+09:00".parse().unwrap());
+            let rows = [row];
+            let manifest = saved(&rig, name, "00:01");
+            let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            capture["captured_at"] = at.into();
+            capture["time_raw"] = raw.into();
+            let before = format!("{capture}\n");
+            fs::write(&manifest, &before).unwrap();
+            let dry = rig.preview(&rows);
+            let c = &dry.attachments;
+            assert_eq!(
+                (c.links, c.unlinked, c.files),
+                (expected, 1 - expected, 1 - expected),
+                "{at}"
+            );
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            let after = fs::read_to_string(&manifest).unwrap();
+            if expected == 0 {
+                assert_eq!(after, before);
+                assert_eq!(entries(&rig)[0]["status"], "pending");
+            } else {
+                let link: Value =
+                    serde_json::from_str(after.strip_prefix(&before).unwrap()).unwrap();
+                assert_eq!(link["message_id"], id);
+            }
+            assert_eq!(rig.preview(&rows).attachments.links, 0);
+        }
+    }
+
+    #[test]
+    fn estimated_file_is_ambiguous_only_if_the_read_could_have_seen_it() {
+        for (captured, ambiguous) in [
+            ("2026-09-11T00:02:00+09:00", 1),
+            ("2026-09-11T00:01:15+09:00", 1),
+            ("2026-09-11T00:01:14+09:00", 0),
+            ("2026-09-10T23:59:59+09:00", 0),
+        ] {
+            let rig = room();
+            let name = "estimated-z.pdf";
+            let path = rig.seed_in(ROOM, SLUG, name, true, 1);
+            let mut envelope: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            envelope["message"]["attachments"] = json!([{"type":"file","name":name,"path":null}]);
+            envelope["message"]["sent_at"] = captured.into();
+            envelope["message"]["captured_at"] = captured.into();
+            fs::write(path, envelope.to_string()).unwrap();
+            let manifest = saved(&rig, name, "00:01");
+            let mut saved: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            saved["message_id"] = envelope["message"]["id"].clone();
+            fs::write(&manifest, saved.to_string()).unwrap();
+            let mut row = file(name, 1);
+            row.sent_at = Some("2026-09-11T00:01:15+09:00".parse().unwrap());
+            let rows = [row];
+            let dry = rig.preview(&rows);
+            assert_eq!(
+                (dry.attachments.ambiguous, dry.attachments.files),
+                (ambiguous, 1 - ambiguous),
+                "{captured}"
+            );
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(ledger(&rig).exists(), ambiguous == 0);
+            assert_eq!(fs::read_to_string(manifest).unwrap(), saved.to_string());
+        }
+    }
+
+    #[test]
     fn link_uses_nfc_name_and_clock_and_appends_once_even_after_an_interruption() {
         let rig = room();
         let name = "café-z.pdf";

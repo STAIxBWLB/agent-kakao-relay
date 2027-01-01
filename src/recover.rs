@@ -62,7 +62,7 @@ pub(crate) struct Record {
     #[serde(deserialize_with = "state::deserialize_rfc3339")]
     pub(crate) sent_at: Timestamp,
     #[serde(deserialize_with = "state::deserialize_rfc3339")]
-    captured_at: Timestamp,
+    pub(crate) captured_at: Timestamp,
     #[serde(default)]
     engine: String,
 }

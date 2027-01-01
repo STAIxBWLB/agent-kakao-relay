@@ -328,7 +328,7 @@ Review the counts, then repeat the command with `--apply --plan <id>`, replacing
 
 The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
 
-The CSV names attachments but contains no file data. The preview counts outstanding files and photos separately. A label such as `3 photos` means three photos under one message ID. A photo with a stored message from the same sender in the same minute is ambiguous, even in an older folder with the same room title. Apply records requests in `messages/<room-slug>/attachments.jsonl` without creating placeholder messages or starting a download.
+The CSV names attachments but contains no file data. If the relay read a file message with an estimated time at or after the exported send time, the same sender and filename make the request ambiguous. The preview counts outstanding files and photos separately. A label such as `3 photos` means three photos under one message ID. A photo with a stored message from the same sender in the same minute is ambiguous, even in an older folder with the same room title. Apply records requests in `messages/<room-slug>/attachments.jsonl` without creating placeholder messages or starting a download.
 
 The list is a private snapshot with one JSON object per line. Read it separately from the dated message folders.
 
@@ -370,7 +370,9 @@ The relay presses `Save` only when `files.enabled: true` and the room has both `
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
-A later link appends a line with the original `saved_path`, `captured_at` and all other field values. Only `message_id` changes. Earlier bytes stay intact. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate. A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. Other possible messages prevent a link. An unfiled request still counts as a candidate when it is `unavailable`. Only `expired` excludes it.
+A later link appends a line with the original `saved_path`, `captured_at` and all other field values. Only `message_id` changes. Earlier bytes stay intact. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate.
+
+A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. A later link also requires the message's send minute to be at or before the file's capture minute, including the date and UTC offset. This check applies even when the row has no readable clock. Other possible messages prevent a link. An unfiled request still counts as a candidate when it is `unavailable`. Only `expired` excludes it.
 
 File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
 
