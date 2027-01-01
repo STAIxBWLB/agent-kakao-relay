@@ -853,6 +853,16 @@ private func panelRun(
     }
 }
 
+@Test func onlyCloseAfterSuccessfulOKAllowsAnotherAppInFront() {
+    for step in ExportStep.allCases {
+        for okSucceeded in [false, true] {
+            #expect(step.allowsFront(kakaoFrontmost: true, okSucceeded: okSucceeded))
+            let allowed = step.allowsFront(kakaoFrontmost: false, okSucceeded: okSucceeded)
+            #expect(allowed == (step == .close && okSucceeded))
+        }
+    }
+}
+
 @Test func completionAndCloseRequireDifferentReadsOfTheSameDialog() {
     let done = label("Successfully exported your chat history.")
     let ok = button("OK")
@@ -867,12 +877,32 @@ private func panelRun(
     #expect(window.closeButton() == "close")
     let close = window.children[1]
     #expect(settings([close]).closeButton() == nil)
+    var missing = window
+    missing.children.remove(at: 1)
+    #expect(missing.closeButton() == nil)
     var disabled = window
     disabled.children[1].enabled = false
     #expect(disabled.closeButton() == nil)
     var nested = window
     nested.children[1] = Node("group", "AXGroup", children: [close])
     #expect(nested.closeButton() == nil)
+}
+
+@Test func closingInTheBackgroundStillRequiresTheSameFocusedTarget() {
+    let dialog = settings([])
+    func confirmed(_ view: Node, focus: String?, roomRoles: [String?]? = []) -> Bool {
+        sheetGone(sheetPresent(childRoles: roomRoles)) && confirmExportTarget("close") {
+            try view.focusedTarget(focus: { focus }) { try $0.observeClose() }
+        }
+    }
+    #expect(confirmed(dialog, focus: "settings"))
+    #expect(!confirmed(dialog, focus: nil))
+    #expect(!confirmed(dialog, focus: "room"))
+    #expect(!confirmed(dialog, focus: "settings", roomRoles: ["AXSheet"]))
+    #expect(!confirmed(dialog, focus: "settings", roomRoles: nil))
+    var replaced = dialog
+    replaced.children[1] = Node("other", "AXButton", subrole: "AXCloseButton", enabled: true)
+    #expect(!confirmed(replaced, focus: "settings"))
 }
 
 @Test func exportFolderRejectsOccupiedReplacedLinkedAndExtraFiles() throws {
@@ -1044,8 +1074,14 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
         } == .refuse)
     }
     #expect(ExportObservation {
+        try exportDialog(baseline: baseline, windows: ["room", "settings"], phase: .settings("settings"))
+    } == .refuse)
+    #expect(ExportObservation {
         try exportDialog(baseline: baseline, windows: opened, phase: .closing("settings"))
     } == .notReady)
+    #expect(ExportObservation {
+        try exportDialog(baseline: baseline, windows: [], phase: .closing("settings"))
+    } == .refuse)
     #expect(ExportObservation {
         try exportDialog(baseline: baseline, windows: ["main"], phase: .closing("settings"))
     } == .refuse)

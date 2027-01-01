@@ -6,13 +6,7 @@ import Foundation
 private typealias View = ExportNode<AXUIElement>
 
 // The relay supplies the wording for these fixed step codes.
-private enum ExportStep: String {
-    case menu, settings, dialog, pane, document, panel, cancel, save, completion, file, ok, close
-    case menuClose = "menu-close"
-    case folderOpen = "folder-open"
-    case folderChoose = "folder-choose"
-    case folderClose = "folder-close"
-
+private extension ExportStep {
     func error(_ kind: String = "[REFUSED]") -> String { "\(kind) export-step:\(rawValue)" }
 }
 
@@ -56,6 +50,7 @@ func commandExportCheck(_ arguments: [String]) -> Never {
 func commandExportText(_ arguments: [String]) -> Never {
     var attempted = false
     var step = ExportStep.menu
+    var okSucceeded = false
     func refuse(_ message: String) -> Never {
         if attempted { fail(message) }
         emit(["error": message, "pressed": false])
@@ -72,7 +67,7 @@ func commandExportText(_ arguments: [String]) -> Never {
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
     func front() {
-        guard kakaoFrontmost(running) else {
+        guard step.allowsFront(kakaoFrontmost: kakaoFrontmost(running), okSucceeded: okSucceeded) else {
             refuse(step.error("[NOT_FRONTMOST]"))
         }
     }
@@ -309,7 +304,7 @@ func commandExportText(_ arguments: [String]) -> Never {
     step = .ok
     guard confirmExportTarget(ok, read: readOK), (try? folder.saved(filename, after: before)) == file
     else { fail(step.error()) }
-    _ = press(.ok, ok)
+    okSucceeded = press(.ok, ok) == 0
     step = .close
     let close = verifiedTarget(step) { try settings { try $0.observeClose() } }
     _ = press(.close, close)
