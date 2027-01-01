@@ -110,9 +110,12 @@ fn add_candidates(
     zone: &TimeZone,
 ) {
     let relevant: HashSet<_> = plan
-        .active
+        .items
         .iter()
-        .filter_map(|id| plan.items[id].name.as_deref())
+        .filter_map(|(id, item)| {
+            let name = item.name.as_deref()?;
+            (plan.active.contains(id) || index.0.contains_key(name)).then_some(name)
+        })
         .collect();
     let mut seen: HashSet<_> = index
         .0
@@ -138,9 +141,9 @@ fn add_candidates(
         }
     }
     for (id, item) in &plan.items {
-        // A retired placeholder is no longer a competing request. Its
-        // eventual envelope is still eligible through the history above.
-        if matches!(item.status, Status::Expired | Status::Unavailable) {
+        // A row outside the visible range can still own a later save.
+        // Only confirmed expiry rules out an unfiled request.
+        if item.status == Status::Expired {
             continue;
         }
         if let Some(name) = &item.name {
@@ -426,11 +429,13 @@ pub(crate) fn prepare(
             plan.active.insert(id.clone());
         }
     }
-    if plan.active.is_empty() {
-        return Ok(None);
-    }
     if plan.active.iter().all(|id| plan.items[id].name.is_none()) {
-        return Ok(Some(plan));
+        // Even after settlement a visible file can have an unavailable
+        // namesake. Carry that veto into Save without scheduling a retry.
+        if !index.0.is_empty() && !plan.items.is_empty() {
+            add_candidates(index, &[], &plan, zone);
+        }
+        return Ok((!plan.active.is_empty()).then_some(plan));
     }
     let room = root.join("messages").join(slug);
     let mut history = recover::history(&room)?;
@@ -534,6 +539,19 @@ mod tests {
         let note = photos.finish(root, "room-z", &index, &[]).unwrap();
         assert!(note.contains("unavailable=3"));
         assert!(pass(true).is_none());
+        // A later ordinary Save must see the same competing requests as
+        // import does, without reopening the list or repeating an action.
+        let mut live = MessageIndex::default();
+        live.add("old-z.pdf", "new-a", "12:00", true);
+        live.add("absent-z.pdf", "new-b", "12:00", true);
+        assert!(prepare(root, "room-z", &TimeZone::UTC, &mut live, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            live.link("old-z.pdf", Some("12:00")).as_deref(),
+            Some("new-a")
+        );
+        assert_eq!(live.link("absent-z.pdf", Some("12:00")), None);
         assert_eq!(
             fs::read_to_string(root.join(MANIFEST))
                 .unwrap()

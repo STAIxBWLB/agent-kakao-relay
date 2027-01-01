@@ -1585,8 +1585,7 @@ mod attachments {
         assert_eq!(fs::read(manifest).unwrap(), prefix);
     }
 
-    #[test]
-    fn a_retired_unfiled_occurrence_cannot_block_a_later_unique_match() {
+    fn later_match_with_unfiled_occurrence(status: &str) {
         let rig = room();
         let name = "later-z.pdf";
         let rows = vec![file(name, 1); 2];
@@ -1599,7 +1598,7 @@ mod attachments {
         let mut data = String::new();
         for mut item in entries(&rig) {
             if item["message_id"] != id {
-                item["status"] = "unavailable".into();
+                item["status"] = status.into();
             }
             data.push_str(&format!("{item}\n"));
         }
@@ -1607,13 +1606,30 @@ mod attachments {
         assert!(rig.apply(&rows, &blocked.plan_id).is_err());
         assert_eq!(fs::read(&manifest).unwrap(), prefix);
         let dry = rig.preview(&rows);
-        assert_eq!((dry.attachments.links, dry.attachments.unavailable), (1, 1));
+        if status == "unavailable" {
+            assert_eq!((dry.attachments.links, dry.attachments.unavailable), (0, 1));
+            assert_eq!(dry.attachments.unlinked, 1);
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(fs::read(&manifest).unwrap(), prefix);
+            return;
+        }
+        assert_eq!((dry.attachments.links, dry.attachments.expired), (1, 1));
         rig.apply(&rows, &dry.plan_id).unwrap();
         assert_eq!(rig.preview(&rows).attachments.links, 0);
         let linked = fs::read(&manifest).unwrap();
         let entry: Value =
             serde_json::from_slice(linked.strip_prefix(prefix.as_slice()).unwrap()).unwrap();
         assert_eq!(entry["message_id"], id);
+    }
+
+    #[test]
+    fn an_expired_unfiled_occurrence_does_not_block_a_later_unique_match() {
+        later_match_with_unfiled_occurrence("expired");
+    }
+
+    #[test]
+    fn an_unavailable_unfiled_occurrence_still_blocks_a_later_match() {
+        later_match_with_unfiled_occurrence("unavailable");
     }
 
     #[test]
