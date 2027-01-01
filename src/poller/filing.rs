@@ -115,15 +115,15 @@ pub(super) fn published_without_clock(
 ) -> io::Result<HashMap<usize, Published>> {
     let mut wanted: HashMap<(&str, String), Vec<usize>> = HashMap::new();
     for (i, row) in plan.iter().enumerate() {
-        if let Some(day) = row
-            .clockless_day
-            .as_deref()
-            .filter(|_| row.unseen_estimate(store))
-        {
+        if let Some(day) = row.clockless_day.as_deref() {
             let sender = kakao::normalize_hash_input(&row.envelope.message.sender);
             wanted.entry((day, sender)).or_default().push(i);
         }
     }
+    // Only an unseen row eligible for filing triggers a lookup. Keep
+    // earlier rows in transcript order: a remembered row or one above
+    // the window can already account for the only stored copy.
+    wanted.retain(|_, rows| rows.iter().any(|&i| plan[i].unseen_estimate(store)));
     let mut found = HashMap::new();
     if wanted.is_empty() {
         return Ok(found);

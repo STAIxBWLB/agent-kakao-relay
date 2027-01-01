@@ -9187,6 +9187,56 @@ esac
     }
 
     #[test]
+    fn missing_clock_remembered_first_row_consumes_the_known_copy() {
+        for corrected in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = clock_rig(dir);
+            let text = "sample-r";
+            if !corrected {
+                show_rows(dir, &[row(text, "14:20", Some(CLOCK_DAY))]);
+                assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            }
+            // An earlier read without a date has already remembered #1.
+            show_rows(dir, &[row(text, "", None)]);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            let before = filed(&config, "id");
+            if corrected {
+                write_test_time(
+                    &clock_room(&config),
+                    &before[0],
+                    "2026-09-02T14:20:00+09:00",
+                );
+            }
+            show_rows(dir, &[row(text, "", Some(CLOCK_DAY)), row(text, "", None)]);
+            let result = retry_cycle(dir, &config, &client);
+            assert_eq!((result.read, result.new), (2, 1), "correction {corrected}");
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            assert_eq!(filed(&config, "id").len(), before.len() + 1);
+        }
+    }
+
+    #[test]
+    fn missing_clock_above_the_window_consumes_the_known_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client) = clock_rig(dir);
+        config.read_limit = 1;
+        let text = "sample-s";
+        show_rows(dir, &[row(text, "14:20", Some(CLOCK_DAY))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        // The driver returned both rows, but only the last may be filed.
+        show_rows(dir, &[row(text, "", Some(CLOCK_DAY)), row(text, "", None)]);
+        let result = retry_cycle(dir, &config, &client);
+        assert_eq!((result.read, result.new), (2, 1));
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-09-02T14:20:00+09:00", CLOCK_READ]
+        );
+    }
+
+    #[test]
     fn missing_clock_on_a_new_message_keeps_the_read_time_and_mark() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
