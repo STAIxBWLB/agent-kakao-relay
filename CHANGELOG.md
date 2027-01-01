@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - Accept room menus with submenus during optional text export. Report the step where an export stopped. If Chatroom Settings is unavailable and the driver verifies that it dismissed its own menu, a clear screen check lets reads and file collection continue. Further exports wait until the next cycle. The dismissal path has synthetic tests only. A real export and import still need verification.
 
