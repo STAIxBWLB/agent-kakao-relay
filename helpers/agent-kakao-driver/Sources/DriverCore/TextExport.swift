@@ -213,7 +213,11 @@ public struct ExportNode<Element> {
     /// Recheck the actual element immediately before AXPress. An element
     /// can be reused by the application while its neighbours are read.
     public func allows(_ action: ExportPress) -> Bool {
-        guard enabled, role == (action == .settings ? "AXMenuItem" : "AXButton") else {
+        enabled && matches(action)
+    }
+
+    private func matches(_ action: ExportPress) -> Bool {
+        guard role == (action == .settings ? "AXMenuItem" : "AXButton") else {
             return false
         }
         if subrole == "AXCloseButton" { return action == .close && labels.isEmpty }
@@ -225,11 +229,22 @@ public struct ExportNode<Element> {
         }
     }
 
-    private func control(_ action: ExportPress) -> Self? {
+    private func candidates(_ action: ExportPress) -> [Self] {
         let role = action == .settings ? "AXMenuItem" : "AXButton"
-        let matches = all.filter { $0.role == role && $0.labels.contains(action.rawValue) }
-        guard matches.count == 1, let target = matches.first, target.allows(action) else { return nil }
+        return all.filter { $0.role == role && $0.labels.contains(action.rawValue) }
+    }
+
+    private func control(_ action: ExportPress) -> Self? {
+        let targets = candidates(action)
+        guard targets.count == 1, let target = targets.first, target.allows(action) else { return nil }
         return target
+    }
+
+    /// A correctly identified button can still be disabled while the pane loads.
+    private func readyTarget(_ action: ExportPress) throws -> Element {
+        guard matches(action) else { throw ExportReadError.mismatch }
+        guard enabled else { throw ExportReadError.incomplete }
+        return element
     }
 
     private func shows(_ label: String) -> Bool {
@@ -263,78 +278,244 @@ public struct ExportNode<Element> {
 
     private var sheets: [Self] { all.filter { $0.role == "AXSheet" } }
 
-    public func paneButton(room: String) -> Element? {
-        guard isSettings, sheets.isEmpty, shows("Chatroom Information"),
-            room != "Chatroom Information", room != "Chatroom Settings",
-            all.contains(where: {
-                ["AXStaticText", "AXTextField"].contains($0.role) && ($0.value ?? $0.title) == room
-            })
-        else { return nil }
+    // A one-shot caller can only use a verified target. Waits below
+    // also need to know why the same selection did not succeed.
+    public func paneButton(room: String) -> Element? { try? observePane(room: room) }
+    public func documentButton() -> Element? { try? observeDocument() }
+    public func panel(_ request: TextExportRequest) -> ExportPanel<Element>? { try? observePanel(request) }
+    public func completionButton() -> Element? { try? observeCompletion() }
+    public func closeButton() -> Element? { try? observeClose() }
+}
+
+/// Bound the walk, skip transcripts and directory listings, and never treat
+/// a partial read as evidence that a control or sheet is absent.
+public func readExportView<Element>(
+    _ root: Element,
+    read: (Element, [String]) -> [String: AnyObject]?,
+    frameOf: ([String: AnyObject]) -> CGRect?
+) throws -> ExportNode<Element> {
+    var remaining = 500
+    func visit(_ element: Element, depth: Int) throws -> ExportNode<Element> {
+        guard depth <= 16, remaining > 0, let attrs = read(element, [
+            "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier",
+            "AXEnabled", "AXChildren", "AXPosition", "AXSize",
+        ]), let role = attrs["AXRole"] as? String, !role.isEmpty,
+            let children = rowChildren(attrs, as: Element.self)
+        else { throw ExportReadError.incomplete }
+        remaining -= 1
+        if ["AXWindow", "AXSheet", "AXMenu"].contains(role) && attrs["AXChildren"] == nil {
+            throw ExportReadError.incomplete
+        }
+        for key in ["AXSubrole", "AXTitle", "AXDescription", "AXIdentifier"] {
+            if let value = attrs[key], !(value is String) { throw ExportReadError.incomplete }
+        }
+        if ["AXButton", "AXMenuItem", "AXPopUpButton", "AXTextField"].contains(role),
+            let value = attrs["AXValue"], !(value is String)
+        {
+            throw ExportReadError.incomplete
+        }
+        let opaque = ["AXTable", "AXOutline", "AXList", "AXBrowser", "AXTextArea", "AXImage", "AXLink"]
+        return ExportNode(
+            element, role, subrole: attrs["AXSubrole"] as? String,
+            identifier: attrs["AXIdentifier"] as? String, title: attrs["AXTitle"] as? String,
+            detail: attrs["AXDescription"] as? String, value: attrs["AXValue"] as? String,
+            enabled: attrs["AXEnabled"] as? Bool == true, frame: frameOf(attrs),
+            children: opaque.contains(role) ? [] : try children.map { try visit($0, depth: depth + 1) })
+    }
+    return try visit(root, depth: 0)
+}
+
+/// An incomplete observation may be retried only inside a bounded wait.
+/// A mismatch is final even if a later observation might look different.
+public enum ExportReadError: Error { case incomplete, mismatch }
+
+public enum ExportObservation<Value> {
+    case ready(Value), notReady, refuse
+
+    public init(_ read: () throws -> Value) {
+        do { self = .ready(try read()) }
+        catch ExportReadError.incomplete { self = .notReady }
+        catch { self = .refuse }
+    }
+}
+
+extension ExportObservation: Equatable where Value: Equatable {}
+extension ExportPanel: Equatable where Element: Equatable {}
+
+/// The shell supplies its existing deadline and sleep. The predicate only
+/// reads. A refusal ends polling immediately and a deadline never authorizes input.
+public func waitForExport<Value>(
+    until poll: (() -> Bool) -> Bool, read: @escaping () throws -> Value
+) -> ExportObservation<Value> {
+    var outcome: ExportObservation<Value> = .notReady
+    let finished = poll {
+        outcome = ExportObservation(read)
+        if case .notReady = outcome { return false }
+        return true
+    }
+    return finished ? outcome : .notReady
+}
+
+/// One fresh observation outside the wait. Neither a failed read nor a
+/// different target is allowed to reach the press.
+public func confirmExportTarget<Value: Equatable>(
+    _ expected: Value, read: () throws -> Value
+) -> Bool {
+    (try? read()) == expected
+}
+
+public enum ExportWindowPhase<Element> {
+    case room, opening, settings(Element), closing(Element)
+}
+
+/// A successful observation of the original window set is the only proof
+/// of closure. Keep the first new window pinned through every later step.
+public func exportDialog<Element: Equatable>(
+    baseline: [Element], windows: [Element]?, phase: ExportWindowPhase<Element>
+) throws -> Element? {
+    guard let windows else { throw ExportReadError.incomplete }
+    let added = newWindows(before: baseline, after: windows, same: ==)
+    guard added.count <= 1, windows.count == baseline.count + added.count,
+        baseline.allSatisfy(windows.contains)
+    else { throw ExportReadError.mismatch }
+    switch phase {
+    case .room:
+        guard added.isEmpty else { throw ExportReadError.mismatch }
+    case .opening:
+        guard !added.isEmpty else { throw ExportReadError.incomplete }
+    case .settings(let expected):
+        guard added.first == expected else { throw ExportReadError.mismatch }
+    case .closing(let expected):
+        if let current = added.first {
+            throw current == expected ? ExportReadError.incomplete : ExportReadError.mismatch
+        }
+    }
+    return added.first
+}
+
+extension ExportNode where Element: Equatable {
+    /// Validate the observed controls before checking for a focus transition.
+    /// Missing focus must never hide a known mismatch in that observation.
+    public func focusedTarget<Value>(
+        focus: () -> Element?, select: (Self) throws -> Value
+    ) throws -> Value {
+        let target = try select(self)
+        guard let key = focus(),
+            key == element || children.contains(where: { $0.role == "AXSheet" && $0.element == key })
+        else { throw ExportReadError.incomplete }
+        return target
+    }
+
+    public func observeMenuItem(button: Element, status: Int32) throws -> Element {
+        if let closed = menuButton(open: false) {
+            throw closed.element == button ? ExportReadError.incomplete : ExportReadError.mismatch
+        }
+        guard let current = menuButton(open: true), current.element == button,
+            let menu = current.children.first(where: { $0.role == "AXMenu" })
+        else { throw ExportReadError.mismatch }
+        guard !menu.children.isEmpty else { throw ExportReadError.incomplete }
+        guard let item = settingsItem(afterMenu: status) else { throw ExportReadError.mismatch }
+        return item
+    }
+}
+
+extension ExportNode {
+    /// Reject a different window even while waiting for focus or for its
+    /// controls to appear. A disappearing sheet can leave a partial tree.
+    private func checkSettings() throws {
+        guard role == "AXWindow", sheets.count <= 1,
+            sheets.isEmpty || children.contains(where: { $0.role == "AXSheet" })
+        else { throw ExportReadError.mismatch }
+        if let subrole, subrole != "AXDialog" { throw ExportReadError.mismatch }
+        if let title, !title.isEmpty, title != "Window" { throw ExportReadError.mismatch }
+        guard isSettings else { throw ExportReadError.incomplete }
+    }
+
+    public func observePane(room: String) throws -> Element {
+        try checkSettings()
         let panes = all.filter {
             $0.role == "AXButton" && $0.subrole != "AXCloseButton" && $0.labels.isEmpty
         }
+        guard sheets.isEmpty, panes.count <= 2, room != "Chatroom Information", room != "Chatroom Settings"
+        else { throw ExportReadError.mismatch }
+        guard shows("Chatroom Information") else { throw ExportReadError.incomplete }
+        // There is no verified title field. Other labels may load first.
+        guard all.contains(where: {
+            ["AXStaticText", "AXTextField"].contains($0.role) && ($0.value ?? $0.title) == room
+        }) else { throw ExportReadError.incomplete }
         guard panes.count == 2, let window = frame,
-            let first = panes[0].frame, let second = panes[1].frame,
-            window.contains(first), window.contains(second),
+            let first = panes[0].frame, let second = panes[1].frame
+        else { throw ExportReadError.incomplete }
+        guard window.contains(first), window.contains(second),
             first.maxX <= window.midX, second.maxX <= window.midX,
             !first.isEmpty, !second.isEmpty, !first.intersects(second),
             first.minX < second.maxX, second.minX < first.maxX
-        else { return nil }
+        else { throw ExportReadError.mismatch }
         let lower = panes[first.minY > second.minY ? 0 : 1]
-        guard lower.allows(.pane) else { return nil }
-        return lower.element
+        return try lower.readyTarget(.pane)
     }
 
-    public func documentButton() -> Element? {
+    public func observeDocument() throws -> Element {
+        try checkSettings()
+        let buttons = candidates(.document)
+        let headings = all.filter { $0.role == "AXStaticText" && ($0.value ?? $0.title) == "Save Messages as Documents" }
+        guard sheets.isEmpty, buttons.count <= 1, headings.count <= 1 else { throw ExportReadError.mismatch }
+        guard let box = buttons.first?.frame, let heading = headings.first?.frame
+        else { throw ExportReadError.incomplete }
         let areas = all.filter { $0.role == "AXScrollArea" && $0.shows("Save Messages as Documents") }
-        guard isSettings, sheets.isEmpty, areas.count == 1,
-            let button = areas[0].control(.document), control(.document) != nil,
-            let box = button.frame
-        else { return nil }
-        let headings = areas[0].all.filter {
-            $0.role == "AXStaticText" && ($0.value ?? $0.title) == "Save Messages as Documents"
-        }
-        guard headings.count == 1, let heading = headings[0].frame,
-            !box.isEmpty, !heading.isEmpty, box.minY >= heading.minY
-        else { return nil }
-        return button.element
+        guard areas.count == 1, !box.isEmpty, !heading.isEmpty, box.minY >= heading.minY,
+            let button = areas[0].candidates(.document).first
+        else { throw ExportReadError.mismatch }
+        return try button.readyTarget(.document)
     }
 
-    private var onlySheet: Self? {
-        guard isSettings, sheets.count == 1 else { return nil }
-        return children.first { $0.role == "AXSheet" }
-    }
-
-    public func panel(_ request: TextExportRequest) -> ExportPanel<Element>? {
-        guard let sheet = onlySheet, sheet.identifier == "save-panel" else { return nil }
+    public func observePanel(_ request: TextExportRequest) throws -> ExportPanel<Element> {
+        try checkSettings()
+        guard let sheet = sheets.first, let identifier = sheet.identifier else { throw ExportReadError.incomplete }
+        guard identifier == "save-panel" else { throw ExportReadError.mismatch }
         let fields = sheet.all.filter { $0.identifier == "saveAsNameTextField" }
-        let popups = sheet.all.filter { $0.identifier == "where popup" }
-        guard fields.count == 1, fields[0].role == "AXTextField",
-            let stem = fields[0].value, let filename = request.filename(stem),
-            popups.count == 1, popups[0].role == "AXPopUpButton",
-            let folder = popups[0].value ?? popups[0].title, !folder.isEmpty
-        else { return nil }
+        let folders = sheet.all.filter { $0.identifier == "where popup" }
+        guard fields.count <= 1, folders.count <= 1 else { throw ExportReadError.mismatch }
+        if let field = fields.first, field.role != "AXTextField" { throw ExportReadError.mismatch }
+        if let popup = folders.first, popup.role != "AXPopUpButton" { throw ExportReadError.mismatch }
+        let saves = sheet.candidates(.save)
+        let cancels = sheet.candidates(.cancel)
+        guard saves.count <= 1, cancels.count <= 1 else { throw ExportReadError.mismatch }
+        guard let stem = fields.first?.value, !stem.isEmpty else { throw ExportReadError.incomplete }
+        guard let filename = request.filename(stem) else { throw ExportReadError.mismatch }
+        guard let popup = folders.first, let folder = popup.value ?? popup.title, !folder.isEmpty
+        else { throw ExportReadError.incomplete }
         if folder != (request.folder as NSString).lastPathComponent {
-            guard let cancel = sheet.control(.cancel) else { return nil }
-            return .cancel(cancel.element)
+            guard let cancel = cancels.first else { throw ExportReadError.incomplete }
+            return .cancel(try cancel.readyTarget(.cancel))
         }
-        guard let save = sheet.control(.save) else { return nil }
-        return .save(save.element, filename: filename)
+        guard let save = saves.first else { throw ExportReadError.incomplete }
+        return .save(try save.readyTarget(.save), filename: filename)
     }
 
-    public func completionButton() -> Element? {
-        guard let sheet = onlySheet, sheet.shows("100%"),
-            sheet.shows("Successfully exported your chat history."),
-            sheet.all.filter({ $0.role == "AXButton" }).count == 1
-        else { return nil }
-        return sheet.control(.ok)?.element
+    public func observeCompletion() throws -> Element {
+        try checkSettings()
+        // At 100% the sheet may still show Cancel or be waiting for the
+        // success text and an enabled OK. Only the final state permits OK.
+        guard let sheet = sheets.first, sheet.identifier != "save-panel" else { throw ExportReadError.incomplete }
+        let buttons = sheet.all.filter { $0.role == "AXButton" }
+        guard buttons.count <= 1 else { throw ExportReadError.mismatch }
+        guard sheet.shows("100%"), sheet.shows("Successfully exported your chat history."),
+            let ok = sheet.control(.ok)
+        else { throw ExportReadError.incomplete }
+        return ok.element
     }
 
-    public func closeButton() -> Element? {
-        let close = { (node: Self) in node.role == "AXButton" && node.subrole == "AXCloseButton" }
-        guard isSettings, sheets.isEmpty, all.filter(close).count == 1,
-            let button = children.first(where: close), button.allows(.close)
-        else { return nil }
+    public func observeClose() throws -> Element {
+        try checkSettings()
+        let buttons = all.filter { $0.role == "AXButton" && $0.subrole == "AXCloseButton" }
+        guard buttons.count <= 1 else { throw ExportReadError.mismatch }
+        guard sheets.isEmpty, let button = buttons.first, button.enabled else {
+            throw ExportReadError.incomplete
+        }
+        guard children.contains(where: { $0.role == "AXButton" && $0.subrole == "AXCloseButton" }),
+            button.allows(.close)
+        else { throw ExportReadError.mismatch }
         return button.element
     }
 }

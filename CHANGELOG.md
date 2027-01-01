@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry incomplete observations during text export without repeating a press. Preserve the experimental skip history when a due export fills older messages. Report an unreadable export state directory separately from rooms awaiting review.
+
 - Add optional text export through Chatroom Settings in the English Mac app. Enable it globally and on individual rooms after saving once by hand in a private folder. A successful import starts a seven-day wait for that room. A failed import keeps the CSV and preserves the room's read. After an interruption, `akakao status` identifies rooms awaiting review. Collection, queued sends and dashboard actions check for open controls before input. A refusal before the first press lets later rooms proceed when the window check passes. A room title can contain `/`. Update the relay and driver together. Only synthetic tests have run.
 - Collection errors for the attachment list now explain when the relay retries. The offline import command retains its preview instructions.
 

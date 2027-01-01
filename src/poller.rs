@@ -844,20 +844,19 @@ fn poll_once_with_guard(
             let media_room =
                 chat.files_allowed || (config.files.photos_enabled && chat.photos_allowed);
             let eligible = would_skip
-                && export.is_none()
                 && !media_room
                 && !dedupe.resume.contains_key(&chat.name)
                 && dedupe.ring_len(&chat.name) > 0;
-            let last = last_read.date_of(&slug, &chat.name);
-            if eligible && history.can_skip(&slug, last, decision_day) {
-                report.skipped_unchanged += 1;
-                continue;
-            }
-            // Tentative until the read and the entire cycle both succeed.
-            // A regular sweep neither earns evidence nor breaks a series.
-            if eligible {
+            // A due export forces a read like a regular sweep. It neither
+            // earns evidence nor breaks an otherwise eligible series.
+            if eligible && export.is_none() {
+                let last = last_read.date_of(&slug, &chat.name);
+                if history.can_skip(&slug, last, decision_day) {
+                    report.skipped_unchanged += 1;
+                    continue;
+                }
                 history.observe(&slug);
-            } else if !full_sweep_day(decision_day) {
+            } else if !eligible && !full_sweep_day(decision_day) {
                 history.clean.remove(&slug);
             }
         }
@@ -1509,6 +1508,10 @@ fn poll_once_with_guard(
                     config.files.enabled && room_files,
                     files_collected,
                 );
+                // Historical imports count towards the user's totals, but
+                // only the live read and file pass test the sidebar rule.
+                let read_news = count.new > 0;
+                let room_news = read_news || files_news > 0;
                 if let Some(export) = export
                     .filter(|_| transcript_read && envelopes_written && dialog_left_open.is_none())
                 {
@@ -1580,18 +1583,18 @@ fn poll_once_with_guard(
                     complete = false;
                 }
                 if let Some(history) = &mut observations {
-                    if count.new > 0 || files_news > 0 {
+                    if room_news {
                         history.clean.remove(&slug);
                     }
                 }
-                if would_skip && count.new > 0 {
+                if would_skip && read_news {
                     if let Err(err) =
                         save_dump_pool(&state_dir.join("would-skip-dumps"), None, &[structure])
                     {
                         state::log_line(state_dir, &format!("cannot save would-skip structure: {err}; check state directory permissions"));
                     }
                 }
-                if would_skip && (count.new > 0 || files_news > 0) {
+                if would_skip && room_news {
                     skipped_news.push(slug.clone());
                 }
             }
@@ -4564,6 +4567,103 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
         (report, closed.take())
     }
 
+    /// Seed the Sunday sweep, then make only the first room due on Monday.
+    fn due_export_rig(dir: &Path, observations: u8) -> (Config, KakaoClient, String) {
+        let (mut config, client, _) = export_rig(dir, "short");
+        config.timezone = Some(state::kst());
+        config.collect.skip_unchanged = true;
+        config.chats.push(ChatConfig {
+            name: "Quiet".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        set_chats(
+            client.driver(),
+            &[(BUDDY, "2026-09-10"), ("Quiet", "2026-09-10")],
+        );
+        config.export.enabled = false;
+        config.test_now = Some(state::parse_rfc3339("2026-11-22T12:00:00+09:00").unwrap());
+        let first = export_pass(dir, &config, &client).0;
+        assert_eq!(first.new_messages, 6);
+        config.export.enabled = true;
+        config.test_now = Some(state::parse_rfc3339("2026-11-23T12:00:00+09:00").unwrap());
+        let mut history = SkipHistory::begin(&config, dir).unwrap();
+        let slug = first.rooms[0].slug.clone();
+        history.clean.insert(slug.clone(), observations);
+        history
+            .clean
+            .insert(first.rooms[1].slug.clone(), SHADOW_RUNS);
+        history.save(dir);
+        (config, client, slug)
+    }
+
+    #[test]
+    fn due_export_reads_the_room_and_imports_without_resetting_either_skip_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, _) = due_export_rig(dir, SHADOW_RUNS);
+        let report = export_pass(dir, &config, &client).0;
+        assert_eq!((report.skipped_unchanged, report.rooms.len()), (1, 1));
+        let room = &report.rooms[0];
+        assert_eq!(room.chat, BUDDY);
+        assert!(room.would_skip && room.read > 0);
+        assert_eq!((room.new, report.new_messages), (1, 1));
+        assert_eq!(log_count(dir, "export: english=driver-labels written=1"), 1);
+        assert_eq!(log_count(dir, "would skip 1 of 1 rooms; 0 had news: []"), 1);
+        assert!(!dir.join("would-skip-dumps").exists());
+
+        config.test_now = Some(state::parse_rfc3339("2026-11-24T12:00:00+09:00").unwrap());
+        let next = export_pass(dir, &config, &client).0;
+        assert_eq!(next.skipped_unchanged, 2);
+        assert!(next.rooms.is_empty());
+    }
+
+    #[test]
+    fn due_export_preserves_partial_skip_evidence_only_if_otherwise_eligible() {
+        for eligible in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, slug) = due_export_rig(dir, SHADOW_RUNS - 1);
+            if !eligible {
+                set_chats(
+                    client.driver(),
+                    &[(BUDDY, "2026-11-23"), ("Quiet", "2026-09-10")],
+                );
+            }
+            let report = export_pass(dir, &config, &client).0;
+            assert_eq!(report.rooms[0].would_skip, eligible);
+            assert_eq!(report.new_messages, 1);
+            let history = SkipHistory::begin(&config, dir).unwrap();
+            assert_eq!(
+                history.clean.get(&slug).copied(),
+                eligible.then_some(SHADOW_RUNS - 1)
+            );
+            assert_eq!(history.clean["quiet"], SHADOW_RUNS);
+        }
+    }
+
+    #[test]
+    fn due_export_still_resets_skip_history_on_live_news() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, slug) = due_export_rig(dir, SHADOW_RUNS);
+        let changed = include_str!("../fixtures/native/one-to-one-en.json")
+            .replace("See you then.", "New message")
+            .replace("7:01 PM", "7:02 PM");
+        std::fs::write(
+            format!("{}.read.{BUDDY}", client.driver().display()),
+            changed,
+        )
+        .unwrap();
+        let report = export_pass(dir, &config, &client).0;
+        assert!(report.rooms[0].would_skip && !report.rooms[0].truncated);
+        assert_eq!(report.new_messages, 2);
+        assert_eq!(log_count(dir, "export: english=driver-labels written=1"), 1);
+        assert_eq!(log_count(dir, &format!("1 had news: [{slug}]")), 1);
+        assert!(dir.join("would-skip-dumps").is_dir());
+        assert!(!dir.join(SKIP_HISTORY).exists());
+    }
+
     #[test]
     fn text_export_requires_both_switches_and_a_private_folder() {
         use std::os::unix::fs::PermissionsExt;
@@ -4584,7 +4684,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             assert!(!driver_args(client.driver())
                 .iter()
                 .any(|s| s.starts_with("export-text ")));
-            assert!(crate::native::export_reviews(dir).is_empty());
+            assert!(crate::native::export_reviews(dir).unwrap().is_empty());
         }
     }
 
@@ -4606,7 +4706,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             assert!(!driver_args(client.driver())
                 .iter()
                 .any(|s| s.starts_with("export-text ")));
-            assert!(crate::native::export_reviews(dir).is_empty());
+            assert!(crate::native::export_reviews(dir).unwrap().is_empty());
         }
     }
 
@@ -4771,7 +4871,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
                 assert_eq!(report.new_messages, expected);
                 assert_eq!(!closed.is_empty(), due);
                 assert!(report.rooms[0].read > 0);
-                assert!(crate::native::export_reviews(dir).is_empty());
+                assert!(crate::native::export_reviews(dir).unwrap().is_empty());
                 assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
                 assert_eq!(std::fs::read(folder.join("older.csv")).unwrap(), b"keep");
             }
@@ -4801,7 +4901,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
         assert_eq!(log_count(dir, "[REFUSED]"), 1);
         assert_eq!(log_count(dir, "hidden-value-z"), 0);
         assert!(other.is_file());
-        assert_eq!(crate::native::export_reviews(dir).len(), 1);
+        assert_eq!(crate::native::export_reviews(dir).unwrap().len(), 1);
         assert_eq!(
             driver_args(client.driver())
                 .iter()
@@ -4846,7 +4946,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
                     .rooms
                     .iter()
                     .all(|room| room.read > 0 && room.error.is_none()));
-                assert!(crate::native::export_reviews(dir).is_empty());
+                assert!(crate::native::export_reviews(dir).unwrap().is_empty());
                 assert_eq!(log_count(dir, diagnostic), cycle);
                 let calls = &driver_args(driver)[start..];
                 assert_eq!(
@@ -5013,7 +5113,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             assert_eq!(report.collection_blocked, uncertain, "{mode}");
             assert_eq!(closed.is_empty(), uncertain, "{mode}");
             assert_eq!(report.new_messages, 3);
-            assert!(crate::native::export_reviews(dir)[0].contains(BUDDY));
+            assert!(crate::native::export_reviews(dir).unwrap()[0].contains(BUDDY));
             let calls = driver_args(client.driver());
             assert_eq!(
                 calls
@@ -11296,6 +11396,7 @@ esac
         let second = cycle(true);
         assert!(second.would_skip && second.new == 0);
         assert_eq!(second.files, 1);
+        assert!(!dir.join(SKIP_HISTORY).exists());
         assert_eq!(cycle(true).files, 0);
         let lines =
             std::fs::read_to_string(config.sync_root().join("media/captured.jsonl")).unwrap();
