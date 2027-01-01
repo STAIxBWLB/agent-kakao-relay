@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Retry incomplete observations during text export without repeating a press. Preserve the experimental skip history when a due export fills older messages. Report an unreadable export state directory separately from rooms awaiting review.
 

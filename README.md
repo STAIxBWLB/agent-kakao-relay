@@ -6,7 +6,7 @@ A relay for macOS that reads the KakaoTalk rooms you choose and writes their mes
 
 > **Unofficial.** This project is not affiliated with, endorsed by or supported by Kakao Corp. KakaoTalk is a trademark of its owner.
 >
-> **Early development, not ready for general use.** 0.3.0 is the first release. Setup and removal have not been tried in a clean macOS account. Read [Risks](#risks) before you run anything.
+> **Early development, not ready for general use.** Setup and removal have not been tried in a clean macOS account. Read [Risks](#risks) before you run anything.
 
 The Rust service and CLI are built as `agent-kakao-relay`. The Swift Accessibility driver is `agent-kakao-driver`.
 
@@ -143,7 +143,7 @@ Read [Risks](#risks) first. Use a new account or a Mac without an existing relay
 `akakao permissions` runs only the sibling driver. It checks [Accessibility](https://developer.apple.com/documentation/applicationservices/1460720-axisprocesstrusted) and [Automation](https://developer.apple.com/documentation/coreservices/3025784-aedeterminepermissiontoautomatet) with prompting disabled. It launches no app and writes no files. Both fields can be `granted`, `denied` or `unknown`. Unknown includes a missing driver, an unavailable System Events process and a decision requiring consent. The following example uses invented states.
 
 ```json
-{"version":"0.3.0","service_id":"com.staix.agent-kakao-relay","driver_identifier":"com.staix.agent-kakao-relay.driver","program":"agent-kakao-driver","scope":"current_invocation","automation_target":"com.apple.systemevents","accessibility":"granted","automation":"unknown"}
+{"version":"0.4.0","service_id":"com.staix.agent-kakao-relay","driver_identifier":"com.staix.agent-kakao-relay.driver","program":"agent-kakao-driver","scope":"current_invocation","automation_target":"com.apple.systemevents","accessibility":"granted","automation":"unknown"}
 ```
 
 macOS may attribute access to the app starting the check. The program and identifiers describe the driver and expected installation. A terminal result alone cannot establish the login service's grants.

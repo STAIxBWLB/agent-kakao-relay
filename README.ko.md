@@ -6,7 +6,7 @@
 
 > **비공식 프로젝트입니다.** 주식회사 카카오와 관련이 없으며, 카카오의 승인이나 지원을 받지 않았습니다. 카카오톡은 해당 권리자의 상표입니다.
 >
-> **개발 초기라 아직 일반 사용에 맞지 않습니다.** 0.3.0이 첫 배포판입니다. 새 macOS 계정에서는 설치와 제거를 시험하지 않았습니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
+> **개발 초기라 아직 일반 사용에 맞지 않습니다.** 새 macOS 계정에서는 설치와 제거를 시험하지 않았습니다. 실행하기 전에 [위험](#위험)을 먼저 읽으세요.
 
 Rust 서비스와 CLI는 `agent-kakao-relay`, Swift 손쉬운 사용 드라이버는 `agent-kakao-driver`로 빌드합니다.
 
@@ -143,7 +143,7 @@ cp helpers/agent-kakao-driver/target/agent-kakao-driver target/release/
 `akakao permissions`는 같은 폴더의 드라이버로 [손쉬운 사용](https://developer.apple.com/documentation/applicationservices/1460720-axisprocesstrusted)과 [자동화](https://developer.apple.com/documentation/coreservices/3025784-aedeterminepermissiontoautomatet)를 확인합니다. 권한 요청, 앱 실행, 파일 쓰기는 하지 않습니다. 두 항목은 `granted`(허용), `denied`(거부), `unknown`(확인 불가) 중 하나입니다. 드라이버가 없거나 System Events가 실행 중이 아니거나 동의가 필요하면 확인할 수 없는 항목은 `unknown`입니다. 아래는 가상의 상태입니다.
 
 ```json
-{"version":"0.3.0","service_id":"com.staix.agent-kakao-relay","driver_identifier":"com.staix.agent-kakao-relay.driver","program":"agent-kakao-driver","scope":"current_invocation","automation_target":"com.apple.systemevents","accessibility":"granted","automation":"unknown"}
+{"version":"0.4.0","service_id":"com.staix.agent-kakao-relay","driver_identifier":"com.staix.agent-kakao-relay.driver","program":"agent-kakao-driver","scope":"current_invocation","automation_target":"com.apple.systemevents","accessibility":"granted","automation":"unknown"}
 ```
 
 macOS는 권한을 검사를 시작한 앱에 부여할 수 있습니다. 프로그램과 식별자는 검사한 드라이버와 설치 시 사용하는 식별자입니다. 터미널에서 얻은 결과만으로 로그인 서비스의 권한을 판단할 수 없습니다.
