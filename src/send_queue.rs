@@ -340,6 +340,15 @@ fn settle_interrupted_sends_locked(config: &Config, sync_root: &Path, state_dir:
 // ---------------------------------------------------------------------------
 // Daemon entry point
 
+fn queue_input_guard(
+    client: &KakaoClient,
+    state_dir: &Path,
+    runner: &dyn crate::kakao_window::ScriptRunner,
+) -> Result<bool, String> {
+    crate::native::check_export_ui(client.driver(), state_dir)?;
+    crate::kakao_window::ensure_chats_tab(client, runner, !crate::files::any_awaiting(state_dir))
+}
+
 /// One pass over outbox/pending/, oldest first. Called by the poller loop
 /// after each cycle; the caller already checked the pause flag.
 pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path, config_path: &Path) {
@@ -351,13 +360,7 @@ pub fn process_queue(config: &Config, client: &KakaoClient, state_dir: &Path, co
         client,
         state_dir,
         SystemTime::now,
-        || {
-            crate::kakao_window::ensure_chats_tab(
-                client,
-                &crate::kakao_window::OsaScript,
-                !crate::files::any_awaiting(state_dir),
-            )
-        },
+        || queue_input_guard(client, state_dir, &crate::kakao_window::OsaScript),
         || fresh_rooms(client, config, state_dir),
         || Config::load(config_path).map_err(|error| error.to_string()),
     );
@@ -1157,6 +1160,7 @@ mod tests {
                     send_allowed: true,
                     files_allowed: false,
                     photos_allowed: false,
+                    export_allowed: false,
                     kind: None,
                 }],
                 ..Config::default()
@@ -1337,6 +1341,7 @@ mod tests {
             send_allowed: true,
             files_allowed: false,
             photos_allowed: false,
+            export_allowed: false,
             kind: None,
         });
         let path = fx.write_pending("req-3", &valid_request("req-3", "Ghost Room"));
@@ -2989,6 +2994,69 @@ esac
             .unwrap()
             .contains("attachments are not supported"));
         assert!(sender.texts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queue_waits_for_export_ui_to_close_and_sends_with_the_marker_still_present() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Scripts;
+        impl crate::kakao_window::ScriptRunner for Scripts {
+            fn run_osascript(&self, _: &str) -> Result<String, String> {
+                Ok("0".into())
+            }
+        }
+        let fx = Fixture::new(true);
+        let sender = MockSender::new();
+        let dir = fx.state_dir.join("exports");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("example.pending");
+        fs::write(&marker, "Example Room").unwrap();
+        let driver = fx.state_dir.join("fake-driver");
+        fs::write(
+            &driver,
+            r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+case "$1" in
+  export-check) cat "$0.check" ;;
+  tab) echo '{"tab":"chats"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+        let client = KakaoClient::new(driver.clone());
+        let request = fx.write_pending("waiting", &valid_request("waiting", "Lantern Society"));
+        let pass = || {
+            run_queue(
+                &fx.config,
+                &sender,
+                &fx.state_dir,
+                future_now(),
+                || queue_input_guard(&client, &fx.state_dir, &Scripts),
+                fresh_chats,
+            )
+        };
+        for reply in ["unreadable", r#"{"clear":false}"#] {
+            fs::write(driver.with_extension("check"), reply).unwrap();
+            pass();
+            assert!(request.exists() && fx.done("waiting").is_none());
+            assert!(sender.texts.lock().unwrap().is_empty());
+            assert!(fs::read_to_string(fx.state_dir.join("relay.log"))
+                .unwrap()
+                .contains("Example Room"));
+        }
+        fs::write(driver.with_extension("check"), r#"{"clear":true}"#).unwrap();
+        pass();
+        assert!(marker.exists() && !request.exists());
+        assert_eq!(sender.texts.lock().unwrap().len(), 1);
+        assert_eq!(
+            fs::read_to_string(driver.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["export-check", "export-check", "export-check", "tab"]
+        );
     }
 
     /// In a mixed queue the attachment request fails as unsupported even

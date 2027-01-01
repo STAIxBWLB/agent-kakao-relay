@@ -37,6 +37,7 @@ fn write_fake_driver(dir: &Path, dump: &str) -> PathBuf {
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
+  export-check) echo '{{"clear":true}}' ;;
   status)
     [ "$#" -eq 3 ] && [ "$2" = "--snapshot-dir" ] || {{ echo 'unexpected status args' >&2; exit 3; }}
     printf '{{"ok":true,"granted":true,"running":true,"launched":false,"main_window":true,"chat_ui":true,"logged_in":true,"locked":false,"snapshot":null}}\n'
@@ -91,6 +92,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 send_allowed: false,
                 files_allowed: false,
                 photos_allowed: false,
+                export_allowed: false,
                 kind: None,
             },
             agent_kakao_relay::config::ChatConfig {
@@ -100,6 +102,7 @@ fn rig_with_dump(dump: &str) -> TestRig {
                 send_allowed: false,
                 files_allowed: false,
                 photos_allowed: false,
+                export_allowed: false,
                 kind: None,
             },
         ],
@@ -135,6 +138,29 @@ fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+#[test]
+fn export_hold_survives_restart_without_stopping_ordinary_reads() {
+    std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    assert!(!rig.config.export.enabled);
+    assert!(!rig.config.chats[0].export_allowed);
+    let dir = rig.state_dir.join("exports");
+    fs::create_dir(&dir).unwrap();
+    let marker = dir.join("sample-buddy.pending");
+    fs::write(&marker, "Sample Buddy").unwrap();
+    for expected in [3, 0] {
+        let mut runtime = RuntimeInfo::default();
+        let cycle = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+        assert!(!cycle.collection_blocked && cycle.rooms[0].read > 0);
+        assert_eq!(cycle.new_messages, expected);
+        assert!(marker.exists());
+        assert!(runtime.block_logged.is_none());
+    }
+    let calls = fs::read_to_string(rig.driver.with_extension("args")).unwrap();
+    assert_eq!(calls.lines().filter(|s| *s == "export-check").count(), 2);
+    assert!(!calls.contains("export-text"));
 }
 
 #[test]
@@ -605,6 +631,7 @@ fn poll_once_skips_files_when_the_ui_is_disabled() {
             send_allowed: false,
             files_allowed: true,
             photos_allowed: false,
+            export_allowed: false,
             kind: None,
         }],
         files: agent_kakao_relay::config::FilesConfig {

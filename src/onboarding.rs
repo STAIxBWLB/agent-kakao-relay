@@ -119,6 +119,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
     let l = Language(lang == "ko");
     let photo_review = agent_kakao_relay::files::photo_review(&state::default_state_dir());
+    let exports = agent_kakao_relay::native::export_reviews(&state::default_state_dir());
     let unready = heartbeat["kakao"]["ready"] == false;
     // A state or lock error blocks collection even when the chat UI is ready.
     let blocked = heartbeat["kakao"]["block"]
@@ -130,7 +131,8 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
         || heartbeat["rooms"]
             .as_array()
             .is_some_and(|rooms| rooms.iter().any(|room| room["error"].is_string()));
-    let needs_attention = photo_review.is_some() || unready || blocked || failing;
+    let needs_attention =
+        !exports.is_empty() || photo_review.is_some() || unready || blocked || failing;
     let label = match report["state"].as_str() {
         Some("running") if needs_attention => {
             l.t("Collection needs attention", "수집 상태 확인 필요")
@@ -183,6 +185,12 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
                 ),
             });
         }
+    }
+    for room in exports {
+        output::line(&format!(
+            "{} {room}",
+            l.t("Export review needed for", "대화 내보내기 확인 필요")
+        ));
     }
     if let Some(review) = photo_review {
         output::line(l.t(

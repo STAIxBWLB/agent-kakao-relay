@@ -8,7 +8,7 @@ kakao:
   # exactly as KakaoTalk shows it. There is no default. An older config's
   # kmsg.self_chat is migrated here on load.
   self_chat: "Notes to Self"
-  # Private display name for offline imports only. No default. Setting it
+  # Private display name for CSV imports. No default. Setting it
   # does not start an import. Run akakao import-export to preview a CSV.
   # own_name: "Example Author"
 
@@ -38,14 +38,23 @@ collect:
   # Always open rooms with files_allowed or both photo settings enabled.
   skip_unchanged: false
 
+# Optional text export from the English desktop app. Create a private folder
+# (0700) with a distinctive name and save there once by hand. Set the folder
+# below and kakao.own_name above. Each enabled room also needs export_allowed.
+# After a successful import, wait seven days per room. If interrupted,
+# check akakao status and review the room before allowing another export.
+export:
+  enabled: false
+  # folder: ~/PrivateRelayExports
+
 # Collected messages, file records and send requests go here as plain files.
 # A folder that a sync service copies shares them with every device and
 # person that has access to it.
 sync_root: ~/kakao-relay-data
 
-# Enable reads with `enabled`. Sending and downloading files also require
-# their global switches and separate room grants (`send_allowed` and
-# `files_allowed`). Both grants default to false, including on upgrade.
+# Enable reads with `enabled`. Sending, downloads and text exports each
+# require a global switch and a room grant. All grants default to false,
+# including on upgrade.
 # The 12 rooms below are invented samples. Replace them with your own rooms,
 # named exactly as KakaoTalk shows them, before you start the relay.
 chats:
@@ -55,6 +64,7 @@ chats:
     send_allowed: false
     files_allowed: false
     photos_allowed: false
+    export_allowed: false
     # Optional. Use direct (one-to-one) or group to distinguish rooms with
     # the same title. By default this is unset and the title must be unique.
     # kind: group

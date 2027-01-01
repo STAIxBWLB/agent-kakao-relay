@@ -196,10 +196,11 @@ If you already have a config, run `chmod 600 ~/.agent-kakao-relay/config.yaml` t
 | `collect.expand_long` | `true` | Open long messages to read their full text |
 | `collect.skip_unchanged` | `false` | Experimental. Keep off pending maintainer approval and a fresh observation series. |
 | `files.enabled` | `false` | Save files, see [Files](#files) |
+| `export.enabled`, `chats[].export_allowed` | `false` | Both must be enabled for [automatic text export](#automatic-text-export) |
 | `send.enabled` | `false` | Master switch for sending |
 | `send.max_age_seconds` | omitted | Optional lifetime for queued sends in whole positive seconds |
 | `kakao.self_chat` | not set | Your chat with yourself, the only target of the send test |
-| `kakao.own_name` | not set | Private display name for identifying your messages in an offline export. Setting it does not start an import. |
+| `kakao.own_name` | not set | Private display name for identifying your messages in a CSV export. Setting it does not start an import. |
 | `ui.bind` | `127.0.0.1:8787` | Address of the web page |
 | `ui.token` | generated file | A nonblank value in the config overrides the generated credential. All API calls require a bearer token. |
 
@@ -355,6 +356,39 @@ For an unambiguous match to an estimated time, the relay appends a line to `mess
 | `sent_at`, `recorded_at` | RFC 3339 times for the message and for recording the correction |
 | `precision` | `minute` or `second`, for `sent_at` |
 | `source` | `kakao-export` |
+
+### Automatic text export
+
+This optional feature uses the English Mac app. It is **off by default** and has only synthetic test coverage. Update the driver and relay together. Try the first export yourself.
+
+1. Create a local folder with a distinctive name and mode `0700`, owned by your account and outside any synced folder. Use a path without symlinks. In Chatroom Settings, save a text export there once by hand. The save panel shows only the last folder name, so avoid names used elsewhere.
+2. Set `kakao.own_name` in the private configuration. Add `export_allowed: true` to each enabled chat that should export. Keep your other chat entries and permissions. The dashboard preserves this setting when you save a room.
+
+```yaml
+export:
+  enabled: true
+  folder: ~/PrivateRelayExports
+chats:
+  - name: "Garden Club"
+    enabled: true
+    export_allowed: true
+```
+
+After a successful import, the relay waits **seven days** before exporting that room again, even after a restart. When an export is due, a scheduled or manual collection reads and stores the room's messages first. The CSV contains the whole history. Only the default stored range is imported. File and photo permissions stay separate. A slash in a room title appears as `:` in the CSV file name.
+
+For the file just created, the driver verifies the English controls and completion text. The log records `english=driver-labels`. The offline command still requires `--english` in the absence of an undated deletion. Both paths refuse an unexpected undated record. The relay removes only its verified CSV after successful import and preserves earlier files.
+
+**If an export stops**, the relay still counts the messages it read. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. An uncertain press stops the rest of the cycle. Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
+
+While any marker exists, collection, queued sends and dashboard actions first check for an open settings window, sheet or menu without pressing anything. If the app is closed, normal startup can proceed. If a background app reports no windows, the relay can bring it forward and checks again before input.
+
+An open control or an incomplete check blocks input and identifies the rooms awaiting review. Close any open controls yourself. For an incomplete check, verify Accessibility access, bring the app to the front and reopen its main window if closed. Collection and queued sends resume automatically once the check passes. You can then retry the dashboard action. The marker can stay in place.
+
+**To allow another export of one room**
+
+1. Stop the relay before moving a marker. It creates the marker before asking the driver to export, so moving it during a call could allow a second attempt. Inspect the open windows and private folder. If the driver cancelled a folder mismatch, save once by hand in the configured folder. If another folder has the same name, the relay never searches elsewhere. A failed import leaves the CSV for inspection or offline import.
+2. Verify the outcome and close any remaining dialog yourself. Do not repeat an uncertain press. Move only the `state/exports/<slug>.pending` file shown by `akakao status` out of `~/.agent-kakao-relay/state/exports/`. Leave the `.completed` file in place. It records the last successful import. A failed import does not restart the seven-day interval.
+3. Restart the relay. See the [driver steps](docs/native-reader.md#text-export) for the exact checks.
 
 ## Files
 

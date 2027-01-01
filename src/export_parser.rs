@@ -48,6 +48,7 @@ fn open_input(path: &Path) -> io::Result<File> {
 pub enum EnglishEvidence {
     UnnamedDeletion,
     Confirmed,
+    DriverLabels,
 }
 
 pub struct Export {
@@ -59,6 +60,34 @@ pub fn read(path: &Path, zone: &TimeZone, english_confirmed: bool) -> Result<Exp
     let unreadable =
         "Cannot read the export. Use a readable regular file with no symlinks in its path.";
     let file = open_input(path).map_err(|_| unreadable)?;
+    let records = read_file(&file, zone)?;
+    let english = if records.iter().any(|r| r.sent_at.is_none()) {
+        EnglishEvidence::UnnamedDeletion
+    } else if english_confirmed {
+        EnglishEvidence::Confirmed
+    } else {
+        return Err("Cannot verify the export language. If the Mac app used English, pass --english on both the preview and apply.".into());
+    };
+    Ok(Export { records, english })
+}
+
+/// Driver exports have already been opened and checked against the receipt.
+/// Parse that handle so a path replacement cannot supply a different CSV.
+pub(crate) fn read_driver_export(
+    saved: &crate::native::Saved,
+    zone: &TimeZone,
+) -> Result<Export, String> {
+    let records = read_file(&saved.file, zone)?;
+    saved.verify()?;
+    Ok(Export {
+        records,
+        english: EnglishEvidence::DriverLabels,
+    })
+}
+
+// Both paths reject every undated record except the English deletion.
+fn read_file(file: &File, zone: &TimeZone) -> Result<Vec<ExportRecord>, String> {
+    let unreadable = "Cannot read the export. Check access to the saved file.";
     let too_large = "The export exceeds 64 MiB.";
     if file.metadata().map_err(|_| unreadable)?.len() > MAX_BYTES {
         return Err(too_large.into());
@@ -71,17 +100,7 @@ pub fn read(path: &Path, zone: &TimeZone, english_confirmed: bool) -> Result<Exp
     if bytes.len() as u64 > MAX_BYTES {
         return Err(too_large.into());
     }
-    let records = parse(&bytes, zone)?;
-    // Only the system can omit both date and user. The parser refuses
-    // every such row except the exact English deletion, even if confirmed.
-    let english = if records.iter().any(|r| r.sent_at.is_none()) {
-        EnglishEvidence::UnnamedDeletion
-    } else if english_confirmed {
-        EnglishEvidence::Confirmed
-    } else {
-        return Err("Cannot verify the export language. If the Mac app used English, pass --english on both the preview and apply.".into());
-    };
-    Ok(Export { records, english })
+    parse(&bytes, zone)
 }
 
 fn invalid(line: usize, reason: &str) -> String {

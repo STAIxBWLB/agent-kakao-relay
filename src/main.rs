@@ -561,6 +561,9 @@ fn print_status(json: bool) -> ExitCode {
         if let Some(reason) = files::photo_review(&state_dir) {
             output::warning(reason);
         }
+        for room in agent_kakao_relay::native::export_reviews(&state_dir) {
+            output::warning(&format!("Export review needed for {room}. Check the window and private folder before moving the marker aside."));
+        }
     }
     let heartbeat = config.sync_root().join(HEARTBEAT_PATH);
     let show = |data: Option<&serde_json::Value>| {

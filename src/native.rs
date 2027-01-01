@@ -19,6 +19,479 @@ use unicode_normalization::UnicodeNormalization;
 use crate::config::RoomKind;
 use crate::kakao::{RawMessage, ReadOutput, SELF_AUTHOR, UNKNOWN_AUTHOR};
 
+mod export {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File, Metadata};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
+
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::PathBuf;
+
+    const STATE_ERROR: &str =
+        "Cannot verify the export history. Check state/exports before retrying.";
+
+    /// The stable slug follows a room rename. Keeping the completion separate
+    /// means reviewing an interruption cannot reset the seven-day interval.
+    pub(crate) struct ExportState {
+        pending: PathBuf,
+        completed: PathBuf,
+    }
+
+    impl ExportState {
+        pub(crate) fn new(state_dir: &Path, slug: &str) -> Self {
+            let dir = state_dir.join("exports");
+            Self {
+                pending: dir.join(format!("{slug}.pending")),
+                completed: dir.join(format!("{slug}.completed")),
+            }
+        }
+
+        pub(crate) fn pending(&self) -> bool {
+            !matches!(self.pending.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        }
+
+        pub(crate) fn due(&self, now: jiff::Timestamp) -> Result<bool, String> {
+            if self.pending.parent().is_some_and(Path::is_symlink) {
+                return Err(STATE_ERROR.into());
+            }
+            if self.pending() {
+                return Ok(false);
+            }
+            let file = match crate::atomic_file::open_regular(&self.completed) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                Err(_) => return Err(STATE_ERROR.into()),
+            };
+            let mut stamp = String::new();
+            file.take(128)
+                .read_to_string(&mut stamp)
+                .map_err(|_| STATE_ERROR)?;
+            let last = stamp.parse::<jiff::Timestamp>().map_err(|_| STATE_ERROR)?;
+            Ok(now.duration_since(last) >= jiff::SignedDuration::from_hours(7 * 24))
+        }
+
+        fn begin(
+            &self,
+            write: impl FnOnce(&mut File) -> std::io::Result<()>,
+        ) -> Result<(), String> {
+            let parent = self.pending.parent().ok_or(STATE_ERROR)?;
+            if parent.is_symlink() {
+                return Err(STATE_ERROR.into());
+            }
+            crate::atomic_file::create_private_dir_all(parent).map_err(|_| STATE_ERROR)?;
+            // A failed write or sync must never publish an empty hold.
+            let mut marker = tempfile::NamedTempFile::new_in(parent).map_err(|_| STATE_ERROR)?;
+            write(marker.as_file_mut()).map_err(|_| STATE_ERROR)?;
+            marker.as_file().sync_all().map_err(|_| STATE_ERROR)?;
+            marker
+                .persist_noclobber(&self.pending)
+                .map_err(|_| STATE_ERROR)?;
+            Ok(())
+        }
+
+        pub(crate) fn completed(&self, now: jiff::Timestamp) -> Result<(), String> {
+            crate::atomic_file::write_atomic_private(&self.completed, now.to_string().as_bytes())
+                .map_err(|_| {
+                    "Export kept. Cannot record the completion time in state/exports.".into()
+                })
+        }
+    }
+
+    #[test]
+    fn export_marker_is_only_visible_after_a_complete_write_and_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ExportState::new(tmp.path(), "sample");
+        assert!(state
+            .begin(|file| {
+                file.write_all(b"partial")?;
+                assert!(!state.pending());
+                Err(std::io::Error::other("injected write failure"))
+            })
+            .is_err());
+        assert!(!state.pending());
+        state.begin(|file| file.write_all(b"Sample")).unwrap();
+        assert!(state.begin(|file| file.write_all(b"Other")).is_err());
+        assert_eq!(fs::read(&state.pending).unwrap(), b"Sample");
+        assert_eq!(fs::metadata(&state.pending).unwrap().mode() & 0o777, 0o600);
+    }
+
+    /// An unreadable marker still identifies a held slug, even with no
+    /// heartbeat or room registry. The filename carries the stable slug.
+    pub fn export_reviews(state_dir: &Path) -> Vec<String> {
+        let dir = state_dir.join("exports");
+        if dir.is_symlink() {
+            return vec![STATE_ERROR.into()];
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+            Err(_) => return vec![STATE_ERROR.into()],
+        };
+        let mut rooms = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                rooms.push(STATE_ERROR.into());
+                continue;
+            };
+            let path = entry.path();
+            let Some(slug) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| crate::rooms::valid_slug(s))
+            else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "pending") {
+                continue;
+            }
+            let mut title = String::new();
+            if crate::atomic_file::open_regular(&path)
+                .and_then(|file| file.take(4096).read_to_string(&mut title))
+                .is_err()
+                || title.is_empty()
+            {
+                title = slug.to_string();
+            }
+            rooms.push(format!("{title:?} (state/exports/{slug}.pending)"));
+        }
+        rooms.sort();
+        rooms
+    }
+
+    const OPEN: &str = "A settings window, sheet or menu is open. Close it in KakaoTalk. The relay will check again.";
+    const INCOMPLETE: &str = "The export window check was incomplete. Check Accessibility access, bring KakaoTalk to the front and reopen the main window if closed. The relay will check again.";
+    const UPDATE: &str = "[OUTDATED_DRIVER] Update the driver and relay together for text export.";
+
+    fn unknown_command(error: &str, command: &str) -> bool {
+        let expected = format!(
+            r#"{} {command}: unknown command "{command}""#,
+            crate::files::DRIVER_NAME
+        );
+        error
+            .strip_prefix(&expected)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("; expected "))
+    }
+
+    enum Screen {
+        Clear,
+        Background,
+    }
+
+    /// Only a positively identified open control calls for manual closure.
+    /// Timeouts, truncated walks and malformed replies are incomplete reads.
+    fn export_screen(driver: &Path) -> Result<Screen, &'static str> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Reply {
+            Clear(bool),
+            BackgroundEmpty(bool),
+        }
+        let raw = crate::files::run_driver(driver, &["export-check"], Duration::from_secs(10))
+            .map_err(|error| {
+                if unknown_command(&error, "export-check") {
+                    UPDATE
+                } else {
+                    INCOMPLETE
+                }
+            })?;
+        match serde_json::from_str(&raw) {
+            Ok(Reply::Clear(true)) => Ok(Screen::Clear),
+            Ok(Reply::Clear(false)) => Err(OPEN),
+            Ok(Reply::BackgroundEmpty(true)) => Ok(Screen::Background),
+            _ => Err(INCOMPLETE),
+        }
+    }
+
+    fn require_clear(driver: &Path) -> Result<(), &'static str> {
+        match export_screen(driver)? {
+            Screen::Clear => Ok(()),
+            Screen::Background => Err(INCOMPLETE),
+        }
+    }
+
+    pub(crate) fn check_export_ui(driver: &Path, state_dir: &Path) -> Result<(), String> {
+        check_export_ui_with(driver, state_dir, |background| {
+            !background
+                || crate::kakao::idle_ready(driver, || !crate::send_queue::dispatch_held(state_dir))
+        })
+    }
+
+    /// Only an explicitly empty background window list permits the existing
+    /// readiness probe to activate the app. Recheck before any input. During
+    /// idle recovery the probe keeps its stricter pending-send conditions.
+    pub(crate) fn check_export_ui_with(
+        driver: &Path,
+        state_dir: &Path,
+        probe: impl FnOnce(bool) -> bool,
+    ) -> Result<(), String> {
+        let rooms = export_reviews(state_dir);
+        if rooms.is_empty() {
+            return if probe(false) {
+                Ok(())
+            } else {
+                Err(INCOMPLETE.into())
+            };
+        }
+        if rooms.iter().any(|room| room == STATE_ERROR) {
+            return Err(STATE_ERROR.into());
+        }
+        let reason = |detail: &str| format!("Export review for {}. {detail}", rooms.join(", "));
+        let background = matches!(export_screen(driver).map_err(reason)?, Screen::Background);
+        let ready = probe(background);
+        if background {
+            require_clear(driver).map_err(reason)?;
+        }
+        if !ready {
+            return Err(reason(INCOMPLETE));
+        }
+        Ok(())
+    }
+
+    const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
+    const CHANGED: &str = "Export not removed. The new file is missing, changed or ambiguous. Check for another folder with the same name.";
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        file: String,
+        device: u64,
+        inode: u64,
+        size: u64,
+    }
+
+    pub(crate) struct Saved {
+        pub file: File,
+        directory: File,
+        name: OsString,
+        stamp: Metadata,
+    }
+
+    impl Saved {
+        pub(crate) fn verify(&self) -> Result<(), String> {
+            let current = open_export(&self.directory, &self.name)?
+                .metadata()
+                .map_err(|_| CHANGED)?;
+            let m = self.file.metadata().map_err(|_| CHANGED)?;
+            if m.dev() != current.dev()
+                || m.ino() != current.ino()
+                || m.nlink() != 1
+                || m.len() != self.stamp.len()
+                || (m.ctime(), m.ctime_nsec()) != (self.stamp.ctime(), self.stamp.ctime_nsec())
+                || m.modified().ok() != self.stamp.modified().ok()
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn remove(self, state: &ExportState) -> Result<(), String> {
+            self.verify()?;
+            unlinkat(&self.directory, &self.name, AtFlags::empty())
+                .map_err(|_| "Import completed. Export kept because removal failed.")?;
+            fs::remove_file(&state.pending).map_err(|_| {
+                "Import completed and export removed. Check the pending marker.".into()
+            })
+        }
+    }
+
+    fn open_export(directory: &File, name: &OsString) -> Result<File, String> {
+        Ok(File::from(
+            openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| CHANGED)?,
+        ))
+    }
+
+    fn contents(folder: &Path) -> Result<HashSet<OsString>, String> {
+        fs::read_dir(folder)
+            .map_err(|_| FOLDER)?
+            .map(|entry| entry.map(|e| e.file_name()).map_err(|_| FOLDER.into()))
+            .collect()
+    }
+
+    fn driver_error(error: String) -> String {
+        // Never forward untrusted driver text, which can include a title or path.
+        if error.contains("folder mismatch") {
+            "[REFUSED] Wrong export folder. Save there once by hand using the configured private folder.".into()
+        } else if error.contains("export missing") {
+            format!("[REFUSED] {CHANGED}")
+        } else if error.contains("[TIMEOUT]") {
+            "[TIMEOUT] Export outcome unknown. Any export was left in place.".into()
+        } else if error.contains("[NOT_FRONTMOST]") {
+            "[NOT_FRONTMOST] Export stopped. Any export was left in place.".into()
+        } else {
+            "[REFUSED] Export stopped. Check the settings window and any existing file. Nothing was removed.".into()
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum ExportError {
+        /// The UI could still be open. No more input in this cycle.
+        Window(String),
+        /// Local errors or a refusal known to leave the screen clear.
+        Local(String),
+    }
+
+    impl From<String> for ExportError {
+        fn from(reason: String) -> Self {
+            Self::Local(reason)
+        }
+    }
+
+    impl From<&str> for ExportError {
+        fn from(reason: &str) -> Self {
+            Self::Local(reason.into())
+        }
+    }
+
+    pub(crate) fn export_text(
+        driver: &Path,
+        title: &str,
+        folder: &Path,
+        state: &ExportState,
+    ) -> Result<Saved, ExportError> {
+        let path = folder.to_str().ok_or(FOLDER)?;
+        if !folder.is_absolute()
+            || folder.file_name().is_none()
+            || folder.ancestors().any(Path::is_symlink)
+            || folder
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(FOLDER.into());
+        }
+        let directory = File::from(
+            rustix::fs::open(
+                folder,
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| FOLDER)?,
+        );
+        let dir = directory.metadata().map_err(|_| FOLDER)?;
+        if dir.mode() & 0o7777 != 0o700 || dir.uid() != rustix::process::geteuid().as_raw() {
+            return Err(FOLDER.into());
+        }
+        let before = contents(folder)?;
+        state.begin(|marker| marker.write_all(title.as_bytes()))?;
+        let reply = match crate::files::run_driver(
+            driver,
+            &["export-text", title, "--folder", path],
+            Duration::from_secs(90),
+        ) {
+            Ok(reply) => reply,
+            // A driver that does not implement this command cannot have
+            // opened anything, and does not support export-check either.
+            Err(error) if unknown_command(&error, "export-text") => {
+                fs::remove_file(&state.pending).map_err(|_| STATE_ERROR)?;
+                return Err(UPDATE.into());
+            }
+            Err(error) => return Err(ExportError::Window(driver_error(error))),
+        };
+
+        // Serde also accepts arrays for structs. Only object receipts
+        // can release a pending export.
+        if !reply.starts_with('{') {
+            return Err(ExportError::Window(CHANGED.into()));
+        }
+        // An ordinary driver failure, including a timeout, says nothing
+        // about whether AXPress was delivered. Only this reply proves it.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Refusal {
+            pressed: bool,
+            error: String,
+        }
+        if let Ok(Refusal {
+            pressed: false,
+            error,
+        }) = serde_json::from_str(&reply)
+        {
+            if error.starts_with("[REFUSED] ") || error.starts_with("[NOT_FRONTMOST] ") {
+                fs::remove_file(&state.pending)
+                    .map_err(|_| ExportError::Window(STATE_ERROR.into()))?;
+                // A persistent refusal (for example an absent Menu button)
+                // must not starve every later room. A pre-existing dialog
+                // is still possible. Inspect once without activating.
+                return Err(match require_clear(driver) {
+                    Ok(()) if error.starts_with("[NOT_FRONTMOST] ") => {
+                        ExportError::Local("[NOT_FRONTMOST] Export skipped before the first press. Check that KakaoTalk is in front.".into())
+                    }
+                    Ok(()) => ExportError::Local(
+                        "[REFUSED] Export skipped before the first press. Check the selected room and English controls.".into(),
+                    ),
+                    Err(reason) => ExportError::Window(format!("[REFUSED] {reason}")),
+                });
+            }
+        }
+        verify_receipt(folder, directory, title, &reply, before).map_err(ExportError::Window)
+    }
+
+    fn verify_receipt(
+        folder: &Path,
+        directory: File,
+        title: &str,
+        reply: &str,
+        before: HashSet<OsString>,
+    ) -> Result<Saved, String> {
+        let receipt: Receipt = serde_json::from_str(reply).map_err(|_| CHANGED)?;
+        if receipt.file.contains('/') {
+            return Err(CHANGED.into());
+        }
+        let prefix = format!(
+            "KakaoTalk_Chat_{}_",
+            crate::rooms::nfc(title).replace('/', ":")
+        );
+        let expected = crate::rooms::nfc(&receipt.file);
+        let date = expected
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".csv"))
+            .ok_or(CHANGED)?;
+        if date.len() != 19 || jiff::civil::DateTime::strptime("%Y-%m-%d-%H-%M-%S", date).is_err() {
+            return Err(CHANGED.into());
+        }
+        let after = contents(folder).map_err(|_| CHANGED)?;
+        let mut new = after.difference(&before);
+        let name = new.next().ok_or(CHANGED)?;
+        if new.next().is_some() || name.to_str().map(crate::rooms::nfc).as_ref() != Some(&expected)
+        {
+            return Err(CHANGED.into());
+        }
+        // Use the original directory handle and the actual on-disk spelling.
+        let file = open_export(&directory, name)?;
+        let stamp = file.metadata().map_err(|_| CHANGED)?;
+        if !stamp.is_file()
+            || stamp.uid() != rustix::process::geteuid().as_raw()
+            || stamp.nlink() != 1
+            || stamp.len() == 0
+            || (stamp.dev(), stamp.ino(), stamp.len())
+                != (receipt.device, receipt.inode, receipt.size)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(Saved {
+            file,
+            directory,
+            name: name.clone(),
+            stamp,
+        })
+    }
+}
+
+pub use export::export_reviews;
+pub(crate) use export::{
+    check_export_ui, check_export_ui_with, export_text, ExportError, ExportState, Saved,
+};
+
 // ---------------------------------------------------------------------------
 // Dump shapes
 

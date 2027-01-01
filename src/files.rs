@@ -2446,13 +2446,14 @@ static ROOM_WINDOWS: Mutex<BTreeMap<(PathBuf, String), u64>> = Mutex::new(BTreeM
 
 /// The subcommands that act on the window `open` left for a room. `send` opens
 /// the room itself and takes no window.
-const WINDOW_COMMANDS: [&str; 7] = [
+const WINDOW_COMMANDS: [&str; 8] = [
     "read",
     "rows",
     "scroll-bottom",
     "press-save",
     "download-photo",
     "expand",
+    "export-text",
     "close",
 ];
 
