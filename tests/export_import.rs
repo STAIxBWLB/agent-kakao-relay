@@ -1620,6 +1620,103 @@ mod attachments {
     }
 
     #[test]
+    fn estimated_photo_ambiguity_uses_sender_capture_time_and_attachment_kind() {
+        for (read, sender, photo, ambiguous) in [
+            ("00:02:00", OTHER, true, true),
+            ("00:01:15", OTHER, true, true),
+            ("00:00:59", OTHER, true, false),
+            ("00:02:00", OTHER, false, false),
+            ("00:02:00", "other-z", true, false),
+            // Any same-sender row in the send minute still wins.
+            ("00:01:00", OTHER, false, true),
+        ] {
+            let rig = room();
+            let path = rig.seed_in(ROOM, SLUG, "sample", true, 1);
+            let mut envelope: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let at = format!("2026-09-11T{read}+09:00");
+            let msg = &mut envelope["message"];
+            msg["sender"] = sender.into();
+            msg["sent_at"] = at.clone().into();
+            msg["captured_at"] = at.into();
+            if photo {
+                msg["attachments"] = json!([{"type":"photo","name":null,"path":null}]);
+            }
+            fs::write(path, envelope.to_string()).unwrap();
+            let mut rows = [
+                placeholder(Kind::PhotoPlaceholder, "Photo", 1),
+                placeholder(Kind::GroupedPhotos(3), "3 photos", 1),
+            ];
+            for row in &mut rows {
+                row.sent_at = Some("2026-09-11T00:01:15+09:00".parse().unwrap());
+            }
+            let dry = rig.preview(&rows);
+            assert_eq!(
+                (dry.attachments.ambiguous, dry.attachments.photos),
+                if ambiguous { (2, 0) } else { (0, 4) },
+                "{read} {sender} {photo}"
+            );
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(ledger(&rig).exists(), !ambiguous);
+        }
+    }
+
+    fn shows_apply_hint(preview: &Report) -> bool {
+        let mut output = staix_cli_output::Report::default();
+        agent_kakao_relay::cli_views::import_export(
+            &mut output,
+            preview,
+            agent_kakao_relay::export_parser::EnglishEvidence::Confirmed,
+            false,
+        );
+        output
+            .render(false)
+            .unwrap()
+            .join("\n")
+            .contains(&format!("--apply --plan {}", preview.plan_id))
+    }
+
+    #[test]
+    fn resume_hint_survives_a_link_append_without_the_list_write() {
+        let rig = room();
+        let name = "resume-z.pdf";
+        native_file(&rig, name, "12:01 AM", 1);
+        let rows = [file(name, 1)];
+        let manifest = saved(&rig, name, "00:01");
+        let dry = rig.preview(&rows);
+        assert_eq!(dry.attachments.links, 1);
+        assert!(shows_apply_hint(&dry));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        let linked = fs::read(&manifest).unwrap();
+        let list = fs::read(ledger(&rig)).unwrap();
+        // Recreate the exact state after the append and before list publication.
+        fs::remove_file(ledger(&rig)).unwrap();
+        let retry = rig.preview(&rows);
+        let a = &retry.attachments;
+        assert_eq!(
+            (retry.missing, retry.times, a.files, a.photos, a.links),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(shows_apply_hint(&retry));
+        assert!(!ledger(&rig).exists());
+        rig.apply(&rows, &retry.plan_id).unwrap();
+        assert_eq!(fs::read(ledger(&rig)).unwrap(), list);
+        assert_eq!(fs::read(manifest).unwrap(), linked);
+        assert!(!shows_apply_hint(&rig.preview(&rows)));
+    }
+
+    #[test]
+    fn an_unchanged_pending_list_needs_no_apply_hint() {
+        let rig = room();
+        let rows = [file("pending-z.pdf", 1)];
+        let dry = rig.preview(&rows);
+        assert!(shows_apply_hint(&dry));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        let same = rig.preview(&rows);
+        assert_eq!(same.attachments.files, 1);
+        assert!(!shows_apply_hint(&same));
+    }
+
+    #[test]
     fn estimated_file_is_ambiguous_only_if_the_read_could_have_seen_it() {
         for (captured, ambiguous) in [
             ("2026-09-11T00:02:00+09:00", 1),

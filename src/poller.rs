@@ -1465,9 +1465,13 @@ fn poll_once_with_guard(
                         Err(reason) => Err(reason),
                     };
                     match outcome {
-                        Ok(Some(note)) => state::log_line(state_dir, &note),
+                        Ok(Some(note)) => {
+                            state::log_line(state_dir, &format!("files {}: {note}", chat.name));
+                        }
                         Err(reason) => {
-                            state::log_line(state_dir, &reason);
+                            let message = format!("files {}: {reason}", chat.name);
+                            state::log_line(state_dir, &message);
+                            runtime.push_error(message);
                             complete_pass = false;
                         }
                         Ok(None) => {}
@@ -10493,6 +10497,60 @@ esac
             Some(Box::new(ui)),
         );
         report.rooms.remove(0)
+    }
+
+    #[test]
+    fn attachment_list_outcomes_identify_the_room_and_surface_only_errors_in_status() {
+        for (case, detail) in [
+            ("prepare", "Cannot read attachment history"),
+            ("finish", "Attachment history changed"),
+            (
+                "success",
+                "attachments linked=0 unlinked=0 expired=0 unavailable=1",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, downloads) = dialog_rig(dir, &["Quiet"]);
+            let list = pending_export_attachment(&config, "Quiet", false);
+            let mut ui = clock_ui(downloads, 0);
+            if case == "prepare" {
+                std::fs::write(&list, "private-message-z").unwrap();
+            } else if case == "finish" {
+                ui.on_scroll =
+                    Box::new(move || std::fs::write(&list, "private-message-z").unwrap());
+            }
+            let mut runtime = RuntimeInfo::default();
+            let report = poll_once_with_guard(
+                &config,
+                &config.managed_chats(),
+                &client,
+                dir,
+                &mut runtime,
+                Duration::ZERO,
+                &NO_FOCUS_WAIT,
+                |_| Ok(false),
+                false,
+                &mut |_| {},
+                Some(Box::new(ui)),
+            );
+            assert!(report.rooms[0].read > 0);
+            let expected = format!("files Quiet: {detail}");
+            assert_eq!(log_count(dir, &expected), 1, "{case}");
+            let status = heartbeat(&config, dir, &runtime);
+            let error = status["last_error"].as_str().unwrap_or_default();
+            assert_eq!(error.contains(&expected), case != "success", "{case}");
+            assert_eq!(
+                state::LastRead::load(dir)
+                    .date_of("quiet", "Quiet")
+                    .is_some(),
+                case == "success"
+            );
+            for private in ["private-message-z", "sample-z.pdf"] {
+                assert_eq!(log_count(dir, private), 0);
+                assert!(!error.contains(private));
+            }
+        }
     }
 
     #[test]

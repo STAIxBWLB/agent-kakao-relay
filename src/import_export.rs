@@ -72,6 +72,12 @@ pub struct Report {
     pub attachments: outstanding::Counts,
 }
 
+impl Report {
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        self.missing > 0 || self.times > 0 || self.attachments.pending_writes
+    }
+}
+
 const TIME_SCHEMA: &str = "kakao-time/v1";
 const INVALID_TIMES: &str = "Invalid time history. Restore a complete times.jsonl before retrying.";
 
