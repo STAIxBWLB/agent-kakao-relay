@@ -1,5 +1,6 @@
 //! Decide what to file in transcript order.
 use super::{occurrence_counts, read_window, DedupeStore, RawMessage};
+use crate::import_export::Times;
 use crate::kakao;
 use crate::state::time_order;
 use jiff::ZonedDateTime;
@@ -13,6 +14,7 @@ pub(crate) struct FilingRow {
     pub(crate) previous: Option<PreviousPipe>,
     pub(crate) first_occurrence: bool,
     preview: bool,
+    clockless_day: Option<String>,
     legacy: String,
     // A dated occurrence of this same message can disambiguate a legacy hit.
     legacy_hit: bool,
@@ -72,6 +74,8 @@ struct Capture {
 #[derive(serde::Deserialize)]
 struct CapturedMessage {
     id: String,
+    #[serde(default)]
+    room_slug: String,
     sent_at: String,
     #[serde(default)]
     sent_at_estimated: Option<bool>,
@@ -80,8 +84,8 @@ struct CapturedMessage {
 }
 
 pub(super) struct Published {
-    id: String,
-    sent_at: String,
+    pub(super) id: String,
+    pub(super) sent_at: String,
 }
 
 fn capture(path: &Path) -> io::Result<CapturedMessage> {
@@ -98,6 +102,94 @@ fn capture(path: &Path) -> io::Result<CapturedMessage> {
     Ok(saved.message)
 }
 
+/// A separator tells us where to look, but cannot supply an identity.
+/// Each known ID can stand in for just one row in this read. The caller
+/// must not restore the row's undated key or advance the mark for it.
+pub(super) fn published_without_clock(
+    root: &Path,
+    slug: &str,
+    plan: &[FilingRow],
+    store: &DedupeStore,
+    zone: &jiff::tz::TimeZone,
+    times: &io::Result<Times>,
+) -> io::Result<HashMap<usize, Published>> {
+    let mut wanted: HashMap<(&str, String), Vec<usize>> = HashMap::new();
+    for (i, row) in plan.iter().enumerate() {
+        if let Some(day) = row
+            .clockless_day
+            .as_deref()
+            .filter(|_| row.unseen_estimate(store))
+        {
+            let sender = kakao::normalize_hash_input(&row.envelope.message.sender);
+            wanted.entry((day, sender)).or_default().push(i);
+        }
+    }
+    let mut found = HashMap::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+
+    // Folders follow the original sent_at. A corrected estimate can be
+    // anywhere in the room, so look up only corrections for these days.
+    let days: HashSet<_> = wanted.keys().map(|(day, _)| *day).collect();
+    let times = times
+        .as_ref()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let corrected: HashMap<_, _> = times
+        .by_id
+        .iter()
+        .filter_map(|(id, time)| {
+            let sent = crate::state::fmt_time(&time.to_zoned_datetime(zone.clone()));
+            days.contains(&sent[..10]).then_some((id.as_str(), sent))
+        })
+        .collect();
+    let mut candidates = Vec::new();
+    visit_captures(root, slug, corrected.keys().copied(), &days, |saved| {
+        if saved.room_slug != slug || saved.id.is_empty() {
+            return false;
+        }
+        let sent_at = match saved.sent_at_estimated {
+            Some(false) => &saved.sent_at,
+            Some(true) => match corrected.get(saved.id.as_str()) {
+                Some(time) => time,
+                None => return false,
+            },
+            None => return false,
+        };
+        let key = (&sent_at[..10], kakao::normalize_hash_input(&saved.sender));
+        if let Some(rows) = wanted.get(&key) {
+            let matches: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let row = &plan[i];
+                    matches_text(&row.envelope.message.text, row.preview, &saved.text)
+                })
+                .collect();
+            if !matches.is_empty()
+                && !plan
+                    .iter()
+                    .any(|row| row.claims_timed_copy(&saved, sent_at))
+            {
+                candidates.push((sent_at.clone(), saved.id, matches));
+            }
+        }
+        false
+    })?;
+    // Directory iteration has no stable order. Pair repeated occurrences
+    // in time order, even if the same envelope appears twice on disk.
+    candidates.sort_unstable();
+    let mut used = HashSet::new();
+    for (sent_at, id, matches) in candidates {
+        if used.insert(id.clone()) {
+            if let Some(i) = matches.into_iter().find(|i| !found.contains_key(i)) {
+                found.insert(i, Published { id, sent_at });
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// An estimate's date (and sometimes its clock time) may change on a
 /// subsequent read. Search the room once, only for estimates missing from
 /// the ring, and decode only files whose short hash could match this read.
@@ -106,18 +198,15 @@ pub(super) fn published_estimates(
     slug: &str,
     plan: &[FilingRow],
     store: &DedupeStore,
+    matched: &HashMap<usize, Published>,
 ) -> io::Result<HashMap<String, Published>> {
     let mut found = HashMap::new();
     // Index both spellings, but count each requested message only once.
     let mut wanted: HashMap<&str, Vec<&FilingRow>> = HashMap::new();
     let mut requested = 0;
-    for row in plan {
+    for (i, row) in plan.iter().enumerate() {
         let msg = &row.envelope.message;
-        if msg.sent_at_estimated
-            && row.in_window
-            && !row.anchored
-            && !store.seen(&msg.chat, &row.legacy)
-        {
+        if !matched.contains_key(&i) && row.unseen_estimate(store) {
             requested += 1;
             wanted.entry(&msg.id).or_default().push(row);
             if let Some(old) = &row.previous {
@@ -126,7 +215,7 @@ pub(super) fn published_estimates(
         }
     }
     if !wanted.is_empty() {
-        visit_captures(root, slug, wanted.keys().copied(), |msg| {
+        visit_captures(root, slug, wanted.keys().copied(), &HashSet::new(), |msg| {
             if let Some(rows) = wanted.get(msg.id.as_str()) {
                 for row in rows {
                     let id = &row.envelope.message.id;
@@ -152,6 +241,19 @@ pub(super) fn published_estimates(
     Ok(found)
 }
 
+pub(super) fn time_records(root: &Path, slug: &str) -> io::Result<Times> {
+    let room = root.join("messages").join(slug);
+    if root.join("messages").is_symlink() || room.is_symlink() {
+        return Err(io::Error::other("unexpected link to message history"));
+    }
+    match Times::read(&room) {
+        // As in at_path, a non-directory parent cannot contain a time
+        // record. Let the writer diagnose the blocked destination.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(Times::default()),
+        result => result,
+    }
+}
+
 /// Time records and their original envelopes are the durable evidence.
 /// A lost ring save can be replayed without another import. A supplement
 /// is issued only for a unique occurrence, so it can never cover #2.
@@ -159,18 +261,10 @@ pub(super) fn published_times(
     root: &Path,
     slug: &str,
     plan: &[FilingRow],
+    times: io::Result<Times>,
 ) -> io::Result<HashMap<String, Published>> {
     let mut found = HashMap::new();
-    let room = root.join("messages").join(slug);
-    if root.join("messages").is_symlink() || room.is_symlink() {
-        return Err(io::Error::other("unexpected link to message history"));
-    }
-    let times = match crate::import_export::Times::read(&room) {
-        // As in at_path, a non-directory parent cannot contain a time
-        // record. Let the writer diagnose the blocked destination.
-        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(found),
-        result => result?,
-    };
+    let times = times?;
     if times.by_id.is_empty() {
         return Ok(found);
     }
@@ -205,7 +299,8 @@ pub(super) fn published_times(
         .collect();
     if !wanted.is_empty() {
         let mut claimed = HashSet::new();
-        visit_captures(root, slug, wanted.keys().copied(), |saved| {
+        let ids = wanted.keys().copied();
+        visit_captures(root, slug, ids, &HashSet::new(), |saved| {
             if saved.sent_at_estimated == Some(false) {
                 return false;
             }
@@ -245,6 +340,7 @@ fn visit_captures<'a>(
     root: &Path,
     slug: &str,
     ids: impl Iterator<Item = &'a str>,
+    whole_days: &HashSet<&str>,
     mut done: impl FnMut(CapturedMessage) -> bool,
 ) -> io::Result<()> {
     let prefixes: HashSet<_> = ids.map(kakao::id_prefix).collect();
@@ -262,20 +358,24 @@ fn visit_captures<'a>(
         if kind.is_symlink() {
             return Err(io::Error::other("unexpected link in message history"));
         }
-        if !kind.is_dir() {
+        let whole_day = day
+            .file_name()
+            .to_str()
+            .is_some_and(|name| whole_days.contains(name));
+        if !kind.is_dir() || (!whole_day && prefixes.is_empty()) {
             continue;
         }
         for file in fs::read_dir(day.path())? {
             let file = file?;
             let name = file.file_name();
-            let Some((_, short)) = name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".json"))
-                .and_then(|s| s.rsplit_once('-'))
-            else {
+            let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
                 continue;
             };
-            if !prefixes.contains(short) {
+            if !whole_day
+                && !stem
+                    .rsplit_once('-')
+                    .is_some_and(|(_, short)| prefixes.contains(short))
+            {
                 continue;
             }
             if done(capture(&file.path())?) {
@@ -287,6 +387,41 @@ fn visit_captures<'a>(
 }
 
 impl FilingRow {
+    // A dated row in this read has first claim, including a row that the
+    // ring already anchored. A correction keeps the original estimate's ID.
+    fn claims_timed_copy(&self, saved: &CapturedMessage, sent_at: &str) -> bool {
+        let msg = &self.envelope.message;
+        if msg.sent_at_estimated {
+            return false;
+        }
+        if msg.id == saved.id
+            || self.previous.as_ref().is_some_and(|old| {
+                old.dated == saved.id && old.matches_stored(&saved.id, &saved.sender, &saved.text)
+            })
+        {
+            return true;
+        }
+        saved.sent_at_estimated == Some(true)
+            && self.first_occurrence
+            && msg.sent_at[..16] == sent_at[..16]
+            && msg.sent_at[19..] == sent_at[19..]
+            && kakao::normalize_hash_input(&msg.sender)
+                == kakao::normalize_hash_input(&saved.sender)
+            && matches_text(
+                &kakao::normalize_hash_input(&msg.text),
+                self.preview,
+                &kakao::normalize_hash_input(&saved.text),
+            )
+    }
+
+    fn unseen_estimate(&self, store: &DedupeStore) -> bool {
+        let msg = &self.envelope.message;
+        msg.sent_at_estimated
+            && self.in_window
+            && !self.anchored
+            && !store.seen(&msg.chat, &self.legacy)
+    }
+
     pub(super) fn published_at(
         &mut self,
         root: &Path,
@@ -492,6 +627,14 @@ pub(crate) fn filing_plan(
             envelope,
             first_occurrence: *n == 1,
             preview: raw.long_preview_row.is_some(),
+            clockless_day: if raw.separator_date
+                && !raw.body.is_empty()
+                && kakao::parse_time_raw(&raw.time_raw).is_none()
+            {
+                raw.date.clone()
+            } else {
+                None
+            },
             previous,
             key,
             legacy_hit: !known_twin_before && store.seen(room, &legacy),

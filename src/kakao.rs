@@ -621,6 +621,12 @@ pub struct RawMessage {
     pub link_count: u32,
     #[serde(default)]
     pub date: Option<String>,
+    /// The current date is backed by a dated separator in this read.
+    #[serde(skip)]
+    pub separator_date: bool,
+    /// Structural diagnostics for rows without a usable clock of their own.
+    #[serde(skip)]
+    pub missing_time_labels: Vec<crate::native::LabelShape>,
     /// The filenames the native reader saw on a file row, in row order: the
     /// n-th names the n-th `file` attachment.
     #[serde(default)]
