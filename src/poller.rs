@@ -4529,7 +4529,7 @@ if mode in ("before", "attempted", "malformed"):
         refusal["extra"] = True
     print(json.dumps(refusal))
     sys.exit(0)
-if mode in ("[TIMEOUT]", "[NOT_FRONTMOST]", "folder mismatch", "export missing"):
+if mode in ("[TIMEOUT]", "[NOT_FRONTMOST]"):
     print(json.dumps({"error": mode + " hidden-value-z"}))
     sys.exit(1)
 path = Path(folder) / ("KakaoTalk_Chat_" + title.replace("/", ":") + "_2026-09-10-20-00-01.csv")
@@ -5220,8 +5220,32 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             ),
             ("[TIMEOUT]", "[TIMEOUT]"),
             ("[NOT_FRONTMOST]", "[NOT_FRONTMOST]"),
-            ("folder mismatch", "once by hand"),
-            ("export missing", "same name"),
+            (
+                "fail:[REFUSED] export-step:folder-open",
+                "[REFUSED] Export stopped while opening the folder list",
+            ),
+            (
+                "fail:[TIMEOUT] export-step:folder-choose",
+                "[TIMEOUT] Export stopped while choosing the export folder",
+            ),
+            (
+                "fail:[NOT_FRONTMOST] export-step:folder-close",
+                "[NOT_FRONTMOST] Export stopped while closing the folder list",
+            ),
+            ("fail:[REFUSED] export-folder:unavailable", "Save once by hand"),
+            ("fail:[REFUSED] export-folder:repeated", "distinctive name"),
+            (
+                "fail:[REFUSED] export-folder:repeated hidden-value-z",
+                "Export stopped. Check the settings window",
+            ),
+            (
+                "fail:[REFUSED] folder mismatch. Save once by hand in the configured private export folder.",
+                "Save once by hand",
+            ),
+            (
+                "fail:[REFUSED] export missing. Check for another folder with the same name. Nothing was deleted.",
+                "same name",
+            ),
             ("invalid", "Export kept"),
             ("unknown-undated", "Export kept"),
             ("multiple", "ambiguous"),

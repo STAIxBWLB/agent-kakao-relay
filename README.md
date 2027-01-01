@@ -359,9 +359,9 @@ For an unambiguous match to an estimated time, the relay appends a line to `mess
 
 ### Automatic text export
 
-This optional feature uses the English Mac app. It is **off by default** and has only synthetic test coverage. Update the driver and relay together. Try the first export yourself.
+This optional feature uses the English Mac app. It is **off by default**. The revised driver has synthetic coverage. A real export and import still need verification. Update the driver and relay together. Try the first export yourself.
 
-1. Create a local folder with a distinctive name and mode `0700`, owned by your account and outside any synced folder. Use a path without symlinks. In Chatroom Settings, save a text export there once by hand. The save panel shows only the last folder name, so avoid names used elsewhere.
+1. Create a local folder with a distinctive name and mode `0700`, owned by your account and outside any synced folder. Use a path without symlinks. In Chatroom Settings, save a text export there once by hand to add the folder to the panel's recent places. This worked in testing, but the entry may disappear. The panel can still open at a different folder.
 2. Set `kakao.own_name` in the private configuration. Add `export_allowed: true` to each enabled chat that should export. Keep your other chat entries and permissions. The dashboard preserves this setting when you save a room.
 
 ```yaml
@@ -373,6 +373,10 @@ chats:
     enabled: true
     export_allowed: true
 ```
+
+The driver uses the folder already shown if its name matches. Otherwise it opens the folder list once and selects a single available entry with the exact name. It never types a path or changes the app's download preference.
+
+**Use a distinctive folder name.** The panel shows only the last part of the path. If another folder has the same name, the app can save the entire chat there. When no new file appears in the configured folder, the driver stops without pressing OK or closing the window. The export remains in the other folder. The relay never searches for it elsewhere.
 
 After a successful import, the relay waits **seven days** before exporting that room again, even after a restart. When an export is due, a scheduled or manual collection reads and stores the room's messages first. The CSV contains the whole history. Only the default stored range is imported. File and photo permissions stay separate. A slash in a room title appears as `:` in the CSV file name.
 
@@ -392,7 +396,7 @@ If status cannot check `state/exports`, input stays blocked. Check that the dire
 
 **To allow another export of one room**
 
-1. Stop the relay before moving a marker. It creates the marker before asking the driver to export, so moving it during a call could allow a second attempt. Inspect the open windows and private folder. If the driver cancelled a folder mismatch, save once by hand in the configured folder. If another folder has the same name, the relay never searches elsewhere. A failed import leaves the CSV for inspection or offline import.
+1. Stop the relay before moving a marker. It creates the marker before asking the driver to export, so moving it during a call could allow a second attempt. Inspect the open windows and private folder. If the folder was unavailable, save once by hand in the configured folder to refresh the list. If its name appeared more than once, use a folder with a distinctive name and update `export.folder`. If the file check failed, check for a private export in another folder with the same name. A failed import leaves the CSV for inspection or offline import.
 2. Verify the outcome and close any remaining dialog yourself. Do not repeat an uncertain press. Move only the `state/exports/<slug>.pending` file shown by `akakao status` out of `~/.agent-kakao-relay/state/exports/`. Leave the `.completed` file in place. It records the last successful import. A failed import does not restart the seven-day interval.
 3. Restart the relay. See the [driver steps](docs/native-reader.md#text-export) for the exact checks.
 
