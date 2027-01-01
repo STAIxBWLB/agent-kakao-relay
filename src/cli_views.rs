@@ -1088,13 +1088,7 @@ pub fn import_export(
             .section("Missing messages by month", None)
             .kv(&months, 2, &KvOptions::default());
     }
-    if !apply
-        && (counts.missing > 0
-            || counts.times > 0
-            || counts.attachments.files > 0
-            || counts.attachments.photos > 0
-            || counts.attachments.links > 0)
-    {
+    if !apply && counts.has_pending_writes() {
         report.note(
             &format!(
                 "After review, repeat with --apply --plan {}",

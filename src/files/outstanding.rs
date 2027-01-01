@@ -26,6 +26,7 @@ pub struct Counts {
     pub unlinked: usize,
     pub expired: usize,
     pub unavailable: usize,
+    pub(crate) pending_writes: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -316,9 +317,13 @@ impl Plan {
         Ok(bytes)
     }
 
+    fn has_pending_writes(&self, next: &[u8]) -> bool {
+        !self.links.is_empty() || self.before != next
+    }
+
     pub(crate) fn apply(self, root: &Path, slug: &str) -> Result<(), String> {
         let next = self.bytes()?;
-        if self.links.is_empty() && self.before == next {
+        if !self.has_pending_writes(&next) {
             return Ok(());
         }
         // Lock order is collection then manifest. Verify the same prefix
@@ -404,9 +409,16 @@ pub(crate) fn plan(
     }
     let mut stored = HashMap::<_, HashSet<&str>>::new();
     let mut estimates = HashMap::<_, Timestamp>::new();
+    let mut estimated_photos = HashMap::<&str, Timestamp>::new();
     for (i, old) in history.iter().chain(other).enumerate() {
         let key = (old.sender.as_str(), minute(old.sent_at));
         minutes.insert(key);
+        if old.sent_at_estimated && old.attachments.iter().any(|a| a["type"] == "photo") {
+            estimated_photos
+                .entry(key.0)
+                .and_modify(|latest| *latest = (*latest).max(old.captured_at))
+                .or_insert(old.captured_at);
+        }
         for name in names(old) {
             let name: String = name.nfc().collect();
             if old.sent_at_estimated {
@@ -455,7 +467,11 @@ pub(crate) fn plan(
             }
             Some(name)
         } else {
-            if minutes.contains(&key) {
+            if minutes.contains(&key)
+                || estimated_photos
+                    .get(key.0)
+                    .is_some_and(|&latest| latest >= sent)
+            {
                 counts.ambiguous += 1;
                 continue;
             }
@@ -491,8 +507,12 @@ pub(crate) fn plan(
             Status::Linked | Status::Unlinked => {}
         }
     }
+    // After a crash the link may already be durable while the room list
+    // still needs publication. Use the same comparison as apply.
+    let next = plan.bytes()?;
+    counts.pending_writes = plan.has_pending_writes(&next);
     let mut digest = Sha256::new();
-    for bytes in [&plan.before, &plan.manifest, &plan.bytes()?] {
+    for bytes in [&plan.before, &plan.manifest, &next] {
         digest.update(Sha256::digest(bytes));
     }
     Ok((plan, digest.finalize().to_vec()))
