@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add optional text export through Chatroom Settings in the English Mac app. Enable it globally and by room slug after saving once by hand in a private folder. The relay imports the verified CSV, keeps it on failure and stops after an uncertain press. Update the relay and driver together. Only synthetic tests have run.
+- Collection errors for the attachment list now explain when the relay retries. The offline import command retains its preview instructions.
+
 - Preview outstanding files and photos per room with `import-export`. Apply records one request per message and can append a link for a uniquely matched saved file. The existing collection pass reports expired and unavailable attachments under the same permission settings. Manifest readers count a capture and its later link once.
 
 - Add `akakao import-export --room <slug> --file <path>` to preview missing text messages and time corrections from an English Mac CSV. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The preview counts gaps by month and flags conflicts and matches in earlier room folders. Use `--english` on both runs when no undated deletion confirms the language. The command checks the entire file before writing and requires `--apply --plan <id>` to save changes.

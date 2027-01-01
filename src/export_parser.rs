@@ -59,6 +59,17 @@ pub fn read(path: &Path, zone: &TimeZone, english_confirmed: bool) -> Result<Exp
     let unreadable =
         "Cannot read the export. Use a readable regular file with no symlinks in its path.";
     let file = open_input(path).map_err(|_| unreadable)?;
+    read_file(&file, zone, english_confirmed)
+}
+
+/// Driver exports have already been opened and checked against the receipt.
+/// Parse that handle so a path replacement cannot supply a different CSV.
+pub(crate) fn read_file(
+    file: &File,
+    zone: &TimeZone,
+    english_confirmed: bool,
+) -> Result<Export, String> {
+    let unreadable = "Cannot read the export. Check access to the saved file.";
     let too_large = "The export exceeds 64 MiB.";
     if file.metadata().map_err(|_| unreadable)?.len() > MAX_BYTES {
         return Err(too_large.into());

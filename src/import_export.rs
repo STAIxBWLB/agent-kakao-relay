@@ -268,16 +268,8 @@ fn run(
     since: Option<Date>,
     reviewed: Option<&str>,
 ) -> Result<Report, String> {
-    let own = config
-        .kakao
-        .own_name
-        .as_deref()
-        .map(normalize_hash_input)
-        .filter(|n| !n.is_empty())
-        .ok_or("Set kakao.own_name in the private configuration before importing.")?;
-    let root = config.sync_root();
-    let _store = repair::lock_store(&root)
-        .map_err(|_| "Cannot lock the store. Check access and wait for other repairs to finish.")?;
+    let own = own_name(config)?;
+    let _store = lock_store(config)?;
     // A dry run must not create a profile or a lock file. An apply always
     // takes the collector's stable lock, even on a fresh profile.
     let _collector = if reviewed.is_some() {
@@ -292,19 +284,115 @@ fn run(
             Err(_) => return Err("Cannot open the collection lock. Check state access.".into()),
         }
     };
+    let name = checked_room(config, state_dir, slug)?;
+    run_locked(
+        config,
+        state_dir,
+        (&name, slug, &own),
+        records,
+        since,
+        reviewed,
+    )
+}
+
+fn own_name(config: &Config) -> Result<String, String> {
+    config
+        .kakao
+        .own_name
+        .as_deref()
+        .map(normalize_hash_input)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "Set kakao.own_name in the private configuration before importing.".into())
+}
+
+fn lock_store(config: &Config) -> Result<std::fs::File, String> {
+    repair::lock_store(&config.sync_root()).map_err(|_| {
+        "Cannot lock the store. Check access and wait for other repairs to finish.".into()
+    })
+}
+
+fn checked_room(config: &Config, state_dir: &Path, slug: &str) -> Result<String, String> {
     if crate::room_rename::pending(state_dir) {
         return Err(crate::room_rename::BLOCK.into());
     }
-    let name = room_name(&root, slug)?;
+    room_name(&config.sync_root(), slug)
+}
+
+/// Called only inside a collection pass, which already holds collection.lock.
+/// Recheck the registry after UI input. Never route by the exported filename.
+pub(crate) fn collect_export(
+    config: &Config,
+    state_dir: &Path,
+    client: &kakao::KakaoClient,
+    title: &str,
+    slug: &str,
+) -> Result<(Report, crate::export_parser::EnglishEvidence), String> {
+    let own = own_name(config)?;
+    let check_title = || {
+        let registered = checked_room(config, state_dir, slug)?;
+        if rooms::nfc(&registered) != rooms::nfc(title) {
+            return Err("Export room changed. Check the registry before continuing.".to_string());
+        }
+        Ok(registered)
+    };
+    check_title()?;
+    let folder = config
+        .export
+        .folder
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Set export.folder to the private export directory.")?;
+    let saved = crate::native::export_text(
+        client.driver(),
+        title,
+        &crate::config::expand_tilde(folder),
+        state_dir,
+    )?;
+    let import = || {
+        let input = crate::export_parser::read_file(
+            &saved.file,
+            &config.time_zone(),
+            config.export.english,
+        )?;
+        saved.verify()?;
+        let _store = lock_store(config)?;
+        let name = check_title()?;
+        let run = |id: Option<&str>| {
+            run_locked(
+                config,
+                state_dir,
+                (&name, slug, &own),
+                &input.records,
+                None,
+                id,
+            )
+        };
+        let preview = run(None)?;
+        run(Some(&preview.plan_id)).map(|report| (report, input.english))
+    };
+    let report = import().map_err(|reason| format!("Export kept. Import failed. {reason}"))?;
+    saved.remove(state_dir)?;
+    Ok(report)
+}
+
+fn run_locked(
+    config: &Config,
+    state_dir: &Path,
+    (name, slug, own): (&str, &str, &str),
+    records: &[ExportRecord],
+    since: Option<Date>,
+    reviewed: Option<&str>,
+) -> Result<Report, String> {
+    let root = config.sync_root();
     let room = root.join("messages").join(slug);
     if root.join("messages").is_symlink() || room.is_symlink() {
         return Err("Linked message history. Check the store before retrying.".into());
     }
-    let mut store = poller::DedupeStore::for_import(state_dir, &name)?;
+    let mut store = poller::DedupeStore::for_import(state_dir, name)?;
     let mut history = recover::history(&room)?;
     let mut other = Vec::new();
     let mut evidence = Vec::new();
-    include_other_folders(&root, slug, &name, &mut other, &mut evidence)?;
+    include_other_folders(&root, slug, name, &mut other, &mut evidence)?;
     let times = Times::read(&room).map_err(|_| INVALID_TIMES)?;
     let now = config.now();
     let zone = now.time_zone();
@@ -378,7 +466,7 @@ fn run(
     let filing = poller::filing::filing_plan(
         &raw,
         raw.len(),
-        &name,
+        name,
         slug,
         &now,
         kakao::ENGINE_EXPORT,
@@ -492,7 +580,7 @@ fn run(
     let mut input_digest = sha2::Sha256::new();
     serde_json::to_writer(
         &mut input_digest,
-        &(&name, slug, since, &own, zone.iana_name(), records),
+        &(name, slug, since, own, zone.iana_name(), records),
     )
     .map_err(|_| "Cannot encode import evidence. Check the export records.")?;
     evidence.push(input_digest.finalize().to_vec());

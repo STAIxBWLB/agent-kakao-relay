@@ -509,6 +509,17 @@ fn poll_once_with_guard(
     runtime.sync_root_writable = Some(state::sync_root_writable(&sync_root));
 
     let mut report = CycleReport::default();
+    // A previous attempt could still have a menu or a sheet open. Even
+    // the first guard could close that window, so stop before probing.
+    if crate::native::export_pending(state_dir) {
+        registry_blocked(
+            &mut report,
+            runtime,
+            state_dir,
+            crate::native::EXPORT_REVIEW.into(),
+        );
+        return report;
+    }
     let scheduled = runtime.cycle_kind != Some("manual");
     // Consume proof before probing. A crash, blocked cycle or pause cannot
     // leave a previously qualified series in place for a later attempt.
@@ -815,12 +826,14 @@ fn poll_once_with_guard(
             break;
         }
         let slug = slug_of(chat);
+        let export = config.export.allows(chat, &slug) && !ui_disabled();
         if let Some(history) = &mut observations {
             // A photo setting keeps the room in the read pass even if the
             // separate file grant still prevents a download.
             let media_room =
                 chat.files_allowed || (config.files.photos_enabled && chat.photos_allowed);
             let eligible = would_skip
+                && !export
                 && !media_room
                 && !dedupe.resume.contains_key(&chat.name)
                 && dedupe.ring_len(&chat.name) > 0;
@@ -892,7 +905,7 @@ fn poll_once_with_guard(
         // read error alike, and an open window is what corrupts later scans.
         let room_files = chat.enabled && chat.files_allowed;
         let photos_allowed = config.files.allows_photos(chat);
-        let windows_kept = (files_on && room_files) || expand_on;
+        let windows_kept = (files_on && room_files) || expand_on || (export && can_close);
         let mut open_windows = windows_to_close(windows_kept, &chat.name, None);
         // Recheck between rooms: a previous read or a user action may have
         // closed the main window. Never continue with an unusable UI.
@@ -1469,6 +1482,7 @@ fn poll_once_with_guard(
                             state::log_line(state_dir, &format!("files {}: {note}", chat.name));
                         }
                         Err(reason) => {
+                            let reason = collection_attachment_error(&reason);
                             let message = format!("files {}: {reason}", chat.name);
                             state::log_line(state_dir, &message);
                             runtime.push_error(message);
@@ -1478,12 +1492,66 @@ fn poll_once_with_guard(
                     }
                     files_collected = Some(complete_pass);
                 }
-                if read_complete(
+                let mut finished = read_complete(
                     transcript_read,
                     envelopes_written,
                     config.files.enabled && room_files,
                     files_collected,
-                ) {
+                );
+                if export && finished && dialog_left_open.is_none() {
+                    let result = if !can_close
+                        || open_windows.is_empty()
+                        || file_ring.has_awaiting()
+                        || file_ring.read_error.is_some()
+                        || report.paused
+                        || (honor_pause && state::is_paused(state_dir))
+                    {
+                        Err(
+                            "Export skipped. Check the driver, pending saves and collection state."
+                                .into(),
+                        )
+                    } else {
+                        crate::import_export::collect_export(
+                            config, state_dir, client, &chat.name, &slug,
+                        )
+                    };
+                    match result {
+                        Ok((import, evidence)) => {
+                            let english = match evidence {
+                                crate::export_parser::EnglishEvidence::Confirmed => "confirmed",
+                                crate::export_parser::EnglishEvidence::UnnamedDeletion => {
+                                    "undated-deletion"
+                                }
+                            };
+                            count.new += import.written;
+                            report.new_messages += import.written;
+                            state::log_line(
+                                state_dir,
+                                &format!(
+                                    "export: english={english} written={} times={} files={} photos={}",
+                                    import.written,
+                                    import.times,
+                                    import.attachments.files,
+                                    import.attachments.photos
+                                ),
+                            );
+                        }
+                        Err(mut reason) => {
+                            finished = false;
+                            if crate::native::export_pending(state_dir) {
+                                open_windows.clear();
+                                reason.push(' ');
+                                reason.push_str(crate::native::EXPORT_REVIEW);
+                                registry_blocked(&mut report, runtime, state_dir, reason.clone());
+                            } else {
+                                state::log_line(state_dir, &reason);
+                                runtime.push_error(reason.clone());
+                            }
+                            count.error = Some(reason);
+                        }
+                    }
+                }
+                if finished {
                     last_read.record(&slug, &chat.name, read_day);
                 } else {
                     complete = false;
@@ -1565,6 +1633,9 @@ fn poll_once_with_guard(
         }
         on_room(&count);
         report.rooms.push(count);
+        if report.collection_blocked {
+            break;
+        }
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
@@ -1878,6 +1949,17 @@ fn ambiguity_marks(
             (marks, None)
         }
     }
+}
+
+// Import errors guide an operator through another preview. A collection
+// pass retries the list itself and should not suggest running the CLI.
+fn collection_attachment_error(reason: &str) -> String {
+    let detail = reason
+        .strip_suffix(" Preview again.")
+        .or_else(|| reason.strip_suffix(", then preview again."))
+        .unwrap_or(reason)
+        .trim_end_matches('.');
+    format!("{detail}. The relay will try again on the next collection pass.")
 }
 
 /// The read-complete rule: a room gets a last-read date only when everything the
@@ -2581,6 +2663,20 @@ pub fn run_loop(
         let snapshot = crate::room_rename::SNAPSHOT
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        if crate::native::export_pending(&state_dir) {
+            let mut rt = runtime.write().unwrap();
+            if !rt
+                .block_logged
+                .as_deref()
+                .is_some_and(|b| b.ends_with(crate::native::EXPORT_REVIEW))
+            {
+                note_block(&state_dir, &mut rt, crate::native::EXPORT_REVIEW);
+            }
+            drop(rt);
+            drop(snapshot);
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         if rename_blocks_collection(&state_dir, &runtime) {
             drop(snapshot);
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -3855,6 +3951,8 @@ case "$1" in
       exit 0
     fi
     cat "$0.photo"; exit 1 ;;
+  export-text)
+    exec python3 -I "$0.export" "$@" ;;
   expand)
     line=$(head -n 1 "$0.expand.seq" 2>/dev/null); tail -n +2 "$0.expand.seq" > "$0.expand.seq.t" 2>/dev/null; mv "$0.expand.seq.t" "$0.expand.seq" 2>/dev/null
     [ -n "$line" ] || line='{{"error":"no expand reply set"}}'
@@ -4357,6 +4455,209 @@ esac
             .iter()
             .any(|line| line.starts_with("close ") || line.starts_with("press-save ")));
         assert!(files::FileRing::load(dir).has_awaiting());
+    }
+
+    fn export_rig(dir: &Path, mode: &str) -> (Config, KakaoClient, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut config, client, driver) = native_rig(dir, &[BUDDY]);
+        let folder = dir.join("private exports");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        config.collect.expand_long = false;
+        config.kakao.own_name = Some("Synthetic Own".into());
+        config.export.enabled = true;
+        config.export.folder = Some(folder.canonicalize().unwrap().display().to_string());
+        let scan = client.chats_native_at(config.now().date()).unwrap();
+        let entries = crate::rooms::merge(&scan, &config, None);
+        config.export.rooms.insert(entries[0].slug.clone(), true);
+        crate::rooms::write_rooms_file(
+            &config.sync_root(),
+            &crate::rooms::rooms_file(entries, 0, 1),
+        )
+        .unwrap();
+        set_open_reply(&driver, BUDDY, Some(r#"{"window":72}"#));
+        std::fs::write(driver.with_extension("mode"), mode).unwrap();
+        std::fs::write(driver.with_extension("export"), r#"import json, sys
+from pathlib import Path
+script, command, title, flag, folder, pin, number = sys.argv
+assert (command, flag, pin, number) == ("export-text", "--folder", "--window", "72")
+mode = Path(script).with_suffix(".mode").read_text()
+if mode in ("[TIMEOUT]", "[NOT_FRONTMOST]", "folder mismatch", "export missing"):
+    print(json.dumps({"error": mode + " hidden-value-z"}))
+    sys.exit(1)
+path = Path(folder) / ("KakaoTalk_Chat_" + title + "_2026-09-10-20-00-01.csv")
+csv = 'Date,User,Message\n2026-09-10 18:58:01,"Synthetic Own","hidden-value-z"\n'
+if mode != "short":
+    csv += ',"","The message has been deleted."\n'
+if mode == "invalid":
+    csv += "bad-record\n"
+if mode == "symlink":
+    path.symlink_to(script)
+elif mode != "old":
+    with path.open("x", encoding="utf-8-sig") as f:
+        f.write(csv)
+if mode == "multiple":
+    (path.parent / "other.csv").touch()
+s = path.stat()
+print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode == "swapped"), size=s.st_size)))
+"#).unwrap();
+        (config, client, folder)
+    }
+
+    fn export_pass(
+        dir: &Path,
+        config: &Config,
+        client: &KakaoClient,
+    ) -> (CycleReport, Vec<String>) {
+        let _collector = state::collection_lock(dir).unwrap();
+        let closed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let report = poll_once_with_guard(
+            config,
+            &config.managed_chats(),
+            client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            true,
+            &mut |_| {},
+            Some(Box::new(ClosingUi {
+                closed: closed.clone(),
+            })),
+        );
+        (report, closed.take())
+    }
+
+    #[test]
+    fn text_export_requires_both_switches_and_a_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        for (enabled, allowed, mode) in [
+            (false, true, 0o700),
+            (true, false, 0o700),
+            (true, true, 0o750),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, folder) = export_rig(dir, "ok");
+            config.export.enabled = enabled;
+            *config.export.rooms.values_mut().next().unwrap() = allowed;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (report, _) = export_pass(dir, &config, &client);
+            assert_eq!(report.rooms[0].error.is_some(), enabled && allowed);
+            assert!(!driver_args(client.driver())
+                .iter()
+                .any(|s| s.starts_with("export-text ")));
+            assert!(!crate::native::export_pending(dir));
+        }
+    }
+
+    #[test]
+    fn text_export_imports_under_the_collection_lock_and_removes_only_its_csv() {
+        for mode in ["ok", "short"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, folder) = export_rig(dir, mode);
+            config.export.english = mode == "short";
+            std::fs::write(folder.join("older.csv"), b"keep").unwrap();
+            for expected in [4, 0] {
+                let (report, closed) = export_pass(dir, &config, &client);
+                assert_eq!(report.rooms[0].error, None);
+                assert_eq!(report.new_messages, expected);
+                assert_eq!(closed, [BUDDY]);
+                assert!(!crate::native::export_pending(dir));
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+                assert_eq!(std::fs::read(folder.join("older.csv")).unwrap(), b"keep");
+            }
+            let evidence = if mode == "short" {
+                "confirmed"
+            } else {
+                "undated-deletion"
+            };
+            assert_eq!(log_count(dir, &format!("export: english={evidence}")), 2);
+            assert!(driver_args(client.driver())
+                .iter()
+                .any(|line| line.starts_with("read ") && line.contains("--keep-window")));
+            assert_eq!(log_count(dir, "hidden-value-z"), 0);
+            assert_eq!(log_count(dir, "KakaoTalk_Chat_"), 0);
+        }
+    }
+
+    #[test]
+    fn text_export_does_not_delete_a_replacement_after_opening_the_csv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (_, client, folder) = export_rig(dir, "ok");
+        files::run_driver(client.driver(), &["open", BUDDY], Duration::from_secs(3)).unwrap();
+        let saved = crate::native::export_text(
+            client.driver(),
+            BUDDY,
+            &folder.canonicalize().unwrap(),
+            dir,
+        )
+        .unwrap();
+        let path = std::fs::read_dir(&folder)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::rename(&path, folder.join("moved.csv")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(saved.remove(dir).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+        assert!(folder.join("moved.csv").exists());
+        assert!(crate::native::export_pending(dir));
+    }
+
+    #[test]
+    fn text_export_never_repeats_an_uncertain_press_or_deletes_an_unverified_file() {
+        for (mode, detail) in [
+            ("[TIMEOUT]", "[TIMEOUT]"),
+            ("[NOT_FRONTMOST]", "[NOT_FRONTMOST]"),
+            ("folder mismatch", "once by hand"),
+            ("export missing", "same name"),
+            ("invalid", "Export kept"),
+            ("short", "Export kept"),
+            ("multiple", "ambiguous"),
+            ("symlink", "ambiguous"),
+            ("old", "ambiguous"),
+            ("swapped", "ambiguous"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, folder) = export_rig(dir, mode);
+            let csv = folder.join("KakaoTalk_Chat_Sample Buddy_2026-09-10-20-00-01.csv");
+            if mode == "old" {
+                std::fs::write(&csv, b"original").unwrap();
+            }
+            let (report, closed) = export_pass(dir, &config, &client);
+            let error = report.rooms[0].error.as_deref().unwrap();
+            assert!(error.contains(detail), "{mode} {error}");
+            assert!(!error.contains("hidden-value-z"));
+            assert!(report.collection_blocked && closed.is_empty());
+            assert_eq!(report.new_messages, 3);
+            assert!(crate::native::export_pending(dir));
+            let calls = driver_args(client.driver());
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|s| s.starts_with("export-text "))
+                    .count(),
+                1
+            );
+            assert!(export_pass(dir, &config, &client).0.collection_blocked);
+            assert_eq!(calls, driver_args(client.driver()));
+            if matches!(
+                mode,
+                "short" | "invalid" | "multiple" | "symlink" | "old" | "swapped"
+            ) {
+                assert!(csv.symlink_metadata().is_ok());
+            }
+            if mode == "old" {
+                assert_eq!(std::fs::read(csv).unwrap(), b"original");
+            }
+        }
     }
 
     const BUDDY: &str = "Sample Buddy";
@@ -10540,6 +10841,8 @@ esac
             let status = heartbeat(&config, dir, &runtime);
             let error = status["last_error"].as_str().unwrap_or_default();
             assert_eq!(error.contains(&expected), case != "success", "{case}");
+            assert!(!error.to_lowercase().contains("preview again"));
+            assert_eq!(error.contains("next collection pass"), case != "success");
             assert_eq!(
                 state::LastRead::load(dir)
                     .date_of("quiet", "Quiet")

@@ -19,6 +19,192 @@ use unicode_normalization::UnicodeNormalization;
 use crate::config::RoomKind;
 use crate::kakao::{RawMessage, ReadOutput, SELF_AUTHOR, UNKNOWN_AUTHOR};
 
+// A crash after any UI press must not cause another attempt on restart.
+pub(crate) const EXPORT_PENDING: &str = "export-pending";
+pub(crate) const EXPORT_REVIEW: &str = "Check Chatroom Settings and the private export folder. After review, move state/export-pending aside before resuming. Do not repeat an uncertain press.";
+
+pub(crate) fn export_pending(state: &std::path::Path) -> bool {
+    !matches!(state.join(EXPORT_PENDING).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+mod export {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::fs::{self, File, Metadata};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
+
+    use super::{EXPORT_PENDING, EXPORT_REVIEW};
+
+    const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
+    const CHANGED: &str = "Export not removed. The new file is missing, changed or ambiguous. Check for another folder with the same name.";
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        file: String,
+        device: u64,
+        inode: u64,
+        size: u64,
+    }
+
+    pub(crate) struct Saved {
+        pub file: File,
+        directory: File,
+        name: OsString,
+        stamp: Metadata,
+    }
+
+    impl Saved {
+        pub(crate) fn verify(&self) -> Result<(), String> {
+            let current = open_export(&self.directory, &self.name)?
+                .metadata()
+                .map_err(|_| CHANGED)?;
+            let m = self.file.metadata().map_err(|_| CHANGED)?;
+            if m.dev() != current.dev()
+                || m.ino() != current.ino()
+                || m.nlink() != 1
+                || m.len() != self.stamp.len()
+                || (m.ctime(), m.ctime_nsec()) != (self.stamp.ctime(), self.stamp.ctime_nsec())
+                || m.modified().ok() != self.stamp.modified().ok()
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn remove(self, state: &Path) -> Result<(), String> {
+            self.verify()?;
+            unlinkat(&self.directory, &self.name, AtFlags::empty())
+                .map_err(|_| "Import completed. Export kept because removal failed.")?;
+            fs::remove_file(state.join(EXPORT_PENDING)).map_err(|_| {
+                "Import completed and export removed. Check the pending marker.".into()
+            })
+        }
+    }
+
+    fn open_export(directory: &File, name: &OsString) -> Result<File, String> {
+        Ok(File::from(
+            openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| CHANGED)?,
+        ))
+    }
+
+    fn contents(folder: &Path) -> Result<HashSet<OsString>, String> {
+        fs::read_dir(folder)
+            .map_err(|_| FOLDER)?
+            .map(|entry| entry.map(|e| e.file_name()).map_err(|_| FOLDER.into()))
+            .collect()
+    }
+
+    fn driver_error(error: String) -> String {
+        // Never forward untrusted driver text, which can include a title or path.
+        if error.contains("folder mismatch") {
+            "[REFUSED] Wrong export folder. Save there once by hand using the configured private folder.".into()
+        } else if error.contains("export missing") {
+            format!("[REFUSED] {CHANGED}")
+        } else if error.contains("[TIMEOUT]") {
+            "[TIMEOUT] Export outcome unknown. Any export was left in place.".into()
+        } else if error.contains("[NOT_FRONTMOST]") {
+            "[NOT_FRONTMOST] Export stopped. Any export was left in place.".into()
+        } else {
+            "[REFUSED] Export stopped. Check the settings window and any existing file. Nothing was removed.".into()
+        }
+    }
+
+    pub(crate) fn export_text(
+        driver: &Path,
+        title: &str,
+        folder: &Path,
+        state: &Path,
+    ) -> Result<Saved, String> {
+        let path = folder.to_str().ok_or(FOLDER)?;
+        if !folder.is_absolute()
+            || folder.file_name().is_none()
+            || folder.ancestors().any(Path::is_symlink)
+            || folder
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(FOLDER.into());
+        }
+        let directory = File::from(
+            rustix::fs::open(
+                folder,
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| FOLDER)?,
+        );
+        let dir = directory.metadata().map_err(|_| FOLDER)?;
+        if dir.mode() & 0o7777 != 0o700 || dir.uid() != rustix::process::geteuid().as_raw() {
+            return Err(FOLDER.into());
+        }
+        let before = contents(folder)?;
+        let marker = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(state.join(EXPORT_PENDING))
+            .map_err(|_| "Cannot mark export intent. Check the state directory.")?;
+        marker.sync_all().map_err(|_| EXPORT_REVIEW)?;
+        let reply = crate::files::run_driver(
+            driver,
+            &["export-text", title, "--folder", path],
+            Duration::from_secs(90),
+        )
+        .map_err(driver_error)?;
+        let receipt: Receipt = serde_json::from_str(&reply).map_err(|_| CHANGED)?;
+        let prefix = format!("KakaoTalk_Chat_{}_", crate::rooms::nfc(title));
+        let expected = crate::rooms::nfc(&receipt.file);
+        let date = expected
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".csv"))
+            .ok_or(CHANGED)?;
+        if !reply.starts_with('{')
+            || date.len() != 19
+            || jiff::civil::DateTime::strptime("%Y-%m-%d-%H-%M-%S", date).is_err()
+        {
+            return Err(CHANGED.into());
+        }
+        let after = contents(folder).map_err(|_| CHANGED)?;
+        let mut new = after.difference(&before);
+        let name = new.next().ok_or(CHANGED)?;
+        if new.next().is_some() || name.to_str().map(crate::rooms::nfc).as_ref() != Some(&expected)
+        {
+            return Err(CHANGED.into());
+        }
+        // Use the original directory handle and the actual on-disk spelling.
+        let file = open_export(&directory, name)?;
+        let stamp = file.metadata().map_err(|_| CHANGED)?;
+        if !stamp.is_file()
+            || stamp.uid() != rustix::process::geteuid().as_raw()
+            || stamp.nlink() != 1
+            || stamp.len() == 0
+            || (stamp.dev(), stamp.ino(), stamp.len())
+                != (receipt.device, receipt.inode, receipt.size)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(Saved {
+            file,
+            directory,
+            name: name.clone(),
+            stamp,
+        })
+    }
+}
+
+pub(crate) use export::export_text;
+
 // ---------------------------------------------------------------------------
 // Dump shapes
 

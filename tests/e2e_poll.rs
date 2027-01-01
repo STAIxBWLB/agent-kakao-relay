@@ -138,6 +138,35 @@ fn envelope_files(sync_root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn export_hold_survives_restart_and_disabled_switches_before_any_driver_call() {
+    std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
+    let rig = rig();
+    assert!(!rig.config.export.enabled);
+    assert!(rig.config.export.rooms.is_empty());
+    let marker = rig.state_dir.join("export-pending");
+    fs::write(&marker, "").unwrap();
+    for _ in 0..2 {
+        let mut runtime = RuntimeInfo::default();
+        let cycle = poll_once(&rig.config, &rig.client, &rig.state_dir, &mut runtime);
+        assert!(cycle.collection_blocked && cycle.rooms.is_empty());
+        assert!(runtime.last_error.unwrap().contains("export-pending"));
+        assert!(!rig.driver.with_extension("args").exists());
+        assert!(marker.exists());
+    }
+    fs::remove_file(marker).unwrap();
+    let cycle = poll_once(
+        &rig.config,
+        &rig.client,
+        &rig.state_dir,
+        &mut RuntimeInfo::default(),
+    );
+    assert!(!cycle.collection_blocked);
+    assert_eq!(cycle.new_messages, 3);
+    let calls = fs::read_to_string(rig.driver.with_extension("args")).unwrap();
+    assert!(!calls.contains("export-text"));
+}
+
+#[test]
 fn unreadable_dedupe_keeps_prior_marks_after_read_access_returns() {
     std::env::set_var("AGENT_KAKAO_RELAY_NO_UI", "1");
     let rig = rig();

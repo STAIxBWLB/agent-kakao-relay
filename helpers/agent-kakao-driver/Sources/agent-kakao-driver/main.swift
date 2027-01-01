@@ -21,6 +21,7 @@
 //   agent-kakao-driver open <window title> [--kind direct|group]
 //   agent-kakao-driver read <window title> --limit N [--keep-window] [--pin-photos]
 //   agent-kakao-driver download-photo <window title> INDEX PHOTO_SHA256 --limit N
+//   agent-kakao-driver export-text <window title> --folder DIR [--window N]
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
 //   agent-kakao-driver probe [--activate]
@@ -35,7 +36,7 @@
 // differently: a two-person group can show one of the names, or nothing. When
 // the title does not single out the window, `open` adds "window":N, the
 // WindowServer number of the room's window, and `rows`, `press-save`,
-// `scroll-bottom`, `close`, `read`, `download-photo` and `expand` take it as
+// `scroll-bottom`, `close`, `read`, `download-photo`, `export-text` and `expand` take it as
 // `--window N`. With it, "the window titled exactly the room" below is the
 // one standard window, not the main window, whose frame is that window's now
 // (a number has no public link to an accessibility element) and whose title
@@ -2719,6 +2720,11 @@ func commandChats(_ args: Args) {
 
 // MARK: - Entry point
 
+// Parse the raw arguments before the permissive legacy flags parser.
+if CommandLine.arguments.dropFirst().first == "export-text" {
+    commandExportText(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 let args = Args.parse(CommandLine.arguments)
 switch args.command {
 case "rows": commandRows(args)
@@ -2745,5 +2751,5 @@ default:
     fail(
         "unknown command \"\(args.command)\"; expected rows, press-save, scroll-bottom, close, "
             + "close-strays, tab, press-chats, open, read, chats, check, probe, permissions, setup-info, status, "
-            + "send, send-image or expand")
+            + "send, send-image, export-text or expand")
 }

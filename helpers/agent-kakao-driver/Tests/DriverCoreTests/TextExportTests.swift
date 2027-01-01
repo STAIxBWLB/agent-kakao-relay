@@ -1,0 +1,219 @@
+import Foundation
+import Testing
+
+@testable import DriverCore
+
+private typealias Node = ExportNode<String>
+private let room = "Sample Z"
+private let stem = "KakaoTalk_Chat_Sample Z_2026-09-11-09-05-04"
+private let folder = "/exports/test-z"
+private let request = TextExportRequest([room, "--folder", folder])!
+
+private func button(_ label: String) -> Node {
+    Node(label, "AXButton", title: label, enabled: true)
+}
+
+private func label(_ text: String, y: CGFloat = 0) -> Node {
+    Node(text, "AXStaticText", value: text, frame: CGRect(x: 150, y: y, width: 200, height: 20))
+}
+
+private func settings(_ content: [Node]) -> Node {
+    Node("settings", "AXWindow", subrole: "AXDialog", title: "Window",
+        frame: CGRect(x: 0, y: 0, width: 580, height: 480), children: [
+            label("Chatroom Settings"),
+            Node("close", "AXButton", subrole: "AXCloseButton", enabled: true),
+        ] + content)
+}
+
+@Test func exportRequiresOneExactRoomAndAnAbsoluteFolder() {
+    let parsed = TextExportRequest(["--window", "--folder", folder, "--window", "5"])
+    #expect(parsed?.room == "--window")
+    #expect(parsed?.window == 5)
+    for invalid in [
+        [room, "--folder", "relative"], [room, "--folder", "/exports/../other"],
+        [room, "--folder", "/"], [room, "--folder", folder, "--folder", folder],
+        [room, "--folder", folder, "--window", "-1"], [room, "--folder", folder, "extra"],
+        ["bad/room", "--folder", folder],
+    ] {
+        #expect(TextExportRequest(invalid) == nil)
+    }
+    #expect(request.filename(stem) == stem + ".csv")
+    for invalid in [
+        stem + ".csv", stem + "/extra", stem + " (1)", stem.replacingOccurrences(of: room, with: "Sample Y"),
+        stem.replacingOccurrences(of: "09-11", with: "02-30"),
+    ] {
+        #expect(request.filename(invalid) == nil)
+    }
+}
+
+@Test func menuTimeoutExceptionRequiresExactlyOneMenuUnderTheSameButton() {
+    let item = Node("settings", "AXMenuItem", title: "Chatroom Settings", enabled: true)
+    let menu = Node("opened", "AXMenu", children: [item])
+    var control = button("Menu")
+    #expect(control.menuButton(open: false) != nil)
+    #expect(control.settingsItem(afterMenu: -25204) == nil)
+    control.children = [menu]
+    #expect(control.menuButton(open: false) == nil)
+    #expect(control.settingsItem(afterMenu: 0) == "settings")
+    #expect(control.settingsItem(afterMenu: -25204) == "settings")
+    #expect(control.settingsItem(afterMenu: -25205) == nil)
+    control.children[0].children[0].enabled = false
+    #expect(control.settingsItem(afterMenu: 0) == nil)
+    control.children[0].children.append(item)
+    #expect(control.settingsItem(afterMenu: 0) == nil)
+    control.children = [menu, menu]
+    #expect(control.settingsItem(afterMenu: -25204) == nil)
+    let unrelated = Node("room", "AXWindow", children: [button("Menu"), menu])
+    #expect(unrelated.settingsItem(afterMenu: 0) == nil)
+}
+
+@Test func settingsPaneRequiresTheRoomAndExactlyTwoUnlabelledSideButtons() {
+    let upper = Node("upper", "AXButton", enabled: true, frame: CGRect(x: 12, y: 50, width: 60, height: 30))
+    let lower = Node("lower", "AXButton", enabled: true, frame: CGRect(x: 12, y: 100, width: 60, height: 30))
+    let info = [label("Chatroom Information"), label(room)]
+    let first = settings(info + [lower, upper])
+    #expect(first.paneButton(room: room) == "lower")
+    #expect(first.paneButton(room: "Sample Y") == nil)
+    #expect(settings(info + [lower]).paneButton(room: room) == nil)
+    #expect(settings(info + [lower, upper, upper]).paneButton(room: room) == nil)
+    #expect(settings(info + [lower, lower]).paneButton(room: room) == nil)
+    #expect(settings([label(room), lower, upper]).paneButton(room: room) == nil)
+    var disabled = lower
+    disabled.enabled = false
+    #expect(settings(info + [disabled, upper]).paneButton(room: room) == nil)
+    for forbidden in ["Restore", "Manage", "Chat Storage"] {
+        var named = lower
+        named.detail = forbidden
+        #expect(settings(info + [named, upper]).paneButton(room: room) == nil)
+    }
+}
+
+@Test func aChangedTargetCannotReceiveAnExportPress() {
+    for action in [ExportPress.menu, .settings, .pane, .document, .save, .cancel, .ok, .close] {
+        var target = Node("candidate", action == .settings ? "AXMenuItem" : "AXButton",
+            subrole: action == .close ? "AXCloseButton" : nil,
+            identifier: action == .save ? "OKButton" : nil,
+            title: action == .pane || action == .close ? nil : action.rawValue, enabled: true)
+        #expect(target.allows(action))
+        target.enabled = false
+        #expect(!target.allows(action))
+        target.enabled = true
+        for other in ["Restore", "Chat Storage", "Manage"] {
+            target.title = other
+            #expect(!target.allows(action))
+        }
+    }
+}
+
+@Test func onlyTheDocumentActionUnderItsHeadingMayBePressed() {
+    let marker = label("Save Messages as Documents", y: 100)
+    var export = button("Save as a text file")
+    export.frame = CGRect(x: 130, y: 140, width: 150, height: 30)
+    let neighbors = [button("Restore"), button("Chat Storage"), button("Manage")]
+    func pane(_ controls: [Node]) -> Node {
+        settings([Node("pane", "AXScrollArea", children: neighbors + controls)])
+    }
+    #expect(pane([marker, export]).documentButton() == export.element)
+    #expect(pane([marker]).documentButton() == nil)
+    #expect(pane([export]).documentButton() == nil)
+    #expect(pane([marker, export, export]).documentButton() == nil)
+    #expect(settings([marker, export]).documentButton() == nil)
+    export.detail = "Manage"
+    #expect(pane([marker, export]).documentButton() == nil)
+    export.detail = nil
+    export.enabled = false
+    #expect(pane([marker, export]).documentButton() == nil)
+}
+
+@Test func savePanelConfirmsTheNameAndFolderAndOnlyCancelsAMismatch() {
+    let name = Node("name", "AXTextField", identifier: "saveAsNameTextField", value: stem)
+    let popup = Node("folder", "AXPopUpButton", identifier: "where popup", value: "test-z")
+    var save = button("Save")
+    save.identifier = "OKButton"
+    let cancel = button("Cancel")
+    func panel(_ items: [Node]) -> ExportPanel<String>? {
+        settings([Node("panel", "AXSheet", identifier: "save-panel", children: items)]).panel(request)
+    }
+    guard case .save("Save", let file) = panel([name, popup, save, cancel]) else {
+        Issue.record("The verified save panel was refused")
+        return
+    }
+    #expect(file == stem + ".csv")
+    var other = popup
+    other.value = "elsewhere"
+    guard case .cancel("Cancel") = panel([name, other, save, cancel]) else {
+        Issue.record("Wrong folder did not select Cancel")
+        return
+    }
+    #expect(panel([name, other, save]) == nil)
+    #expect(panel([name, other, save, cancel, cancel]) == nil)
+    #expect(panel([name, popup, save, save]) == nil)
+    #expect(panel([name, popup, popup, save]) == nil)
+    #expect(panel([name, popup, button("Save")]) == nil)
+    var wrong = name
+    wrong.value = "KakaoTalk_Chat_Other_2026-09-11-09-05-04"
+    #expect(panel([wrong, popup, save]) == nil)
+    save.enabled = false
+    #expect(panel([name, popup, save]) == nil)
+}
+
+@Test func completionAndCloseRequireDifferentReadsOfTheSameDialog() {
+    let done = label("Successfully exported your chat history.")
+    let ok = button("OK")
+    let sheet = Node("done", "AXSheet", children: [label("100%"), done, ok])
+    #expect(settings([sheet]).completionButton() == "OK")
+    #expect(settings([sheet]).closeButton() == nil)
+    #expect(settings([sheet, sheet]).completionButton() == nil)
+    for invalid in [[done, ok], [label("100%"), ok], sheet.children + [button("Cancel")]] {
+        #expect(settings([Node("sheet", "AXSheet", children: invalid)]).completionButton() == nil)
+    }
+    let window = settings([])
+    #expect(window.closeButton() == "close")
+    let close = window.children[1]
+    #expect(settings([close]).closeButton() == nil)
+    var disabled = window
+    disabled.children[1].enabled = false
+    #expect(disabled.closeButton() == nil)
+    var nested = window
+    nested.children[1] = Node("group", "AXGroup", children: [close])
+    #expect(nested.closeButton() == nil)
+}
+
+@Test func exportFolderRejectsOccupiedReplacedLinkedAndExtraFiles() throws {
+    let fs = FileManager.default
+    let root = fs.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    let mode: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+    try fs.createDirectory(at: root, withIntermediateDirectories: false, attributes: mode)
+    defer { try? fs.removeItem(at: root) }
+    let dir = root.appendingPathComponent("test-z")
+    try fs.createDirectory(at: dir, withIntermediateDirectories: false, attributes: mode)
+    // Foundation may abbreviate /private/var back to the /var symlink.
+    let resolved = try #require(realpath(dir.path, nil))
+    defer { free(resolved) }
+    let absolute = String(cString: resolved)
+    let folder = try #require(try? ExportFolder(path: absolute))
+    let name = stem + ".csv"
+    let file = dir.appendingPathComponent(name)
+    let prior = try #require(try? folder.beforeSaving(name))
+    #expect(throws: ExportFolder.Failure.missing) { try folder.saved(name, after: prior) }
+    try Data("first".utf8).write(to: file)
+    #expect(throws: ExportFolder.Failure.occupied) { try folder.beforeSaving(name) }
+    let initial = try #require(try? folder.saved(name, after: prior))
+    #expect(initial.size == 5)
+    #expect(try folder.saved(name, after: prior) == initial)
+    try Data("extended".utf8).write(to: file)
+    #expect(try folder.saved(name, after: prior) != initial)
+    let extra = dir.appendingPathComponent("other.csv")
+    try Data("another".utf8).write(to: extra)
+    #expect(throws: ExportFolder.Failure.unexpected) { try folder.saved(name, after: prior) }
+    try fs.removeItem(at: extra)
+    try fs.removeItem(at: file)
+    try fs.createSymbolicLink(at: file, withDestinationURL: extra)
+    #expect(throws: ExportFolder.Failure.occupied) { try folder.beforeSaving(name) }
+    #expect(throws: ExportFolder.Failure.unexpected) { try folder.saved(name, after: prior) }
+    try fs.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+    #expect(throws: ExportFolder.Failure.invalid) { try ExportFolder(path: absolute) }
+    try fs.moveItem(at: dir, to: root.appendingPathComponent("previous"))
+    try fs.createDirectory(at: dir, withIntermediateDirectories: false, attributes: mode)
+    #expect(throws: ExportFolder.Failure.invalid) { try folder.beforeSaving(name) }
+}

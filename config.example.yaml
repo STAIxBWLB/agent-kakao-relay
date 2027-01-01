@@ -8,7 +8,7 @@ kakao:
   # exactly as KakaoTalk shows it. There is no default. An older config's
   # kmsg.self_chat is migrated here on load.
   self_chat: "Notes to Self"
-  # Private display name for offline imports only. No default. Setting it
+  # Private display name for CSV imports. No default. Setting it
   # does not start an import. Run akakao import-export to preview a CSV.
   # own_name: "Example Author"
 
@@ -37,6 +37,17 @@ collect:
   # quiet observations per room. Manual and Sunday reads always run.
   # Always open rooms with files_allowed or both photo settings enabled.
   skip_unchanged: false
+
+# Optional English desktop export. First create a uniquely named private
+# folder (0700) and save there once by hand. Set kakao.own_name above.
+# Use registry slugs, not titles. Both switches must be true.
+export:
+  enabled: false
+  # folder: ~/PrivateRelayExports
+  rooms:
+    garden-club: false
+  # Confirm the app uses English for exports without an undated deletion.
+  english: false
 
 # Collected messages, file records and send requests go here as plain files.
 # A folder that a sync service copies shares them with every device and

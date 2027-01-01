@@ -76,6 +76,8 @@ pub struct Config {
     /// the feature existed loadable.
     #[serde(default)]
     pub files: FilesConfig,
+    #[serde(skip_serializing_if = "ExportConfig::is_default")]
+    pub export: ExportConfig,
     pub collect: CollectConfig,
     pub send: SendConfig,
     pub ui: UiConfig,
@@ -313,6 +315,7 @@ impl Default for Config {
             renamed_slugs: Default::default(),
             media: MediaConfig::default(),
             files: FilesConfig::default(),
+            export: ExportConfig::default(),
             collect: CollectConfig::default(),
             send: SendConfig::default(),
             ui: UiConfig::default(),
@@ -335,6 +338,26 @@ impl Default for ChatConfig {
             photos_allowed: false,
             kind: None,
         }
+    }
+}
+
+/// Only explicitly granted registry slugs can request a text export.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportConfig {
+    pub enabled: bool,
+    pub folder: Option<String>,
+    pub rooms: std::collections::BTreeMap<String, bool>,
+    pub english: bool,
+}
+
+impl ExportConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(crate) fn allows(&self, chat: &ChatConfig, slug: &str) -> bool {
+        self.enabled && chat.enabled && self.rooms.get(slug) == Some(&true)
     }
 }
 

@@ -170,6 +170,22 @@ A file is `expired` only when its matching row shows a past expiry date. Older a
 - In a group row, the label after the title is the number of members, digits only. In a direct chat it is the date.
 - `chat_id` is `chat_` and the first 12 hex digits of the SHA-256 of the title, in NFC, letters and digits only, in lower case. Two rooms with the same title have the same `chat_id`.
 
+## Text export
+
+The English Mac interface was observed in a small room. The implementation has synthetic coverage only. The relay runs `export-text TITLE --folder DIR [--window N]` once after a complete read with `--keep-window` and any enabled file pass. It requires `export.enabled`, a true entry under `export.rooms` for the registered slug, an enabled room, and `kakao.own_name`. The private folder must already belong to the current account, have mode `0700` and use an absolute path with no symlinks after home expansion.
+
+Every action below is a single `AXPress`. The driver requires KakaoTalk in front, reads the window again, selects exactly one enabled target and rechecks the element immediately before pressing it. It waits for the result without repeating the press. It refuses an existing settings window, dialog or sheet. It never presses `Restore`, `Chat Storage` or `Manage`, never changes the folder and never uses `AXCancel` for an export.
+
+1. Press `Menu` on the selected room. Only this press may return `-25204`. Even a successful return needs exactly one `AXMenu` under that same button.
+2. Press the direct menu item `Chatroom Settings`. Require exactly one new settings dialog. Verify `Chatroom Information` and the room title in its first pane.
+3. Press the lower of exactly two unlabelled buttons on the left, excluding the window close button. Require `Save Messages as Documents` in the scroll area.
+4. Press `Save as a text file` under that heading. Require the attached `save-panel` sheet. The `saveAsNameTextField` value must have the exact room title and timestamp in `KakaoTalk_Chat_<title>_YYYY-MM-DD-HH-MM-SS`.
+5. Compare `where popup` with the final component of the configured folder. On a mismatch press `Cancel` and stop. Otherwise require the proposed CSV to be absent, recheck the panel and folder, and press `Save` (`OKButton`).
+6. Require `100%` and `Successfully exported your chat history.` on the completion sheet. The configured folder must contain exactly one new entry, the expected nonempty regular file, with stable identity, size and modification time for one second. Check both again before pressing the sheet's only button, `OK`. The panel reveals no full path. A missing file can mean another folder with the same name. The driver never searches elsewhere.
+7. After the sheet disappears, press the settings window's single enabled direct `AXButton` with subrole `AXCloseButton`. Require that window to disappear and recheck the file.
+
+The relay allows 90 seconds for the driver, including up to 60 seconds for the completion sheet. The private success reply carries `file` (basename), `device`, `inode` and `size`. The relay checks the one new file against that receipt, parses the opened file and runs the offline planner and apply under the collection and store locks. It uses the default stored range and rechecks identity before removing the file. A failed import retains the CSV. A refusal, lost focus, timeout or interruption leaves `state/export-pending` in place and stops further collection before any window cleanup. See [recovery and setup](../README.md#automatic-text-export).
+
 ## What the driver may press
 
 - `rows` reports whether it found an exact `Save` button in `has_save`. The separate `complete` flag is false if the driver could not inspect the whole row. Empty labels from a successful read are harmless. An incomplete row, multiple exact `Save` buttons, a missing filename or a missing or ambiguous size leave the pass incomplete. The relay reports the affected row and continues with the other files.
