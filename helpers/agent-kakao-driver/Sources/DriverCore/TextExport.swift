@@ -457,6 +457,7 @@ extension ExportNode where Element: Equatable {
     /// checking eligibility, including disabled items and submenu parents.
     public func folderChoice(named name: String) throws -> ExportFolderChoice<Element> {
         guard role == "AXMenu" else { throw ExportReadError.mismatch }
+        guard !children.isEmpty else { throw ExportReadError.incomplete }
         let matches = children.filter { $0.role == "AXMenuItem" && $0.title == name }
         guard matches.count <= 1 else { return .dismiss(.repeated) }
         guard let item = matches.first, item.allows(.folderItem, folderName: name)
@@ -465,8 +466,8 @@ extension ExportNode where Element: Equatable {
     }
 }
 
-/// One save-panel visit. Only a complete observation of a list still
-/// opening or closing can repeat. No input takes place inside a wait.
+/// One save-panel visit. A complete read can show the list or its items
+/// still loading, or a popup value still changing. Only reads repeat.
 public func selectExportFolder<Element: Equatable>(
     request: TextExportRequest, initial: ExportNode<Element>,
     read: @escaping () throws -> ExportNode<Element>,
@@ -482,20 +483,33 @@ public func selectExportFolder<Element: Equatable>(
         else { throw ExportReadError.mismatch }
         return state
     }
-    func waitForList(closing menu: Element? = nil) throws -> ExportPanelState<Element> {
+    func waitForList(closing menu: Element? = nil, afterChoice: Bool = false) throws -> ExportPanelState<Element> {
         var result: ExportPanelState<Element>?
+        var wrongFolder: ExportPanelState<Element>?
         let finished = poll {
+            // Only the latest complete read can support a later Cancel.
+            wrongFolder = nil
             guard let state = try? snapshot() else { return true }
             if let menu {
                 if let visible = state.menu { return visible.element != menu }
+                if afterChoice && state.folder != request.folderName {
+                    // The popup value can lag behind the list disappearing.
+                    wrongFolder = state
+                    return false
+                }
             } else {
                 guard state.folder == original.folder else { return true }
-                if state.menu == nil { return false }
+                guard let list = state.menu, !list.children.isEmpty else { return false }
             }
             result = state
             return true
         }
-        guard finished else { throw ExportReadError.timeout }
+        if !finished {
+            // A closed list with a different folder is a known outcome only
+            // if confirm() still sees that exact panel at the deadline.
+            guard let wrongFolder else { throw ExportReadError.timeout }
+            return wrongFolder
+        }
         guard let result else { throw ExportReadError.mismatch }
         return result
     }
@@ -522,13 +536,12 @@ public func selectExportFolder<Element: Equatable>(
         switch choice {
         case .choose(let item):
             guard perform(.choose(item)) else { throw ExportReadError.mismatch }
+            panel = try waitForList(closing: menu.element, afterChoice: true)
         case .dismiss(let reason):
             problem = reason
             guard perform(.dismiss(menu.element, reason)) else { throw ExportReadError.mismatch }
-        }
-        panel = try waitForList(closing: menu.element)
-        if case .dismiss = choice, !panel.agreesWithClosedPanel(original) {
-            throw ExportReadError.mismatch
+            panel = try waitForList(closing: menu.element)
+            guard panel.agreesWithClosedPanel(original) else { throw ExportReadError.mismatch }
         }
     }
     switch try panel.closedTarget() {

@@ -598,7 +598,7 @@ private func saveView(
 private func panelRun(
     _ views: [Node?], initial: Node = saveView(), lostFocus: Int? = nil,
     lostFront: PanelAction? = nil, failed: PanelAction? = nil, occupied: Bool = false
-) -> (result: ExportPanelOutcome?, actions: [PanelAction], listingAfter: [PanelAction]?) {
+) -> (result: ExportPanelOutcome?, actions: [PanelAction], listingAfter: [PanelAction]?, reads: Int) {
     var actions: [PanelAction] = []
     var listingAfter: [PanelAction]?
     var index = 0
@@ -620,7 +620,7 @@ private func panelRun(
             actions.append(action)
             return action != failed
         }, until: threeObservations)
-    return (result, actions, listingAfter)
+    return (result, actions, listingAfter, index)
 }
 
 @Test func collapsedPanelReadsTheFolderListFromTitlesAlone() throws {
@@ -694,11 +694,56 @@ private func panelRun(
 
     for shown in ["other", "another"] {
         let unchanged = saveView(shown: shown)
-        let cancelled = panelRun([saveView(), list, list, unchanged, unchanged])
+        // Three observations exhaust this wait. A fresh read must still
+        // confirm the wrong folder before the single Cancel press.
+        let cancelled = panelRun([saveView(), list, list, unchanged, unchanged, unchanged, unchanged])
+        #expect(cancelled.reads == 7)
         #expect(cancelled.actions == actions + [.cancel("Cancel")])
         #expect(cancelled.result == .cancelled(.unavailable))
         #expect(cancelled.listingAfter == nil)
     }
+}
+
+@Test func folderChoiceWaitsForTheValueAfterTheListDisappears() {
+    let old = saveView()
+    let list = saveView([folderItem])
+    let right = saveView(shown: "test-z")
+    let chosen: [PanelAction] = [.open("popup"), .choose("item")]
+    for transition in [[old, right], [old, old, right], [list, old, right]] {
+        let run = panelRun([old, list, list] + transition + [right])
+        #expect(run.result == .saved(stem + ".csv"))
+        #expect(run.actions == chosen + [.save("save")])
+        #expect(run.listingAfter == chosen)
+    }
+
+    let changed = saveView(proposed: String(stem.dropLast()) + "5")
+    for last: Node? in [nil, list, changed] {
+        let run = panelRun([old, list, list, old, old, last, old])
+        #expect(run.actions == chosen)
+        #expect(run.result == nil)
+    }
+    for fresh: Node? in [nil, list, changed, right] {
+        let run = panelRun([old, list, list, old, old, old, fresh])
+        #expect(run.actions == chosen)
+        #expect(run.result == nil)
+    }
+}
+
+@Test func folderListWaitsForItemsBeforeDecidingTheEntryIsAbsent() {
+    let initial = saveView()
+    let empty = saveView([])
+    let list = saveView([folderItem])
+    let right = saveView(shown: "test-z")
+    let run = panelRun([initial, empty, empty, list, list, right, right])
+    #expect(run.actions == [.open("popup"), .choose("item"), .save("save")])
+    #expect(run.result == .saved(stem + ".csv"))
+
+    let expired = panelRun([initial, empty, empty, empty, initial, initial])
+    #expect(expired.actions == [.open("popup")])
+    #expect(expired.result == nil)
+    let vanished = panelRun([initial, saveView([separator]), empty, initial, initial])
+    #expect(vanished.actions == [.open("popup")])
+    #expect(vanished.result == nil)
 }
 
 @Test func onlyASingleDirectEnabledLeafWithAnExactTitleCanBeChosen() {
