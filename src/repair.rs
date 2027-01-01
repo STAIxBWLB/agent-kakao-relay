@@ -999,6 +999,8 @@ pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
     let mut clean = HashSet::new();
     let mut clean_untimed = HashSet::new();
     let mut bad = Vec::new();
+    // Keep physical line numbers here. Quarantining only the newest link
+    // would expose the earlier copy of the same bad sender again.
     for (index, line) in manifest.split_inclusive('\n').enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -2150,6 +2152,45 @@ mod tests {
         assert_eq!(plan.unreadable, 2);
         let report = shown(|report| crate::cli_views::repair_senders(report, &plan, false));
         assert!(report.contains("Unreadable (kept):  2"), "{report}");
+    }
+
+    #[test]
+    fn sender_repair_quarantines_both_the_bad_capture_and_its_later_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join(MANIFEST);
+        let mut first = crate::files::tests::manifest_sample();
+        first.sender = Some("3".into());
+        let mut corrected = crate::files::tests::manifest_sample();
+        corrected.captured_at = "2026-09-02T12:02:00+09:00".into();
+        let mut link = first.clone();
+        link.message_id = Some("linked".into());
+        let room = tmp.path().join("messages/room-z");
+        std::fs::create_dir_all(&room).unwrap();
+        std::fs::write(room.join("attachments.jsonl"), "{}\n{}\n").unwrap();
+        for entry in [&first, &link] {
+            crate::files::append_manifest(tmp.path(), entry).unwrap();
+        }
+        let linked = plan_senders(tmp.path()).unwrap();
+        assert_eq!(linked.unreadable, 0);
+        assert_eq!(
+            linked.manifest_lines,
+            [(0, "3".to_string(), false), (1, "3".to_string(), false)]
+        );
+        crate::files::append_manifest(tmp.path(), &corrected).unwrap();
+        let plan = plan_senders(tmp.path()).unwrap();
+        assert_eq!(
+            plan.manifest_lines,
+            [(0, "3".to_string(), true), (1, "3".to_string(), true)]
+        );
+        let quarantine = tmp.path().join("moved");
+        apply_senders(&plan, &quarantine).unwrap();
+        let line = |entry: &crate::files::Captured| serde_json::to_string(entry).unwrap() + "\n";
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), line(&corrected));
+        assert_eq!(
+            std::fs::read_to_string(quarantine.join(MANIFEST)).unwrap(),
+            line(&first) + &line(&link)
+        );
+        assert!(plan_senders(tmp.path()).unwrap().manifest_lines.is_empty());
     }
 
     /// A relay append between the read and the rename aborts the

@@ -1057,6 +1057,22 @@ pub fn import_export(
         ("Incomplete", counts.incomplete.to_string()),
         ("Ambiguous", counts.ambiguous.to_string()),
         ("Out of range", counts.out_of_range.to_string()),
+        ("Outstanding files", counts.attachments.files.to_string()),
+        ("Outstanding photos", counts.attachments.photos.to_string()),
+        (
+            "Ambiguous attachments",
+            counts.attachments.ambiguous.to_string(),
+        ),
+        ("Late links", counts.attachments.links.to_string()),
+        ("Unlinked files", counts.attachments.unlinked.to_string()),
+        (
+            "Expired attachments",
+            counts.attachments.expired.to_string(),
+        ),
+        (
+            "Unavailable attachments",
+            counts.attachments.unavailable.to_string(),
+        ),
         ("Plan ID", counts.plan_id.clone()),
     ];
     report
@@ -1072,7 +1088,13 @@ pub fn import_export(
             .section("Missing messages by month", None)
             .kv(&months, 2, &KvOptions::default());
     }
-    if !apply && (counts.missing > 0 || counts.times > 0) {
+    if !apply
+        && (counts.missing > 0
+            || counts.times > 0
+            || counts.attachments.files > 0
+            || counts.attachments.photos > 0
+            || counts.attachments.links > 0)
+    {
         report.note(
             &format!(
                 "After review, repeat with --apply --plan {}",

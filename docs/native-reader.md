@@ -154,6 +154,16 @@ A [time correction](../README.md#offline-imports-and-time-corrections) identifie
 
 A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
 
+## Export attachments
+
+A file placeholder uses the native filename as its body. Photo placeholders use the empty body and the native photo count, so one grouped message retains a single occurrence ID. A stored row from the same sender in the same minute makes the photo ambiguous. Applying an import updates the room's attachment list without publishing placeholder messages.
+
+The [existing file pass](../README.md#files) keeps its permission checks and visible range. No extra driver call is made. For files, `MessageIndex::link` compares NFC names and canonical clocks across visible messages, stored file messages and unfiled requests. Only a single filed candidate can receive a link. Live `Save` rows have no calendar date. Already linked requests still compete, so a recurring filename at the same clock time can remain unlinked even on different days.
+
+For a late link, compare absolute UTC minutes before checking uniqueness. A known send minute later than the capture minute rules out the candidate, even when the capture lacks a readable clock. An undated live row can block a late link but cannot receive one. A stored estimate can block any capture with that filename because the read clock does not establish the send clock. Readers count a later link for the same saved path and capture time once. Photo links come only from the existing experimental capture path. The room list changes only after an eligible, complete pass with no pending save and a successful file state write.
+
+A file is `expired` only when its matching row shows a past expiry date. Older attachments beyond the range shown when the room opens are `unavailable`. The relay stops waiting in either case. An unavailable request can still account for a later save, so it continues to block an ambiguous link. Only a confirmed expiry removes an unfiled request from consideration.
+
 ## Room list
 
 - The title is the first label of a row that is neither a count nor a date.

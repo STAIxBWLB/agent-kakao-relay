@@ -3,6 +3,7 @@
 use crate::{
     atomic_file,
     config::Config,
+    files::outstanding,
     kakao::{self, normalize_hash_input, RawMessage},
     poller, recover, repair, rooms, state,
 };
@@ -68,6 +69,7 @@ pub struct Report {
     pub times: usize,
     pub resaves: usize,
     pub written: usize,
+    pub attachments: outstanding::Counts,
 }
 
 const TIME_SCHEMA: &str = "kakao-time/v1";
@@ -306,8 +308,8 @@ fn run(
     let first = history.iter().map(|old| minute(old.sent_at)).min();
     let last = history.iter().map(|old| minute(old.sent_at)).max();
     times.supplement(&mut history);
-    // Use the poller's complete transcript for occurrence numbering. A
-    // placeholder or notice must never take a text occurrence.
+    // Use native bodies when numbering the transcript. A photo has its
+    // own count-prefixed time key, a file uses the visible filename.
     let mut raw = Vec::new();
     let mut input = Vec::new();
     for record in records {
@@ -329,8 +331,7 @@ fn run(
         if !in_range {
             report.out_of_range += 1;
         }
-        if record.kind != Kind::Text
-            || record.may_be_cut
+        if record.may_be_cut
             || sender == kakao::UNKNOWN_AUTHOR
             || (sender == kakao::SELF_AUTHOR && sender != own)
             || normalize_hash_input(&record.text).is_empty()
@@ -338,11 +339,24 @@ fn run(
             report.ambiguous += usize::from(in_range);
             continue;
         }
-        let Some(body) = identity_body(&record.text) else {
+        let photos = record.photo_count();
+        let body = match record.kind {
+            Kind::Text => identity_body(&record.text),
+            Kind::FilePlaceholder => {
+                let name = record.text.strip_prefix("File: ").unwrap_or(&record.text);
+                (!name.trim().is_empty()).then(|| name.to_owned())
+            }
+            _ if (1..=30).contains(&photos) => Some(String::new()),
+            _ => None,
+        };
+        let Some(body) = body else {
             report.ambiguous += usize::from(in_range);
             continue;
         };
         raw.push(RawMessage {
+            has_image: photos != 0,
+            image_count: photos,
+            has_attachment: record.kind == Kind::FilePlaceholder,
             author: if sender == own {
                 kakao::SELF_AUTHOR.into()
             } else {
@@ -366,12 +380,25 @@ fn run(
     );
     let mut rows = Vec::with_capacity(input.len());
     drop(raw);
-    for (file, &(sent, record, in_range)) in filing.into_iter().zip(&input) {
+    let mut requests = Vec::new();
+    let mut text_input = Vec::new();
+    for (file, (sent, record, in_range)) in filing.into_iter().zip(input) {
         if file.envelope.message.sent_at_estimated {
             return Err(
                 "Unusable local date or time. Check the time zone and export dates.".into(),
             );
         }
+        if record.kind != Kind::Text {
+            if in_range {
+                requests.push(outstanding::Request {
+                    message: file.envelope.message,
+                    sent,
+                    count: record.photo_count(),
+                });
+            }
+            continue;
+        }
+        text_input.push((sent, record.precision));
         let mut row = recover::Row::new(file, sent, false, false, in_range);
         row.restore_export_text(&record.text);
         rows.push(row);
@@ -382,7 +409,7 @@ fn run(
     report.ambiguous += matches.ambiguous;
     report.resaves = matches.resaves;
     let mut additions = Vec::new();
-    for (row, (sent, record, _)) in rows.iter_mut().zip(input) {
+    for (row, (sent, precision)) in rows.iter_mut().zip(text_input) {
         if !row.candidate {
             continue;
         }
@@ -392,7 +419,6 @@ fn run(
             report.matched += 1;
             if old.sent_at_estimated {
                 let local = sent.to_zoned_datetime(zone.clone());
-                let precision = record.precision;
                 additions.push(TimeRecord {
                     schema: TIME_SCHEMA.into(),
                     message_id: old.id.clone(),
@@ -418,6 +444,24 @@ fn run(
             recover::Mode::Import,
         ));
         report.ambiguous += sibling.ambiguous;
+    }
+    let attachments = if requests.is_empty() {
+        None
+    } else {
+        let (plan, digest) = outstanding::plan(
+            &root,
+            slug,
+            zone,
+            &history,
+            &other,
+            requests,
+            &mut report.attachments,
+        )?;
+        evidence.push(digest);
+        Some(plan)
+    };
+    if let Some(plan) = &attachments {
+        unused.retain(|old| !plan.includes(&old.id));
     }
     report.conflicts = recover::screen_conflicts(&mut rows, &unused);
     report.stored_only = unused.len() - report.conflicts;
@@ -456,6 +500,9 @@ fn run(
     if let Some(id) = reviewed {
         if id != report.plan_id {
             return Err("The import plan has changed. Run the preview again.".into());
+        }
+        if let Some(plan) = attachments {
+            plan.apply(&root, slug)?;
         }
         times.append(&room, &additions)?;
         for envelope in missing {

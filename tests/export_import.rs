@@ -564,22 +564,27 @@ fn previews_non_text_and_indistinguishable_estimates_are_never_published() {
     rig.seed("repeat", true, 1);
     rig.seed("repeat", true, 2);
     let mut records = vec![record("shortened but complete"), record("repeat")];
-    for kind in [
-        Kind::Notice,
-        Kind::FilePlaceholder,
-        Kind::PhotoPlaceholder,
-        Kind::Unknown,
+    for (kind, label) in [
+        (Kind::Notice, "notice"),
+        (Kind::FilePlaceholder, "File: test-z.pdf"),
+        (Kind::PhotoPlaceholder, "Photo"),
+        (Kind::Unknown, "unknown"),
     ] {
         records.push(ExportRecord {
             kind,
-            ..record("label")
+            ..record(label)
         });
     }
     let before = rig.snapshot();
     let preview = rig.preview(&records);
     assert_eq!(
         (preview.ambiguous, preview.missing, preview.times),
-        (records.len(), 0, 0)
+        (4, 0, 0)
+    );
+    let attachments = &preview.attachments;
+    assert_eq!(
+        (attachments.files, attachments.photos, attachments.ambiguous),
+        (1, 0, 1)
     );
     rig.apply(&records, &preview.plan_id).unwrap();
     assert_eq!(rig.snapshot(), before);
@@ -1311,5 +1316,497 @@ mod parser {
         drop(file);
         fs::write(&path, format!("{}{}", header(), DELETED.repeat(COUNT + 1))).unwrap();
         assert!(read(&path, &TimeZone::UTC, false).is_err());
+    }
+}
+
+mod attachments {
+    use super::*;
+    use std::collections::BTreeSet;
+    use unicode_normalization::UnicodeNormalization;
+
+    fn room() -> Rig {
+        let rig = Rig::new();
+        rig.seed("lower bound", false, 1);
+        rig.seed("upper bound", true, 1);
+        rig
+    }
+
+    fn placeholder(kind: Kind, label: &str, minute: i64) -> ExportRecord {
+        ExportRecord {
+            kind,
+            sent_at: Some(
+                MIDNIGHT.parse::<Timestamp>().unwrap() + SignedDuration::from_secs(60 * minute),
+            ),
+            precision: Precision::Second,
+            ..record(label)
+        }
+    }
+
+    fn file(name: &str, minute: i64) -> ExportRecord {
+        placeholder(Kind::FilePlaceholder, &format!("File: {name}"), minute)
+    }
+
+    fn ledger(rig: &Rig) -> PathBuf {
+        rig.config
+            .sync_root()
+            .join("messages")
+            .join(SLUG)
+            .join("attachments.jsonl")
+    }
+
+    fn entries(rig: &Rig) -> Vec<Value> {
+        fs::read_to_string(ledger(rig))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn native_file(rig: &Rig, name: &str, at: &str, occurrence: u32) -> String {
+        native_file_on(rig, name, "2026-09-11", at, occurrence)
+    }
+
+    fn native_file_on(rig: &Rig, name: &str, day: &str, at: &str, occurrence: u32) -> String {
+        let raw = RawMessage {
+            author: OTHER.into(),
+            body: name.into(),
+            has_attachment: true,
+            attachment_count: 1,
+            attachment_names: vec![name.into()],
+            date: Some(day.into()),
+            time_raw: at.into(),
+            ..Default::default()
+        };
+        let envelope = kakao::build_envelope(
+            ROOM,
+            SLUG,
+            &raw,
+            &rig.config.now(),
+            occurrence,
+            kakao::ENGINE_NATIVE,
+        );
+        poller::write_envelope(&rig.config.sync_root(), &envelope).unwrap();
+        envelope.message.id
+    }
+
+    fn saved(rig: &Rig, name: &str, time: &str) -> PathBuf {
+        let path = rig.tmp.path().join(name);
+        fs::write(&path, b"fixture").unwrap();
+        let capture = json!({
+            "schema": "kakao-file/v1", "chat": ROOM, "room_slug": SLUG, "sender": OTHER,
+            "name": name, "size_label": "7 B", "size_bytes": 7, "expiry": null, "time_raw": time,
+            "saved_path": path, "captured_at": "2026-09-11T00:04:00+09:00",
+            "adopted": false, "extension": {"source": "synthetic", "version": 1}
+        });
+        let manifest = rig.config.sync_root().join("media/captured.jsonl");
+        // Preserve the original bytes even when re-encoding would lose spaces.
+        fs::write(&manifest, format!("  {capture}  \n")).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn pending_ids_preserve_repeated_photos_and_count_a_group_as_one_message() {
+        let rig = room();
+        let photo = placeholder(Kind::PhotoPlaceholder, "Photo", 1);
+        let rows = [
+            file("test-z.pdf", 1),
+            photo.clone(),
+            photo,
+            placeholder(Kind::GroupedPhotos(3), "3 photos", 1),
+        ];
+        let before = rig.snapshot();
+        let dry = rig.preview(&rows);
+        let counts = &dry.attachments;
+        assert_eq!((counts.files, counts.photos, counts.ambiguous), (1, 5, 0));
+        assert_eq!((counts.expired, counts.unavailable, dry.missing), (0, 0, 0));
+        assert!(!format!("{dry:?}").contains("test-z.pdf"));
+        assert!(!ledger(&rig).exists());
+        assert_eq!(rig.apply(&rows, &dry.plan_id).unwrap().written, 0);
+        let pending = entries(&rig);
+        assert_eq!(pending.len(), 4);
+        let mut ids = BTreeSet::new();
+        let mut photos = Vec::new();
+        for entry in &pending {
+            let id = entry["message_id"].as_str().unwrap();
+            assert!(!id.is_empty() && ids.insert(id));
+            assert_eq!(entry["status"], "pending");
+            assert_eq!(entry["sent_at"], "2026-09-11T00:01:00+09:00");
+            if entry["name"].is_null() {
+                photos.push(entry["count"].as_u64().unwrap());
+            } else {
+                assert_eq!(entry["name"], "test-z.pdf");
+                assert_eq!(entry["count"], 1);
+            }
+        }
+        photos.sort_unstable();
+        assert_eq!(photos, [1, 1, 3]);
+        for (name, count, occurrence) in [("test-z.pdf", 0, 1), ("", 1, 1), ("", 1, 2), ("", 3, 1)]
+        {
+            let raw = RawMessage {
+                author: OTHER.into(),
+                body: name.into(),
+                has_image: count != 0,
+                image_count: count,
+                has_attachment: count == 0,
+                date: Some("2026-09-11".into()),
+                time_raw: "12:01 AM".into(),
+                ..Default::default()
+            };
+            let expected = kakao::build_envelope(
+                ROOM,
+                SLUG,
+                &raw,
+                &rig.config.now(),
+                occurrence,
+                kakao::ENGINE_NATIVE,
+            );
+            assert!(ids.contains(expected.message.id.as_str()));
+        }
+        let again = rig.preview(&rows);
+        rig.apply(&rows, &again.plan_id).unwrap();
+        assert_eq!(entries(&rig), pending);
+        assert_eq!(rig.snapshot(), before);
+    }
+
+    #[test]
+    fn importing_again_does_not_reopen_expired_or_unavailable_requests() {
+        let rig = room();
+        let rows = [
+            file("test-z.pdf", 1),
+            placeholder(Kind::GroupedPhotos(3), "3 photos", 2),
+        ];
+        rig.apply(&rows, &rig.preview(&rows).plan_id).unwrap();
+        // Model a completed collection pass, without opening a room.
+        let mut settled = entries(&rig);
+        let mut bytes = Vec::new();
+        for item in &mut settled {
+            let status = if item["name"].is_null() {
+                "unavailable"
+            } else {
+                "expired"
+            };
+            item["status"] = status.into();
+            serde_json::to_writer(&mut bytes, item).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(ledger(&rig), &bytes).unwrap();
+        let dry = rig.preview(&rows);
+        let counts = &dry.attachments;
+        assert_eq!(
+            (
+                counts.files,
+                counts.photos,
+                counts.expired,
+                counts.unavailable
+            ),
+            (0, 0, 1, 3)
+        );
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(entries(&rig), settled);
+    }
+
+    #[test]
+    fn same_minute_row_in_a_previous_folder_makes_the_photo_ambiguous() {
+        let rig = Rig::new();
+        rig.seed("upper bound", true, 1);
+        rig.seed_in(ROOM, "old-z", "possible photo", false, 1);
+        let mut different = placeholder(Kind::PhotoPlaceholder, "Photo", 0);
+        different.sender = Some("sender-y".into());
+        let rows = [placeholder(Kind::PhotoPlaceholder, "Photo", 0), different];
+        let since = Some(date(2026, 9, 11));
+        let dry = plan(&rig.config, &rig.state, SLUG, &rows, since).unwrap();
+        assert_eq!((dry.attachments.ambiguous, dry.attachments.photos), (1, 1));
+        apply(&rig.config, &rig.state, SLUG, &rows, since, &dry.plan_id).unwrap();
+        assert_eq!(entries(&rig).len(), 1);
+    }
+
+    #[test]
+    fn late_links_respect_the_absolute_capture_minute_even_without_a_clock() {
+        for (at, raw, expected) in [
+            ("2026-09-01T00:01:15+09:00", Some("00:01"), 0),
+            ("2026-09-01T00:01:15+09:00", None, 0),
+            ("2026-09-10T15:00:59.999Z", Some("00:01"), 0),
+            ("2026-09-10T15:01:00Z", Some("00:01"), 1),
+            ("2026-09-12T00:04:00+09:00", None, 1),
+        ] {
+            let rig = room();
+            let name = "recurring-z.pdf";
+            let id = native_file(&rig, name, "12:01 AM", 1);
+            let mut row = file(name, 1);
+            row.sent_at = Some("2026-09-11T00:01:45+09:00".parse().unwrap());
+            let rows = [row];
+            let manifest = saved(&rig, name, "00:01");
+            let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            capture["captured_at"] = at.into();
+            capture["time_raw"] = raw.into();
+            let before = format!("{capture}\n");
+            fs::write(&manifest, &before).unwrap();
+            let dry = rig.preview(&rows);
+            let c = &dry.attachments;
+            assert_eq!(
+                (c.links, c.unlinked, c.files),
+                (expected, 1 - expected, 1 - expected),
+                "{at}"
+            );
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            let after = fs::read_to_string(&manifest).unwrap();
+            if expected == 0 {
+                assert_eq!(after, before);
+                assert_eq!(entries(&rig)[0]["status"], "pending");
+            } else {
+                let link: Value =
+                    serde_json::from_str(after.strip_prefix(&before).unwrap()).unwrap();
+                assert_eq!(link["message_id"], id);
+            }
+            assert_eq!(rig.preview(&rows).attachments.links, 0);
+        }
+    }
+
+    #[test]
+    fn only_messages_already_sent_can_compete_for_a_late_link() {
+        for clock in [Some("00:01"), None] {
+            let rig = room();
+            let name = "recurring-z.pdf";
+            let early = native_file_on(&rig, name, "2026-09-01", "12:01 AM", 1);
+            let late = native_file(&rig, name, "12:01 AM", 1);
+            let rows = [file(name, 1 - 10 * 1440), file(name, 1)];
+            let manifest = saved(&rig, name, "00:01");
+            let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            capture["time_raw"] = clock.into();
+            capture["captured_at"] = "2026-09-01T00:01:00+09:00".into();
+            let before = format!("  {capture}  \n");
+            fs::write(&manifest, &before).unwrap();
+            let dry = rig.preview(&rows);
+            let counts = &dry.attachments;
+            assert_eq!((counts.links, counts.unlinked, counts.files), (1, 0, 1));
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            let after = fs::read_to_string(&manifest).unwrap();
+            let link: Value = serde_json::from_str(after.strip_prefix(&before).unwrap()).unwrap();
+            capture["message_id"] = early.into();
+            assert_eq!(link, capture);
+            assert!(entries(&rig)
+                .iter()
+                .any(|item| item["message_id"] == late && item["status"] == "pending"));
+            assert_eq!(rig.preview(&rows).attachments.links, 0);
+        }
+    }
+
+    #[test]
+    fn an_estimated_namesake_with_a_different_read_clock_blocks_a_late_link() {
+        let rig = room();
+        let name = "estimated-z.pdf";
+        native_file(&rig, name, "12:01 AM", 1);
+        // Another sender keeps the estimate out of the export row match.
+        // The saved file has no reliable sender or send date.
+        let path = rig.seed_in(ROOM, SLUG, "estimate", true, 1);
+        let mut envelope: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope["message"]["attachments"] = json!([{"type":"file","name":name}]);
+        envelope["message"]["sender"] = "other-z".into();
+        envelope["message"]["text"] = name.into();
+        fs::write(path, envelope.to_string()).unwrap();
+        let rows = [file(name, 1)];
+        let manifest = saved(&rig, name, "00:01");
+        let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        capture["sender"] = Value::Null;
+        let before = format!("{capture}\n");
+        fs::write(&manifest, &before).unwrap();
+        let dry = rig.preview(&rows);
+        let counts = &dry.attachments;
+        assert_eq!((counts.links, counts.unlinked, counts.files), (0, 1, 1));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+        assert_eq!(entries(&rig)[0]["status"], "pending");
+    }
+
+    #[test]
+    fn estimated_file_is_ambiguous_only_if_the_read_could_have_seen_it() {
+        for (captured, ambiguous) in [
+            ("2026-09-11T00:02:00+09:00", 1),
+            ("2026-09-11T00:01:15+09:00", 1),
+            ("2026-09-11T00:01:14+09:00", 0),
+            ("2026-09-10T23:59:59+09:00", 0),
+        ] {
+            let rig = room();
+            let name = "estimated-z.pdf";
+            let path = rig.seed_in(ROOM, SLUG, name, true, 1);
+            let mut envelope: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            envelope["message"]["attachments"] = json!([{"type":"file","name":name,"path":null}]);
+            envelope["message"]["sent_at"] = captured.into();
+            envelope["message"]["captured_at"] = captured.into();
+            fs::write(path, envelope.to_string()).unwrap();
+            let manifest = saved(&rig, name, "00:01");
+            let mut saved: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            saved["message_id"] = envelope["message"]["id"].clone();
+            fs::write(&manifest, saved.to_string()).unwrap();
+            let mut row = file(name, 1);
+            row.sent_at = Some("2026-09-11T00:01:15+09:00".parse().unwrap());
+            let rows = [row];
+            let dry = rig.preview(&rows);
+            assert_eq!(
+                (dry.attachments.ambiguous, dry.attachments.files),
+                (ambiguous, 1 - ambiguous),
+                "{captured}"
+            );
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(ledger(&rig).exists(), ambiguous == 0);
+            assert_eq!(fs::read_to_string(manifest).unwrap(), saved.to_string());
+        }
+    }
+
+    #[test]
+    fn link_uses_nfc_name_and_clock_and_appends_once_even_after_an_interruption() {
+        let rig = room();
+        let name = "café-z.pdf";
+        let expected = native_file(&rig, name, "12:01 AM", 1);
+        native_file(&rig, name, "12:02 AM", 1);
+        let rows = [file(name, 1), file(name, 2)];
+        let stale = rig.preview(&rows);
+        let manifest = saved(&rig, &name.nfd().collect::<String>(), "00:01");
+        let prefix = fs::read(&manifest).unwrap();
+        assert!(rig.apply(&rows, &stale.plan_id).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), prefix);
+        let dry = rig.preview(&rows);
+        assert_eq!((dry.attachments.links, dry.attachments.unlinked), (1, 0));
+
+        if !rustix::process::geteuid().is_root() {
+            let path = ledger(&rig);
+            let folder = path.parent().unwrap();
+            let mode = fs::metadata(folder).unwrap().permissions();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+            let stopped = rig.apply(&rows, &dry.plan_id);
+            fs::set_permissions(folder, mode).unwrap();
+            assert!(stopped.is_err());
+            assert!(!path.exists());
+            assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 2);
+        }
+        let retry = rig.preview(&rows);
+        rig.apply(&rows, &retry.plan_id).unwrap();
+        let linked = fs::read(&manifest).unwrap();
+        let suffix = linked.strip_prefix(prefix.as_slice()).unwrap();
+        assert_eq!(suffix.iter().filter(|&&b| b == b'\n').count(), 1);
+        let mut original: Value = serde_json::from_slice(&prefix).unwrap();
+        original["message_id"] = expected.clone().into();
+        assert_eq!(serde_json::from_slice::<Value>(suffix).unwrap(), original);
+        let after = entries(&rig);
+        assert!(after
+            .iter()
+            .any(|entry| entry["status"] == "linked" && entry["message_id"] == expected));
+        let again = rig.preview(&rows);
+        assert_eq!(again.attachments.links, 0);
+        rig.apply(&rows, &again.plan_id).unwrap();
+        assert_eq!(fs::read(manifest).unwrap(), linked);
+        assert_eq!(entries(&rig), after);
+    }
+
+    #[test]
+    fn an_unfiled_repeat_blocks_the_other_occurrence_and_keeps_its_own_id() {
+        let rig = room();
+        let name = "test-z.pdf";
+        let id = native_file(&rig, name, "12:01 AM", 1);
+        let rows = vec![file(name, 1); 2];
+        let manifest = saved(&rig, name, "00:01");
+        let prefix = fs::read(&manifest).unwrap();
+        let dry = rig.preview(&rows);
+        assert_eq!(
+            (
+                dry.attachments.files,
+                dry.attachments.links,
+                dry.attachments.unlinked
+            ),
+            (2, 0, 1)
+        );
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        let items = entries(&rig);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|item| item["message_id"] == id));
+        assert_eq!(fs::read(manifest).unwrap(), prefix);
+    }
+
+    fn later_match_with_unfiled_occurrence(status: &str) {
+        let rig = room();
+        let name = "later-z.pdf";
+        let rows = vec![file(name, 1); 2];
+        rig.apply(&rows, &rig.preview(&rows).plan_id).unwrap();
+        let id = native_file(&rig, name, "12:01 AM", 1);
+        let manifest = saved(&rig, name, "00:01");
+        let prefix = fs::read(&manifest).unwrap();
+        let blocked = rig.preview(&rows);
+        assert_eq!(blocked.attachments.links, 0);
+        let mut data = String::new();
+        for mut item in entries(&rig) {
+            if item["message_id"] != id {
+                item["status"] = status.into();
+            }
+            data.push_str(&format!("{item}\n"));
+        }
+        fs::write(ledger(&rig), &data).unwrap();
+        assert!(rig.apply(&rows, &blocked.plan_id).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), prefix);
+        let dry = rig.preview(&rows);
+        if status == "unavailable" {
+            assert_eq!((dry.attachments.links, dry.attachments.unavailable), (0, 1));
+            assert_eq!(dry.attachments.unlinked, 1);
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(fs::read(&manifest).unwrap(), prefix);
+            return;
+        }
+        assert_eq!((dry.attachments.links, dry.attachments.expired), (1, 1));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(rig.preview(&rows).attachments.links, 0);
+        let linked = fs::read(&manifest).unwrap();
+        let entry: Value =
+            serde_json::from_slice(linked.strip_prefix(prefix.as_slice()).unwrap()).unwrap();
+        assert_eq!(entry["message_id"], id);
+    }
+
+    #[test]
+    fn an_expired_unfiled_occurrence_does_not_block_a_later_unique_match() {
+        later_match_with_unfiled_occurrence("expired");
+    }
+
+    #[test]
+    fn an_unavailable_unfiled_occurrence_still_blocks_a_later_match() {
+        later_match_with_unfiled_occurrence("unavailable");
+    }
+
+    #[test]
+    fn a_different_import_cannot_link_an_earlier_request() {
+        let rig = room();
+        let name = "test-z.pdf";
+        let first = [file(name, 1)];
+        rig.apply(&first, &rig.preview(&first).plan_id).unwrap();
+        native_file(&rig, name, "12:01 AM", 1);
+        let manifest = saved(&rig, name, "00:01");
+        let prefix = fs::read(&manifest).unwrap();
+        let rows = [file("test-y.pdf", 2)];
+        let dry = rig.preview(&rows);
+        assert_eq!(dry.attachments.links, 0);
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(fs::read(manifest).unwrap(), prefix);
+        assert_eq!(rig.preview(&first).attachments.links, 1);
+    }
+
+    #[test]
+    fn no_link_without_a_unique_stored_file_at_the_right_time() {
+        let name = "test-z.pdf";
+        for (saved_name, time, candidates) in [
+            (name, "00:01", 0),
+            (name, "00:01", 2),
+            (name, "00:02", 1),
+            ("different-z.pdf", "00:01", 1),
+        ] {
+            let rig = room();
+            for occurrence in 1..=candidates {
+                native_file(&rig, name, "12:01 AM", occurrence);
+            }
+            let rows = vec![file(name, 1); candidates.max(1) as usize];
+            let manifest = saved(&rig, saved_name, time);
+            let prefix = fs::read(&manifest).unwrap();
+            let dry = rig.preview(&rows);
+            assert_eq!((dry.attachments.links, dry.attachments.unlinked), (0, 1));
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            assert_eq!(fs::read(manifest).unwrap(), prefix);
+        }
     }
 }

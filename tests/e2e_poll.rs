@@ -617,12 +617,22 @@ fn poll_once_skips_files_when_the_ui_is_disabled() {
     let client = KakaoClient::new(driver);
     let mut runtime = RuntimeInfo::default();
 
+    let room = sync_root
+        .join("messages")
+        .join(agent_kakao_relay::rooms::slugify_base(TEST_ROOM));
+    fs::create_dir_all(&room).unwrap();
+    let list = room.join("attachments.jsonl");
+    let pending = r#"{"message_id":"sample","name":"test-z.pdf","sent_at":"2026-09-11T09:11:00Z","count":1,"status":"pending"}"#;
+    fs::write(&list, pending).unwrap();
+
     let report = poll_once(&config, &client, &state_dir, &mut runtime);
 
     assert_eq!(report.rooms.len(), 1);
     assert_eq!(report.rooms[0].chat, TEST_ROOM);
     assert_eq!(report.rooms[0].read, 3, "message reads are unaffected");
     assert_eq!(report.rooms[0].files, 0, "no real window to capture from");
+    assert_eq!(fs::read_to_string(list).unwrap(), pending);
+    assert!(!sync_root.join("media/captured.jsonl").exists());
     // AGENT_KAKAO_RELAY_NO_UI skips the file pass entirely, so no ring is
     // written; the cycle itself must still complete with files == 0.
     assert!(
