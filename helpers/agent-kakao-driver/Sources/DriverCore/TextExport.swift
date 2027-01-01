@@ -213,7 +213,11 @@ public struct ExportNode<Element> {
     /// Recheck the actual element immediately before AXPress. An element
     /// can be reused by the application while its neighbours are read.
     public func allows(_ action: ExportPress) -> Bool {
-        guard enabled, role == (action == .settings ? "AXMenuItem" : "AXButton") else {
+        enabled && matches(action)
+    }
+
+    private func matches(_ action: ExportPress) -> Bool {
+        guard role == (action == .settings ? "AXMenuItem" : "AXButton") else {
             return false
         }
         if subrole == "AXCloseButton" { return action == .close && labels.isEmpty }
@@ -225,11 +229,22 @@ public struct ExportNode<Element> {
         }
     }
 
-    private func control(_ action: ExportPress) -> Self? {
+    private func candidates(_ action: ExportPress) -> [Self] {
         let role = action == .settings ? "AXMenuItem" : "AXButton"
-        let matches = all.filter { $0.role == role && $0.labels.contains(action.rawValue) }
-        guard matches.count == 1, let target = matches.first, target.allows(action) else { return nil }
+        return all.filter { $0.role == role && $0.labels.contains(action.rawValue) }
+    }
+
+    private func control(_ action: ExportPress) -> Self? {
+        let targets = candidates(action)
+        guard targets.count == 1, let target = targets.first, target.allows(action) else { return nil }
         return target
+    }
+
+    /// A correctly identified button can still be disabled while the pane loads.
+    private func readyTarget(_ action: ExportPress) throws -> Element {
+        guard matches(action) else { throw ExportReadError.mismatch }
+        guard enabled else { throw ExportReadError.incomplete }
+        return element
     }
 
     private func shows(_ label: String) -> Bool {
@@ -424,13 +439,10 @@ extension ExportNode {
         guard sheets.isEmpty, panes.count <= 2, room != "Chatroom Information", room != "Chatroom Settings"
         else { throw ExportReadError.mismatch }
         guard shows("Chatroom Information") else { throw ExportReadError.incomplete }
-        let names = all.filter {
-            ["AXStaticText", "AXTextField"].contains($0.role)
-        }.compactMap { $0.value ?? $0.title }.filter {
-            !$0.isEmpty && $0 != "Chatroom Settings" && $0 != "Chatroom Information"
-        }
-        guard !names.isEmpty else { throw ExportReadError.incomplete }
-        guard names.contains(room) else { throw ExportReadError.mismatch }
+        // There is no verified title field. Other labels may load first.
+        guard all.contains(where: {
+            ["AXStaticText", "AXTextField"].contains($0.role) && ($0.value ?? $0.title) == room
+        }) else { throw ExportReadError.incomplete }
         guard panes.count == 2, let window = frame,
             let first = panes[0].frame, let second = panes[1].frame
         else { throw ExportReadError.incomplete }
@@ -440,22 +452,21 @@ extension ExportNode {
             first.minX < second.maxX, second.minX < first.maxX
         else { throw ExportReadError.mismatch }
         let lower = panes[first.minY > second.minY ? 0 : 1]
-        guard lower.allows(.pane) else { throw ExportReadError.mismatch }
-        return lower.element
+        return try lower.readyTarget(.pane)
     }
 
     public func observeDocument() throws -> Element {
         try checkSettings()
-        let buttons = all.filter { $0.role == "AXButton" && $0.labels.contains(ExportPress.document.rawValue) }
+        let buttons = candidates(.document)
         let headings = all.filter { $0.role == "AXStaticText" && ($0.value ?? $0.title) == "Save Messages as Documents" }
         guard sheets.isEmpty, buttons.count <= 1, headings.count <= 1 else { throw ExportReadError.mismatch }
         guard let box = buttons.first?.frame, let heading = headings.first?.frame
         else { throw ExportReadError.incomplete }
         let areas = all.filter { $0.role == "AXScrollArea" && $0.shows("Save Messages as Documents") }
-        guard areas.count == 1, let button = areas[0].control(.document),
-            !box.isEmpty, !heading.isEmpty, box.minY >= heading.minY
+        guard areas.count == 1, !box.isEmpty, !heading.isEmpty, box.minY >= heading.minY,
+            let button = areas[0].candidates(.document).first
         else { throw ExportReadError.mismatch }
-        return button.element
+        return try button.readyTarget(.document)
     }
 
     public func observePanel(_ request: TextExportRequest) throws -> ExportPanel<Element> {
@@ -467,33 +478,31 @@ extension ExportNode {
         guard fields.count <= 1, folders.count <= 1 else { throw ExportReadError.mismatch }
         if let field = fields.first, field.role != "AXTextField" { throw ExportReadError.mismatch }
         if let popup = folders.first, popup.role != "AXPopUpButton" { throw ExportReadError.mismatch }
-        for action in [ExportPress.save, .cancel] {
-            guard sheet.all.filter({ $0.role == "AXButton" && $0.labels.contains(action.rawValue) }).count <= 1
-            else { throw ExportReadError.mismatch }
-        }
+        let saves = sheet.candidates(.save)
+        let cancels = sheet.candidates(.cancel)
+        guard saves.count <= 1, cancels.count <= 1 else { throw ExportReadError.mismatch }
         guard let stem = fields.first?.value, !stem.isEmpty else { throw ExportReadError.incomplete }
         guard let filename = request.filename(stem) else { throw ExportReadError.mismatch }
-        guard let popup = folders.first, let folder = popup.value ?? popup.title, !folder.isEmpty,
-            sheet.all.contains(where: { $0.role == "AXButton" })
+        guard let popup = folders.first, let folder = popup.value ?? popup.title, !folder.isEmpty
         else { throw ExportReadError.incomplete }
         if folder != (request.folder as NSString).lastPathComponent {
-            guard let cancel = sheet.control(.cancel) else { throw ExportReadError.mismatch }
-            return .cancel(cancel.element)
+            guard let cancel = cancels.first else { throw ExportReadError.incomplete }
+            return .cancel(try cancel.readyTarget(.cancel))
         }
-        guard let save = sheet.control(.save) else { throw ExportReadError.mismatch }
-        return .save(save.element, filename: filename)
+        guard let save = saves.first else { throw ExportReadError.incomplete }
+        return .save(try save.readyTarget(.save), filename: filename)
     }
 
     public func observeCompletion() throws -> Element {
         try checkSettings()
-        // The save panel may still be leaving, or the progress sheet may
-        // not yet have reached 100%. Never treat either as completion.
+        // At 100% the sheet may still show Cancel or be waiting for the
+        // success text and an enabled OK. Only the final state permits OK.
         guard let sheet = sheets.first, sheet.identifier != "save-panel" else { throw ExportReadError.incomplete }
         let buttons = sheet.all.filter { $0.role == "AXButton" }
         guard buttons.count <= 1 else { throw ExportReadError.mismatch }
-        guard sheet.shows("100%"), !buttons.isEmpty else { throw ExportReadError.incomplete }
-        guard sheet.shows("Successfully exported your chat history."), let ok = sheet.control(.ok)
-        else { throw ExportReadError.mismatch }
+        guard sheet.shows("100%"), sheet.shows("Successfully exported your chat history."),
+            let ok = sheet.control(.ok)
+        else { throw ExportReadError.incomplete }
         return ok.element
     }
 

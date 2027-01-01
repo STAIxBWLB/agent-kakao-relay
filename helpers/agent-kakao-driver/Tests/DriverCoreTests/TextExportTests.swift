@@ -270,7 +270,10 @@ private func check(_ tree: Tree) -> ExportCheck {
     #expect(settings([label(room), lower, upper]).paneButton(room: room) == nil)
     var disabled = lower
     disabled.enabled = false
-    #expect(settings(info + [disabled, upper]).paneButton(room: room) == nil)
+    let pending = settings(info + [disabled, upper])
+    #expect(pending.paneButton(room: room) == nil)
+    #expect(ExportObservation { try pending.observePane(room: room) } == .notReady)
+    #expect(ExportObservation { try pending.observePane(room: "Sample Y") } == .notReady)
     for forbidden in ["Restore", "Manage", "Chat Storage"] {
         var named = lower
         named.detail = forbidden
@@ -310,9 +313,19 @@ private func check(_ tree: Tree) -> ExportCheck {
     #expect(settings([marker, export]).documentButton() == nil)
     export.detail = "Manage"
     #expect(pane([marker, export]).documentButton() == nil)
+    #expect(ExportObservation { try pane([marker, export]).observeDocument() } == .refuse)
     export.detail = nil
     export.enabled = false
     #expect(pane([marker, export]).documentButton() == nil)
+    #expect(ExportObservation { try pane([marker, export]).observeDocument() } == .notReady)
+    var reads = 0
+    let result = waitForExport(until: threeObservations) {
+        reads += 1
+        export.enabled = reads > 1
+        return try pane([marker, export]).observeDocument()
+    }
+    #expect(result == .ready(export.element))
+    #expect(reads == 2)
 }
 
 @Test func savePanelConfirmsTheNameAndFolderAndOnlyCancelsAMismatch() {
@@ -321,9 +334,10 @@ private func check(_ tree: Tree) -> ExportCheck {
     var save = button("Save")
     save.identifier = "OKButton"
     let cancel = button("Cancel")
-    func panel(_ items: [Node]) -> ExportPanel<String>? {
-        settings([Node("panel", "AXSheet", identifier: "save-panel", children: items)]).panel(request)
+    func view(_ items: [Node]) -> Node {
+        settings([Node("panel", "AXSheet", identifier: "save-panel", children: items)])
     }
+    func panel(_ items: [Node]) -> ExportPanel<String>? { view(items).panel(request) }
     guard case .save("Save", let file) = panel([name, popup, save, cancel]) else {
         Issue.record("The verified save panel was refused")
         return
@@ -343,8 +357,31 @@ private func check(_ tree: Tree) -> ExportCheck {
     var wrong = name
     wrong.value = "KakaoTalk_Chat_Other_2026-09-11-09-05-04"
     #expect(panel([wrong, popup, save]) == nil)
-    save.enabled = false
-    #expect(panel([name, popup, save]) == nil)
+    var disabledSave = save
+    disabledSave.enabled = false
+    var disabledCancel = cancel
+    disabledCancel.enabled = false
+    for partial in [
+        [name, popup, cancel], [name, popup, disabledSave, cancel],
+        [name, other, save], [name, other, save, disabledCancel],
+    ] {
+        #expect(panel(partial) == nil)
+        #expect(ExportObservation { try view(partial).observePanel(request) } == .notReady)
+    }
+    let stages = [[name, popup, cancel], [name, popup, disabledSave, cancel], [name, popup, save, cancel]]
+    var reads = 0
+    let result = waitForExport(until: threeObservations) {
+        defer { reads += 1 }
+        return try view(stages[reads]).observePanel(request)
+    }
+    #expect(result == .ready(.save("Save", filename: stem + ".csv")))
+    #expect(reads == 3)
+    for invalid in [
+        [name, popup, save, disabledSave], [name, other, cancel, cancel],
+        [name, popup, button("Save")], [wrong, popup, disabledSave],
+    ] {
+        #expect(ExportObservation { try view(invalid).observePanel(request) } == .refuse)
+    }
 }
 
 @Test func completionAndCloseRequireDifferentReadsOfTheSameDialog() {
@@ -543,7 +580,6 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
 
 @Test func exportWaitsRefuseKnownMismatchesWithoutWaitingForAnotherRead() {
     let duplicates = settings([button("Save as a text file"), button("Save as a text file")])
-    let wrongRoom = settings([label("Chatroom Information"), label("Another room")])
     let wrongFile = settings([Node("sheet", "AXSheet", identifier: "save-panel", children: [
         Node("field", "AXTextField", identifier: "saveAsNameTextField", value: "KakaoTalk_Chat_Other_2026-09-11-09-05-04"),
     ])])
@@ -551,7 +587,7 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
     let duplicateClose = settings([Node("second", "AXButton", subrole: "AXCloseButton", enabled: true)])
     let readers: [() throws -> String] = [
         { try button("Menu").observeMenuItem(button: "original", status: 0) },
-        { try wrongRoom.observePane(room: room) },
+        { try settings([Node("unexpected", "AXSheet")]).observePane(room: room) },
         { try duplicates.observeDocument() },
         { _ = try wrongFile.observePanel(request); return "save" },
         { try duplicateOK.observeCompletion() },
@@ -578,6 +614,64 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
     #expect(ExportObservation { try button("Menu").observeMenuItem(button: "Menu", status: 0) } == .notReady)
 }
 
+@Test func firstPaneWaitsForTheExactTitleAndNeverSelectsFromOtherTextAlone() {
+    let wrongRoom = settings([
+        label("Chatroom Information"), label("Another room"),
+        Node("upper", "AXButton", enabled: true, frame: CGRect(x: 12, y: 50, width: 60, height: 30)),
+        Node("lower", "AXButton", enabled: true, frame: CGRect(x: 12, y: 100, width: 60, height: 30)),
+    ])
+    var reads = 0
+    let expired = waitForExport(until: threeObservations) {
+        reads += 1
+        return try wrongRoom.observePane(room: room)
+    }
+    #expect(expired == .notReady)
+    #expect(reads == 3)
+    #expect(wrongRoom.paneButton(room: room) == nil)
+    #expect(!confirmExportTarget("lower") { try wrongRoom.observePane(room: room) })
+
+    var complete = wrongRoom
+    complete.children.append(label(room))
+    reads = 0
+    let result = waitForExport(until: threeObservations) {
+        reads += 1
+        return try (reads == 1 ? wrongRoom : complete).observePane(room: room)
+    }
+    #expect(result == .ready("lower"))
+    #expect(reads == 2)
+    #expect(confirmExportTarget("lower") { try complete.observePane(room: room) })
+}
+
+@Test func completionWaitNeedsTheSuccessTextAndAnEnabledOKEvenAt100Percent() {
+    let done = label("Successfully exported your chat history.")
+    let ok = button("OK")
+    var disabled = ok
+    disabled.enabled = false
+    func sheet(_ controls: [Node]) -> Node {
+        settings([Node("progress", "AXSheet", children: [label("100%")] + controls)])
+    }
+    let finished = sheet([done, ok])
+    for partial in [[button("Cancel")], [done, button("Cancel")], [ok], [done], [done, disabled]] {
+        let pending = sheet(partial)
+        var reads = 0
+        let result = waitForExport(until: threeObservations) {
+            reads += 1
+            return try (reads == 1 ? pending : finished).observeCompletion()
+        }
+        #expect(result == .ready("OK"))
+        #expect(reads == 2)
+        #expect(waitForExport(until: threeObservations) { try pending.observeCompletion() } == .notReady)
+        #expect(!confirmExportTarget("OK") { try pending.observeCompletion() })
+    }
+    var reads = 0
+    let ambiguous = waitForExport(until: threeObservations) {
+        reads += 1
+        return try sheet([done, ok, button("Cancel")]).observeCompletion()
+    }
+    #expect(ambiguous == .refuse)
+    #expect(reads == 1)
+}
+
 @Test func exportWaitsRespectFocusTransitionsAndNeverHideAKnownMismatch() {
     let complete = settings([Node("sheet", "AXSheet", children: [
         label("100%"), label("Successfully exported your chat history."), button("OK")
@@ -594,8 +688,8 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
     #expect(!confirmExportTarget("OK") {
         try complete.focusedTarget(focus: { nil }) { try $0.observeCompletion() }
     })
-    let wrong = settings([label("Chatroom Information"), label("Another room")])
+    let duplicate = settings([Node("sheet", "AXSheet", children: [button("OK"), button("OK")])])
     #expect(ExportObservation {
-        try wrong.focusedTarget(focus: { nil }) { try $0.observePane(room: room) }
+        try duplicate.focusedTarget(focus: { nil }) { try $0.observeCompletion() }
     } == .refuse)
 }
