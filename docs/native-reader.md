@@ -154,6 +154,12 @@ A [time correction](../README.md#offline-imports-and-time-corrections) identifie
 
 A change to the rules for time, sender or text can therefore give an old message a new id, and the relay writes it again. Test such a change over several cycles, with failed writes, estimated times and a full read window.
 
+## Export attachments
+
+A file placeholder uses the native filename as its body. Photo placeholders use the empty body and the native photo count, so one grouped message retains a single occurrence ID. A stored row from the same sender in the same minute makes the photo ambiguous. Applying an import updates the room's attachment list without publishing placeholder messages.
+
+The [existing file pass](../README.md#files) keeps its permission checks and visible range. No extra driver call is made. For files, `MessageIndex::link` compares NFC names and canonical clocks across visible messages, stored file messages and pending occurrences. An unfiled occurrence can block a match. Only a single filed candidate can receive a link. Readers count a later link for the same saved path and capture time once. Photo links come only from the existing experimental capture path. An incomplete file pass cannot establish absence.
+
 ## Room list
 
 - The title is the first label of a row that is neither a count nor a date.

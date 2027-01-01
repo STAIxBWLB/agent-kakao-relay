@@ -1,0 +1,532 @@
+//! Offline attachment requests. No path here starts a download. A completed
+//! eligible room pass settles the requests against the existing manifest.
+use super::{current_captures, lock_manifest, Captured, MessageIndex};
+use crate::{atomic_file, import_export::Times, kakao, recover, repair::MANIFEST, state};
+use jiff::{tz::TimeZone, Timestamp};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{ErrorKind, Read, Write},
+    path::Path,
+};
+use unicode_normalization::UnicodeNormalization;
+
+const LIST: &str = "attachments.jsonl";
+const READ_ERROR: &str = "Cannot read attachment history. Check the room and media folders.";
+const WRITE_ERROR: &str =
+    "Cannot save attachment history. Check permissions and free space, then preview again.";
+
+#[derive(Default, Debug)]
+pub struct Counts {
+    pub files: usize,
+    pub photos: usize,
+    pub ambiguous: usize,
+    pub links: usize,
+    pub unlinked: usize,
+    pub expired: usize,
+    pub unavailable: usize,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Pending,
+    Linked,
+    Unlinked,
+    Expired,
+    Unavailable,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item {
+    message_id: String,
+    sent_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    count: u32,
+    status: Status,
+}
+
+type Items = BTreeMap<String, Item>;
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    if path.parent().is_some_and(Path::is_symlink) {
+        return Err(READ_ERROR.into());
+    }
+    let mut file = match atomic_file::open_regular(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(READ_ERROR.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| READ_ERROR)?;
+    Ok(bytes)
+}
+
+fn load(room: &Path) -> Result<(Vec<u8>, Items), String> {
+    let bytes = read(&room.join(LIST))?;
+    let mut items = Items::new();
+    for line in std::str::from_utf8(&bytes).map_err(|_| READ_ERROR)?.lines() {
+        let item: Item = serde_json::from_str(line).map_err(|_| READ_ERROR)?;
+        if state::parse_rfc3339(&item.sent_at).is_none()
+            || item.message_id.is_empty()
+            || item.count == 0
+            || item
+                .name
+                .as_ref()
+                .is_some_and(|name| name.is_empty() || item.count != 1)
+            || items.insert(item.message_id.clone(), item).is_some()
+        {
+            return Err(READ_ERROR.into());
+        }
+    }
+    Ok((bytes, items))
+}
+
+fn minute(sent: Timestamp) -> i64 {
+    sent.as_second().div_euclid(60)
+}
+
+fn names(old: &recover::Record) -> impl Iterator<Item = &str> {
+    old.attachments
+        .iter()
+        .filter(|a| a["type"] == "file")
+        .filter_map(|a| a["name"].as_str())
+}
+
+fn clock(sent: Timestamp, zone: &TimeZone) -> String {
+    sent.to_zoned_datetime(zone.clone())
+        .strftime("%H:%M")
+        .to_string()
+}
+
+// Include every stored candidate, even one outside this export. An
+// unfiled request can prevent a false positive but cannot be linked.
+fn add_candidates(
+    index: &mut MessageIndex,
+    history: &[recover::Record],
+    plan: &Plan,
+    zone: &TimeZone,
+) {
+    let relevant: HashSet<_> = plan
+        .active
+        .iter()
+        .filter_map(|id| plan.items[id].name.as_deref())
+        .collect();
+    let mut seen: HashSet<_> = index
+        .0
+        .iter()
+        .filter(|(name, _)| relevant.contains(name.as_str()))
+        .flat_map(|(name, rows)| {
+            rows.values()
+                .flatten()
+                .map(|(id, _)| (name.clone(), id.clone()))
+        })
+        .collect();
+    for old in history {
+        for name in names(old) {
+            let name: String = name.nfc().collect();
+            if relevant.contains(name.as_str()) && seen.insert((name.clone(), old.id.clone())) {
+                index.add(
+                    &name,
+                    &old.id,
+                    &clock(old.sent_at, zone),
+                    !old.sent_at_estimated,
+                );
+            }
+        }
+    }
+    for (id, item) in &plan.items {
+        if let Some(name) = &item.name {
+            if relevant.contains(name.as_str()) && seen.insert((name.clone(), id.clone())) {
+                let sent = state::parse_rfc3339(&item.sent_at).expect("validated attachment time");
+                index.add(name, id, &clock(sent, zone), false);
+            }
+        }
+    }
+}
+
+pub(crate) struct Plan {
+    before: Vec<u8>,
+    items: Items,
+    manifest: Vec<u8>,
+    links: Vec<Captured>,
+    active: HashSet<String>,
+}
+
+impl Plan {
+    fn open(root: &Path, slug: &str) -> Result<Self, String> {
+        if root.join("messages").is_symlink() {
+            return Err(READ_ERROR.into());
+        }
+        let (before, items) = load(&root.join("messages").join(slug))?;
+        Ok(Self {
+            before,
+            items,
+            manifest: Vec::new(),
+            links: Vec::new(),
+            active: HashSet::new(),
+        })
+    }
+
+    pub(crate) fn includes(&self, id: &str) -> bool {
+        self.active.contains(id)
+    }
+
+    fn check_captures(
+        &mut self,
+        root: &Path,
+        slug: &str,
+        index: &MessageIndex,
+        counts: &mut Counts,
+        complete_pass: bool,
+    ) -> Result<(), String> {
+        self.manifest = read(&root.join(MANIFEST))?;
+        let entries = current_captures(self.manifest.as_slice()).map_err(|_| READ_ERROR)?;
+        let mut saved = HashMap::<String, HashSet<Option<String>>>::new();
+        for mut entry in entries.into_iter().filter(|c| {
+            c.room_slug == slug
+                && !c.saved_path.is_empty()
+                && state::parse_rfc3339(&c.captured_at).is_some()
+        }) {
+            if let Some(id) = &entry.message_id {
+                if let Some(item) = self.items.get_mut(id).filter(|_| self.active.contains(id)) {
+                    item.status = Status::Linked;
+                }
+                continue;
+            }
+            let name: String = entry.name.nfc().collect();
+            if let Some(id) = index.link(&name, entry.time_raw.as_deref()) {
+                if self.active.contains(&id) && self.items[&id].name.as_ref() == Some(&name) {
+                    self.items.get_mut(&id).unwrap().status = Status::Linked;
+                    entry.message_id = Some(id);
+                    self.links.push(entry);
+                    counts.links += 1;
+                    continue;
+                }
+            }
+            counts.unlinked += 1;
+            if complete_pass {
+                saved
+                    .entry(name)
+                    .or_default()
+                    .insert(MessageIndex::clock(entry.time_raw.as_deref()));
+            }
+        }
+        // A saved but ambiguous file is not evidence of absence or expiry.
+        for (name, clocks) in saved {
+            let Some(by_time) = index.0.get(&name) else {
+                continue;
+            };
+            for (time, rows) in by_time {
+                if clocks.contains(&None) || clocks.contains(&Some(time.clone())) {
+                    for (id, _) in rows {
+                        if let Some(item) = self.items.get_mut(id).filter(|i| {
+                            i.status == Status::Pending && i.name.as_ref() == Some(&name)
+                        }) {
+                            item.status = Status::Unlinked;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        for item in self.items.values() {
+            serde_json::to_writer(&mut bytes, item).map_err(|_| WRITE_ERROR)?;
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn apply(self, root: &Path, slug: &str) -> Result<(), String> {
+        let next = self.bytes()?;
+        if self.links.is_empty() && self.before == next {
+            return Ok(());
+        }
+        // Lock order is collection then manifest. Verify the same prefix
+        // after locking, append links first, then commit the room list.
+        // A crash between writes leaves the link visible on the next scan.
+        let _lock = lock_manifest(root).map_err(|_| WRITE_ERROR)?;
+        let path = root.join(MANIFEST);
+        let list = root.join("messages").join(slug).join(LIST);
+        if read(&path)? != self.manifest || read(&list)? != self.before {
+            return Err("Attachment history changed. Preview again.".into());
+        }
+        if !self.links.is_empty() {
+            use rustix::fs::{open, Mode, OFlags};
+            let mut out = std::fs::File::from(
+                open(
+                    &path,
+                    OFlags::WRONLY
+                        | OFlags::APPEND
+                        | OFlags::CLOEXEC
+                        | OFlags::NONBLOCK
+                        | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )
+                .map_err(|_| WRITE_ERROR)?,
+            );
+            if !out.metadata().is_ok_and(|m| m.is_file()) {
+                return Err(WRITE_ERROR.into());
+            }
+            // A torn tail must never swallow the next complete link.
+            if !self.manifest.ends_with(b"\n") {
+                out.write_all(b"\n").map_err(|_| WRITE_ERROR)?;
+            }
+            for entry in self.links {
+                let mut line = serde_json::to_vec(&entry).map_err(|_| WRITE_ERROR)?;
+                line.push(b'\n');
+                out.write_all(&line).map_err(|_| WRITE_ERROR)?;
+            }
+            out.sync_data().map_err(|_| WRITE_ERROR)?;
+        }
+        if self.before != next {
+            atomic_file::write_atomic_private(&list, &next).map_err(|_| WRITE_ERROR)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Request {
+    pub message: kakao::MessageBody,
+    pub count: u32,
+}
+
+pub(crate) fn plan(
+    root: &Path,
+    slug: &str,
+    zone: &TimeZone,
+    history: &[recover::Record],
+    other: &[recover::Record],
+    requests: Vec<Request>,
+    counts: &mut Counts,
+) -> Result<(Plan, Vec<u8>), String> {
+    let mut plan = Plan::open(root, slug)?;
+    let mut minutes = HashSet::new();
+    let mut occurrences = HashMap::new();
+    for request in &requests {
+        if request.count == 0 {
+            let message = &request.message;
+            let key = (
+                kakao::normalize_hash_input(&message.sender),
+                minute(state::parse_rfc3339(&message.sent_at).ok_or(READ_ERROR)?),
+                message.text.nfc().collect::<String>(),
+            );
+            *occurrences.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    let mut stored = HashMap::<_, HashSet<&str>>::new();
+    for (i, old) in history.iter().chain(other).enumerate() {
+        let key = (old.sender.as_str(), minute(old.sent_at));
+        minutes.insert(key);
+        for name in names(old) {
+            let local = stored
+                .entry((key, name.nfc().collect::<String>()))
+                .or_default();
+            if !old.sent_at_estimated && i < history.len() {
+                local.insert(&old.id);
+            }
+        }
+    }
+    for Request { message, count } in requests {
+        let sender = kakao::normalize_hash_input(&message.sender);
+        let key = (
+            sender.as_str(),
+            minute(state::parse_rfc3339(&message.sent_at).ok_or(READ_ERROR)?),
+        );
+        let mut id = message.id;
+        let name = if count == 0 {
+            let name = message.text.nfc().collect::<String>();
+            if let Some(ids) = stored.get(&(key, name.clone())) {
+                // Reserve native occurrences first. An additional occurrence
+                // still competes with the one on disk, but cannot claim it.
+                if ids.is_empty() {
+                    counts.ambiguous += 1;
+                    continue;
+                }
+                if ids.len() == 1 && occurrences[&(sender.clone(), key.1, name.clone())] == 1 {
+                    id = (*ids.iter().next().unwrap()).to_owned();
+                }
+            }
+            Some(name)
+        } else {
+            if minutes.contains(&key) {
+                counts.ambiguous += 1;
+                continue;
+            }
+            None
+        };
+        if plan
+            .items
+            .get(&id)
+            .is_some_and(|old| old.name != name || old.count != count.max(1))
+            || !plan.active.insert(id.clone())
+        {
+            counts.ambiguous += 1;
+            continue;
+        }
+        plan.items.entry(id.clone()).or_insert(Item {
+            message_id: id,
+            sent_at: message.sent_at,
+            name,
+            count: count.max(1),
+            status: Status::Pending,
+        });
+    }
+    let mut index = MessageIndex::default();
+    add_candidates(&mut index, history, &plan, zone);
+    plan.check_captures(root, slug, &index, counts, false)?;
+    for id in &plan.active {
+        let item = &plan.items[id];
+        match item.status {
+            Status::Pending if item.name.is_some() => counts.files += 1,
+            Status::Pending => counts.photos += item.count as usize,
+            Status::Expired => counts.expired += 1,
+            Status::Unavailable => counts.unavailable += item.count as usize,
+            Status::Linked | Status::Unlinked => {}
+        }
+    }
+    let mut digest = Sha256::new();
+    for bytes in [&plan.before, &plan.manifest, &plan.bytes()?] {
+        digest.update(Sha256::digest(bytes));
+    }
+    Ok((plan, digest.finalize().to_vec()))
+}
+
+/// Add outstanding file messages to the existing pass without requesting
+/// another read, scroll or Save. An interrupted pass never proves absence.
+pub(crate) fn prepare(
+    root: &Path,
+    slug: &str,
+    zone: &TimeZone,
+    index: &mut MessageIndex,
+    photos_allowed: bool,
+) -> Result<Option<Plan>, String> {
+    let mut plan = Plan::open(root, slug)?;
+    for (id, item) in &plan.items {
+        if item.status == Status::Pending && (item.name.is_some() || photos_allowed) {
+            plan.active.insert(id.clone());
+        }
+    }
+    if plan.active.is_empty() {
+        return Ok(None);
+    }
+    if plan.active.iter().all(|id| plan.items[id].name.is_none()) {
+        return Ok(Some(plan));
+    }
+    let room = root.join("messages").join(slug);
+    let mut history = recover::history(&room)?;
+    Times::read(&room)
+        .map_err(|_| READ_ERROR)?
+        .supplement(&mut history);
+    add_candidates(index, &history, &plan, zone);
+    Ok(Some(plan))
+}
+
+impl Plan {
+    pub(crate) fn finish(
+        mut self,
+        root: &Path,
+        slug: &str,
+        index: &MessageIndex,
+        expired: &[(String, Option<String>)],
+    ) -> Result<String, String> {
+        let mut counts = Counts::default();
+        self.check_captures(root, slug, index, &mut counts, true)?;
+        for (name, time) in expired {
+            if let Some((id, _)) = index.candidate(name, time.as_deref()) {
+                if let Some(item) = self
+                    .items
+                    .get_mut(id)
+                    .filter(|i| i.status == Status::Pending)
+                {
+                    item.status = Status::Expired;
+                    counts.expired += 1;
+                }
+            }
+        }
+        for id in &self.active {
+            let item = self.items.get_mut(id).unwrap();
+            if item.status == Status::Pending {
+                item.status = Status::Unavailable;
+                counts.unavailable += item.count as usize;
+            }
+        }
+        self.apply(root, slug)?;
+        Ok(format!(
+            "attachments linked={} unlinked={} expired={} unavailable={}",
+            counts.links, counts.unlinked, counts.expired, counts.unavailable
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn interrupted_pass_retries_and_terminal_items_do_not_run_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let room = root.join("messages/room-z");
+        fs::create_dir_all(&room).unwrap();
+        let list = room.join(LIST);
+        let data = [
+            ("a", Some("old-z.pdf"), 1),
+            ("b", Some("absent-z.pdf"), 1),
+            ("c", None, 3),
+            ("d", Some("sample-z.png"), 1),
+        ]
+        .into_iter()
+        .map(|(id, name, count)| {
+            let item = serde_json::json!({"message_id":id, "sent_at":"2026-09-02T12:00:00Z",
+                "name":name,"count":count,"status":"pending"});
+            format!("{item}\n")
+        })
+        .collect::<String>();
+        fs::write(&list, &data).unwrap();
+        let entry = crate::files::tests::manifest_sample();
+        crate::files::append_manifest(root, &entry).unwrap();
+        let pass = |photos| {
+            let mut index = MessageIndex::default();
+            prepare(root, "room-z", &TimeZone::UTC, &mut index, photos)
+                .unwrap()
+                .map(|plan| (plan, index))
+        };
+        let (interrupted, index) = pass(false).unwrap();
+        // A competing writer changes the list before the manifest lock.
+        fs::write(&list, data.trim_end()).unwrap();
+        assert!(interrupted.finish(root, "room-z", &index, &[]).is_err());
+        assert_eq!(fs::read_to_string(&list).unwrap(), data.trim_end());
+        let (retry, index) = pass(false).unwrap();
+        let expired = [("old-z.pdf".into(), Some("12:00 PM".into()))];
+        let note = retry.finish(root, "room-z", &index, &expired).unwrap();
+        assert!(
+            note.contains("unlinked=1 expired=1 unavailable=1"),
+            "{note}"
+        );
+        let (_, items) = load(&room).unwrap();
+        assert!(items["a"].status == Status::Expired);
+        assert!(items["b"].status == Status::Unavailable);
+        assert!(items["c"].status == Status::Pending);
+        assert!(items["d"].status == Status::Unlinked);
+        assert!(pass(false).is_none());
+        let (photos, index) = pass(true).unwrap();
+        let note = photos.finish(root, "room-z", &index, &[]).unwrap();
+        assert!(note.contains("unavailable=3"));
+        assert!(pass(true).is_none());
+        assert_eq!(
+            fs::read_to_string(root.join(MANIFEST))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+}

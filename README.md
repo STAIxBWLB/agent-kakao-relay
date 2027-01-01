@@ -73,7 +73,8 @@ The relay writes locally. A sync or backup service can copy the data folder, dow
 | --- | --- |
 | `<sync_root>/messages/<room-slug>/YYYY-MM-DD/` | Messages with room title, sender name, text and attachment names |
 | `<sync_root>/messages/<room-slug>/times.jsonl` | Optional time corrections keyed by the original message ID |
-| `<sync_root>/media/captured.jsonl` | One line per saved file: room, sender, file name, size, path |
+| `<sync_root>/messages/<room-slug>/attachments.jsonl` | Optional list of attachment requests and outcomes keyed by message ID |
+| `<sync_root>/media/captured.jsonl` | Saved files and later links to their messages |
 | `<sync_root>/rooms/rooms.json` | The room list from the last scan: titles, last-message previews, settings. It can include rooms you did not enable. |
 | `<sync_root>/status/` | `relay.json` (heartbeat, every 60 seconds) and `last-cycle.json` (result of the last cycle) |
 | `<sync_root>/outbox/` | Send requests (`pending/`) and their results (`done/`), with the message text |
@@ -325,7 +326,11 @@ Review the counts, then repeat the command with `--apply --plan <id>`, replacing
 - **Input.** Use a regular file with no symlinks in its path. The limits are 64 MiB, 200,000 records, 32 KiB per physical line, 1,024 bytes per user and 3,999 Unicode code points per message. A message at the last limit may be cut and is never published as complete.
 - **Format.** The parser requires UTF-8 with a BOM, NFC text, the exact `Date,User,Message` header and LF record endings. It preserves quoted line breaks and doubled quotes as message data. Local dates must follow `YYYY-MM-DD HH:MM:SS` in nondecreasing order. Invalid or ambiguous times and malformed records stop the entire import before any writes. The error identifies the line without quoting its contents.
 
-The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. A grouped photo label such as `3 photos` is one record. The CSV contains no attachment data. Existing re-saves are reported and left for `repair-messages`.
+The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
+
+The CSV names attachments but contains no file data. The preview counts outstanding files and photos separately. A label such as `3 photos` means three photos under one message ID. A photo with a stored message from the same sender in the same minute is ambiguous, even in an older folder with the same room title. Apply records requests in `messages/<room-slug>/attachments.jsonl` without creating placeholder messages or starting a download.
+
+Each line in this private list holds `message_id`, `sent_at`, a file `name` when applicable, `count` and `status`. A request stays `pending` until matched or until a complete collection with the relevant [file and photo permissions](#files). That pass uses only the existing visible range and adds no scroll or button press. It reports linked files, saved files without a unique match (`unlinked`), expired files and unavailable attachments. The last two include files past their expiry date and attachments outside the visible range or unsupported by the current collector, such as grouped photos. These outcomes end automatic processing. A later import can still link a saved file if new evidence makes the match unique.
 
 The relay checks other folders for stored messages bearing the selected room title. A match in the selected folder takes priority. The relay counts matches found only in other folders separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
 
@@ -354,6 +359,8 @@ A missing or ambiguous arrival, a warning, an uncertain press or an unconfirmed 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
+
+A later link appends a line with the original `saved_path` and `captured_at`, preserving all earlier bytes. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate. A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. Other possible messages, including unfiled requests, prevent a link.
 
 File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
 

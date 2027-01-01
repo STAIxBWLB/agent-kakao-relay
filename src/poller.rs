@@ -1372,6 +1372,17 @@ fn poll_once_with_guard(
                     let mut remaining = config.files.clone();
                     remaining.per_cycle_limit =
                         remaining.per_cycle_limit.saturating_sub(photo_presses);
+                    let pending = if transcript_read && envelopes_written {
+                        files::outstanding::prepare(
+                            &sync_root,
+                            &slug,
+                            &config.time_zone(),
+                            &mut file_messages,
+                            photos_allowed,
+                        )
+                    } else {
+                        Ok(None)
+                    };
                     let mut file_report = files::capture_room(
                         file_ui.as_ref(),
                         &mut file_ring,
@@ -1384,6 +1395,23 @@ fn poll_once_with_guard(
                         &|| honor_pause && state::is_paused(state_dir),
                         room_budget.and_then(|budget| pass_started.checked_add(budget)),
                     );
+                    match pending {
+                        Err(reason) => file_report.errors.push(reason),
+                        Ok(Some(plan))
+                            if files::room_collected(&file_report, &file_ring, &chat.name) =>
+                        {
+                            match plan.finish(
+                                &sync_root,
+                                &slug,
+                                &file_messages,
+                                &file_report.expired_rows,
+                            ) {
+                                Ok(note) => file_report.notes.push(note),
+                                Err(reason) => file_report.errors.push(reason),
+                            }
+                        }
+                        _ => {}
+                    }
                     count.files_pass_ms = pass_started.elapsed().as_millis() as u64;
                     count.files += file_report.captured;
                     count.files_failed += file_report.failed;
@@ -3533,6 +3561,53 @@ pub(crate) mod tests {
         assert_eq!(line["name"], "회의자료_초안.pdf");
         check(tmp.path(), config, &client);
         (room, line, envelope.message.id)
+    }
+
+    #[test]
+    fn a_complete_save_pass_settles_only_permitted_export_attachments() {
+        let (room, line, id) = file_cycle_with_check(
+            false,
+            |bus, envelope| {
+                let message = &envelope.message;
+                let dir = bus.join("messages").join(&message.room_slug);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut data = String::new();
+                for (id, name, count) in [
+                    (
+                        message.id.as_str(),
+                        message.attachments[0].name.as_deref(),
+                        1,
+                    ),
+                    ("other", Some("other-z.pdf"), 1),
+                    ("group", None, 3),
+                ] {
+                    let item = serde_json::json!({"message_id":id, "sent_at": message.sent_at,
+                    "name": name, "count": count, "status": "pending"});
+                    data.push_str(&format!("{item}\n"));
+                }
+                std::fs::write(dir.join("attachments.jsonl"), data).unwrap();
+            },
+            |_, config, _| {
+                let bus = config.sync_root();
+                let slug = &build_slug_map(&config, &bus).unwrap()[&config.chats[0].name];
+                let text = std::fs::read_to_string(
+                    bus.join("messages").join(slug).join("attachments.jsonl"),
+                )
+                .unwrap();
+                for line in text.lines() {
+                    let item: serde_json::Value = serde_json::from_str(line).unwrap();
+                    let expected = match item["message_id"].as_str().unwrap() {
+                        "other" => "unavailable",
+                        "group" => "pending",
+                        _ => "linked",
+                    };
+                    assert_eq!(item["status"], expected);
+                }
+                assert_eq!(text.lines().count(), 3);
+            },
+        );
+        assert_eq!(room.files, 1);
+        assert_eq!(line["message_id"], id);
     }
 
     /// A file whose message is filed in this same pass links to

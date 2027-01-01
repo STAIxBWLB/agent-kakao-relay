@@ -2,7 +2,7 @@
 //! A private intent precedes UI input. An interrupted press is never repeated.
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,15 +49,11 @@ fn has_link(root: &Path, id: &str) -> Result<bool, String> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(super::manifest_error("read", &err)),
     };
-    for line in std::io::BufReader::new(file).split(b'\n') {
-        let bytes = line.map_err(|err| super::manifest_error("read", &err))?;
-        if serde_json::from_slice::<Captured>(&bytes).is_ok_and(|record| {
-            record.schema == MANIFEST_SCHEMA && record.message_id.as_deref() == Some(id)
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let captures = super::current_captures(std::io::BufReader::new(file))
+        .map_err(|err| super::manifest_error("read", &err))?;
+    Ok(captures
+        .iter()
+        .any(|record| record.message_id.as_deref() == Some(id)))
 }
 
 fn clear(state: &Path) -> Result<(), String> {
@@ -584,6 +580,18 @@ echo '{"ok":true,"menu_closed":true}'
         assert_eq!(ring.pending_for("Orchard").len(), 1);
         assert!(!tmp.path().join("calls").exists());
         assert!(!tmp.path().join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn has_link_uses_the_current_message_for_each_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entry = crate::files::tests::manifest_sample();
+        for id in ["stale", "current"] {
+            entry.message_id = Some(id.into());
+            crate::files::append_manifest(tmp.path(), &entry).unwrap();
+        }
+        assert!(!has_link(tmp.path(), "stale").unwrap());
+        assert!(has_link(tmp.path(), "current").unwrap());
     }
 
     #[test]

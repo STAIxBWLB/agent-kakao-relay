@@ -51,6 +51,7 @@ use crate::command_output::{self, OutputLimits};
 use crate::config::FilesConfig;
 use crate::state;
 
+pub(crate) mod outstanding;
 pub(crate) mod photos;
 
 pub const PHOTO_REVIEW_STEP: &str = "Inspect the menu, download folder and state/photo-pending.json. Move the journal aside only after review. Do not repeat the press.";
@@ -1042,14 +1043,8 @@ impl FileRing {
         // idempotent, so only the largest same-day multiplicity survives.
         let mut nights: HashMap<_, u32> = HashMap::new();
         let mut legacy_counts: HashMap<_, u32> = HashMap::new();
-        for line in reader.split(b'\n') {
-            let Ok(entry) = serde_json::from_slice::<Captured>(&line?) else {
-                continue;
-            };
-            if entry.schema != MANIFEST_SCHEMA
-                || entry.saved_path.is_empty()
-                || entry.name.trim().is_empty()
-            {
+        for entry in current_captures(reader)? {
+            if entry.saved_path.is_empty() || entry.name.trim().is_empty() {
                 continue;
             }
             let Some(time) = state::parse_rfc3339(&entry.captured_at) else {
@@ -1375,6 +1370,33 @@ pub struct Captured {
     pub message_id: Option<String>,
 }
 
+/// A later link updates the original capture in place in this view. Its
+/// first position still determines capture order, even after path reuse.
+pub(crate) fn current_captures(reader: impl std::io::BufRead) -> std::io::Result<Vec<Captured>> {
+    let mut captures = Vec::new();
+    let mut positions = HashMap::new();
+    for line in reader.split(b'\n') {
+        let Ok(entry) = serde_json::from_slice::<Captured>(&line?) else {
+            continue;
+        };
+        if entry.schema != MANIFEST_SCHEMA {
+            continue;
+        }
+        // Legacy captures without a room slug cannot receive later links
+        // and can have identical paths and second-resolution timestamps.
+        if !entry.room_slug.is_empty() {
+            let key = (entry.saved_path.clone(), entry.captured_at.clone());
+            let index = *positions.entry(key).or_insert(captures.len());
+            if let Some(current) = captures.get_mut(index) {
+                *current = entry;
+                continue;
+            }
+        }
+        captures.push(entry);
+    }
+    Ok(captures)
+}
+
 /// One row of the dashboard's Files panel. It names no path: the page
 /// never needs one, so none leaves the relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1429,29 +1451,27 @@ pub fn recent_files(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
         Err(err) => return Err(manifest_error("open", &err)),
     };
-    // The manifest is append-only, so its last lines are the newest.
-    let mut newest: VecDeque<Captured> = VecDeque::new();
-    for line in std::io::BufRead::split(std::io::BufReader::new(file), b'\n') {
-        let line = line.map_err(|err| manifest_error("read", &err))?;
-        let Ok(entry) = serde_json::from_slice::<Captured>(&line) else {
-            continue;
-        };
-        newest.push_front(entry);
-        newest.truncate(room_left);
-    }
-    rows.extend(newest.into_iter().map(|entry| FileView {
-        room: entry.chat,
-        sender: entry.sender,
-        name: entry.name,
-        state: "captured",
-        at: entry.captured_at,
-        linked: entry.message_id.is_some(),
-    }));
+    let captures = current_captures(std::io::BufReader::new(file))
+        .map_err(|err| manifest_error("read", &err))?;
+    rows.extend(
+        captures
+            .into_iter()
+            .rev()
+            .take(room_left)
+            .map(|entry| FileView {
+                room: entry.chat,
+                sender: entry.sender,
+                name: entry.name,
+                state: "captured",
+                at: entry.captured_at,
+                linked: entry.message_id.is_some(),
+            }),
+    );
     Ok(rows)
 }
 
-/// The file messages of one room's entire read: NFC filename ->
-/// (envelope id, canonical `HH:MM`, on the bus) of every message that carried
+/// File messages indexed by NFC filename and canonical clock. Keep the
+/// envelope id and whether it is on the bus for every message that carried
 /// a file by that name. The poller adds every such message, flagging whether
 /// its envelope is on the bus: written in this pass, or skipped by the dedupe
 /// ring or high-water mark with a dated or legacy envelope on disk (a file is
@@ -1459,7 +1479,9 @@ pub fn recent_files(
 /// envelope still counts as a candidate, so it can make a tie but never be
 /// the link target.
 #[derive(Debug, Default)]
-pub struct MessageIndex(HashMap<String, Vec<(String, String, bool)>>);
+pub struct MessageIndex(HashMap<String, FileTimes>);
+
+type FileTimes = HashMap<String, Vec<(String, bool)>>;
 
 impl MessageIndex {
     /// Add one row. A repeated name in a single bubble is one candidate,
@@ -1481,11 +1503,12 @@ impl MessageIndex {
 
     /// Add one candidate for a single file name.
     pub fn add(&mut self, name: &str, message_id: &str, time_raw: &str, on_bus: bool) {
-        self.0.entry(name.nfc().collect()).or_default().push((
-            message_id.to_string(),
-            crate::kakao::canonical_time_key(time_raw),
-            on_bus,
-        ));
+        self.0
+            .entry(name.nfc().collect())
+            .or_default()
+            .entry(crate::kakao::canonical_time_key(time_raw))
+            .or_default()
+            .push((message_id.to_string(), on_bus));
     }
 
     /// The id of the one message that carried `name`. A row with a parseable
@@ -1496,18 +1519,27 @@ impl MessageIndex {
     /// or several left, or a sole one whose envelope is not on the bus, means
     /// no link, never a guess.
     fn link(&self, name: &str, time_raw: Option<&str>) -> Option<String> {
-        let candidates = self.0.get(&name.nfc().collect::<String>())?;
-        let time = time_raw
-            .filter(|raw| crate::kakao::parse_time_raw(raw).is_some())
-            .map(crate::kakao::canonical_time_key);
-        let mut matching = candidates.iter().filter(|(_, at, _)| match &time {
-            Some(time) => at == time,
-            None => candidates.len() == 1,
-        });
-        match (matching.next(), matching.next()) {
-            (Some((id, _, true)), None) => Some(id.clone()),
+        self.candidate(name, time_raw)
+            .filter(|(_, filed)| *filed)
+            .map(|(id, _)| id.clone())
+    }
+
+    fn candidate(&self, name: &str, time_raw: Option<&str>) -> Option<&(String, bool)> {
+        let by_time = self.0.get(&name.nfc().collect::<String>())?;
+        let rows = match Self::clock(time_raw) {
+            Some(time) => by_time.get(&time)?,
+            None if by_time.len() == 1 => by_time.values().next()?,
+            None => return None,
+        };
+        match rows.as_slice() {
+            [row] => Some(row),
             _ => None,
         }
+    }
+
+    fn clock(raw: Option<&str>) -> Option<String> {
+        raw.filter(|t| crate::kakao::parse_time_raw(t).is_some())
+            .map(crate::kakao::canonical_time_key)
     }
 }
 
@@ -1644,7 +1676,6 @@ fn append_capture(
 }
 
 fn latest_capture(path: &Path, saved_path: &str) -> Result<(Option<Captured>, bool), String> {
-    use std::io::BufRead;
     let file = match crate::atomic_file::open_regular(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, false)),
@@ -1654,19 +1685,12 @@ fn latest_capture(path: &Path, saved_path: &str) -> Result<(Option<Captured>, bo
             ))
         }
     };
-    let mut last = None;
-    let mut reused = false;
-    for line in std::io::BufReader::new(file).split(b'\n') {
-        let line =
-            line.map_err(|err| format!("cannot check prior capture: {err}. Check bus access."))?;
-        if let Ok(old) = serde_json::from_slice::<Captured>(&line) {
-            if old.schema == MANIFEST_SCHEMA && old.saved_path == saved_path {
-                reused = last.is_some();
-                last = Some(old);
-            }
-        }
-    }
-    Ok((last, reused))
+    let mut matches = current_captures(std::io::BufReader::new(file))
+        .map_err(|err| format!("cannot check prior capture: {err}. Check bus access."))?
+        .into_iter()
+        .rev()
+        .filter(|entry| entry.saved_path == saved_path);
+    Ok((matches.next(), matches.next().is_some()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2679,6 +2703,8 @@ fn warn_legacy_helper_alias_once() {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureReport {
+    /// Evidence for settling offline requests after a complete pass.
+    pub(crate) expired_rows: Vec<(String, Option<String>)>,
     pub captured: u32,
     pub failed: u32,
     pub skipped: u32,
@@ -3000,6 +3026,9 @@ pub fn capture_room(
                             counts.captured += 1;
                         } else if expired {
                             counts.expired += 1;
+                            report
+                                .expired_rows
+                                .push((file.name.clone(), file.time_raw.clone()));
                         } else {
                             counts.too_big += 1;
                         }
@@ -4515,6 +4544,72 @@ pub(crate) mod tests {
             .collect()
     }
 
+    pub(crate) fn manifest_sample() -> Captured {
+        Captured {
+            schema: MANIFEST_SCHEMA.into(),
+            chat: "Room Z".into(),
+            room_slug: "room-z".into(),
+            sender: Some("sender-z".into()),
+            name: "sample-z.png".into(),
+            size_label: "1 KB".into(),
+            size_bytes: Some(1024),
+            expiry: Some("2026-09-10".into()),
+            time_raw: Some("12:00 PM".into()),
+            saved_path: "downloads/sample-z.png".into(),
+            captured_at: "2026-09-02T12:01:00+09:00".into(),
+            adopted: false,
+            message_id: None,
+        }
+    }
+
+    #[test]
+    fn late_links_do_not_seed_extra_ordinals_or_reorder_recent_files() {
+        let sync = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut first = manifest_sample();
+        let mut second = first.clone();
+        second.saved_path = "downloads/sample-z (1).png".into();
+        append_manifest(sync.path(), &first).unwrap();
+        append_manifest(sync.path(), &second).unwrap();
+        first.message_id = Some("linked".into());
+        append_manifest(sync.path(), &first).unwrap();
+        first.schema = "unknown".into();
+        first.message_id = None;
+        append_manifest(sync.path(), &first).unwrap();
+
+        let mut ring = FileRing::default();
+        ring.seed(sync.path(), today()).unwrap();
+        assert_eq!(ring.stable["Room Z"].len(), 2);
+        let recent = recent_files(sync.path(), state.path(), 10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(!recent[0].linked && recent[1].linked);
+        assert_eq!(
+            recent_files(sync.path(), state.path(), 1).unwrap(),
+            recent[..1]
+        );
+    }
+
+    #[test]
+    fn latest_capture_distinguishes_a_link_from_path_reuse() {
+        let sync = TempDir::new().unwrap();
+        let manifest = sync.path().join("media/captured.jsonl");
+        let mut first = manifest_sample();
+        append_manifest(sync.path(), &first).unwrap();
+        first.message_id = Some("linked".into());
+        append_manifest(sync.path(), &first).unwrap();
+        let (current, reused) = latest_capture(&manifest, &first.saved_path).unwrap();
+        assert!(!reused);
+        assert_eq!(current.unwrap().message_id, first.message_id);
+
+        let mut replacement = manifest_sample();
+        replacement.captured_at = "2026-09-02T12:01:01+09:00".into();
+        append_manifest(sync.path(), &replacement).unwrap();
+        append_manifest(sync.path(), &first).unwrap();
+        let (current, reused) = latest_capture(&manifest, &first.saved_path).unwrap();
+        assert!(reused);
+        assert_eq!(current.unwrap().captured_at, replacement.captured_at);
+    }
+
     fn today() -> Date {
         Date::new(2026, 9, 2).unwrap()
     }
@@ -5634,6 +5729,7 @@ pub(crate) mod tests {
         assert_eq!(
             report,
             CaptureReport {
+                expired_rows: vec![("만료.pdf".into(), None)],
                 captured: 0,
                 failed: 0,
                 skipped: 3,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preview outstanding files and photos per room with `import-export`. Apply records one request per message and can append a link for a uniquely matched saved file. The existing collection pass reports expired and unavailable attachments under the same permission settings. Manifest readers count a capture and its later link once.
+
 - Add `akakao import-export --room <slug> --file <path>` to preview missing text messages and time corrections from an English Mac CSV. It uses the private `kakao.own_name` setting, preserves native IDs and records time corrections in `times.jsonl`. The preview counts gaps by month and flags conflicts and matches in earlier room folders. Use `--english` on both runs when no undated deletion confirms the language. The command checks the entire file before writing and requires `--apply --plan <id>` to save changes.
 
 ## 0.3.0

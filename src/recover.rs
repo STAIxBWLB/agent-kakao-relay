@@ -52,12 +52,12 @@ pub(crate) struct Record {
     #[serde(default)]
     text_truncated: bool,
     #[serde(default)]
-    attachments: Vec<serde::de::IgnoredAny>,
+    pub(crate) attachments: Vec<serde_json::Value>,
     #[serde(skip)]
     pub(crate) digest: [u8; 32],
     #[serde(skip)]
     pub(crate) supplemented: bool,
-    sender: String,
+    pub(crate) sender: String,
     text: String,
     #[serde(deserialize_with = "state::deserialize_rfc3339")]
     pub(crate) sent_at: Timestamp,
