@@ -491,7 +491,7 @@ While the relay waits for a complete transcript, that room adds nothing to the c
 | `[SEARCH_MISS]` | No room has this exact title. Compare spaces, emoji and punctuation, or use `rooms rename` if the room was renamed. |
 | `[AMBIGUOUS]` | Two rooms have the same title. Set `kind`, or rename one in KakaoTalk. |
 | `[SEARCH_ACTIVE]` | KakaoTalk is showing a search. Close the search. |
-| `[NOT_FRONTMOST]` | Another app kept the focus. Run the collection when nobody uses the Mac. |
+| `[NOT_FRONTMOST]` | Another app was in front. Run collection when nobody uses the Mac. During text export, the driver can close the verified settings window in the background only after it successfully presses `OK`. |
 | `[DIALOG_OPEN]`, `[DIALOG_LEFT_OPEN]` | A KakaoTalk dialog is waiting. Answer it yourself. |
 | `[SEND_UNVERIFIED]` | The send could not be confirmed. Look at the chat. It is not repeated. |
 | Bind error at start | Another relay is running, or `ui.bind` is in use. |

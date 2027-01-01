@@ -603,6 +603,19 @@ public func closeExportMenu<Element: Equatable>(
     return finished && closed
 }
 
+public enum ExportStep: String, CaseIterable {
+    case menu, settings, dialog, pane, document, panel, cancel, save, completion, file, ok, close
+    case menuClose = "menu-close"
+    case folderOpen = "folder-open"
+    case folderChoose = "folder-choose"
+    case folderClose = "folder-close"
+
+    /// The pinned dialog must still have KakaoTalk's own focus when closing.
+    public func allowsFront(kakaoFrontmost: Bool, okSucceeded: Bool) -> Bool {
+        kakaoFrontmost || (self == .close && okSucceeded)
+    }
+}
+
 public enum ExportWindowPhase<Element> {
     case room, opening, settings(Element), closing(Element)
 }
