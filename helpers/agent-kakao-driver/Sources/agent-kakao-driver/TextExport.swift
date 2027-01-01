@@ -8,51 +8,25 @@ private let uncertain = "[REFUSED] Cannot verify the export controls. Inspect th
 private let wrongFolder = "[REFUSED] folder mismatch. Save once by hand in the configured private export folder."
 private let missingFile = "[REFUSED] export missing. Check for another folder with the same name. Nothing was deleted."
 
-/// Bound the walk, skip transcripts and directory listings, and never treat
-/// a partial read as evidence that a control or sheet is absent.
-private func exportView(_ root: AXUIElement, onFailure: (String) -> Never = fail) -> View {
-    var remaining = 500
-    func visit(_ element: AXUIElement, depth: Int) -> View {
-        guard depth <= 16, remaining > 0, let attrs = strictAttrs(element, [
-            "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier",
-            "AXEnabled", "AXChildren", "AXPosition", "AXSize",
-        ]), let role = attrs["AXRole"] as? String, !role.isEmpty,
-            let children = rowChildren(attrs, as: AXUIElement.self)
-        else { onFailure(uncertain) }
-        remaining -= 1
-        if ["AXWindow", "AXSheet", "AXMenu"].contains(role) && attrs["AXChildren"] == nil {
-            onFailure(uncertain)
-        }
-        for key in ["AXSubrole", "AXTitle", "AXDescription", "AXIdentifier"] {
-            if let value = attrs[key], !(value is String) { onFailure(uncertain) }
-        }
-        if ["AXButton", "AXMenuItem", "AXPopUpButton", "AXTextField"].contains(role),
-            let value = attrs["AXValue"], !(value is String)
-        {
-            onFailure(uncertain)
-        }
-        let opaque = ["AXTable", "AXOutline", "AXList", "AXBrowser", "AXTextArea", "AXImage", "AXLink"]
-        return View(
-            element, role, subrole: attrs["AXSubrole"] as? String,
-            identifier: attrs["AXIdentifier"] as? String, title: attrs["AXTitle"] as? String,
-            detail: attrs["AXDescription"] as? String, value: attrs["AXValue"] as? String,
-            enabled: attrs["AXEnabled"] as? Bool == true, frame: frame(attrs)?.rect,
-            children: opaque.contains(role) ? [] : children.map { visit($0, depth: depth + 1) })
-    }
-    return visit(root, depth: 0)
+private func exportView(_ root: AXUIElement) throws -> View {
+    try readExportView(root, read: strictAttrs, frameOf: { frame($0)?.rect })
 }
 
 /// Wait only for observations. Every input is outside the wait closures.
-private func awaitExport<T>(_ seconds: Double, _ read: () -> T?) -> T {
-    var found: T?
-    _ = waitFor(seconds) {
-        found = read()
-        return found != nil
-    }
-    guard let found else {
+private func awaitExport<T>(_ seconds: Double, _ read: @escaping () throws -> T) -> T {
+    switch waitForExport(until: { waitFor(seconds, $0) }, read: read) {
+    case .ready(let value): return value
+    case .refuse: fail(uncertain)
+    case .notReady:
         fail("[TIMEOUT] Cannot confirm the export step. Inspect the open window and export folder.")
     }
-    return found
+}
+
+/// A fresh read outside the wait must still identify the same target.
+private func verifiedTarget<T: Equatable>(_ read: @escaping () throws -> T) -> T {
+    let target = awaitExport(3, read)
+    guard confirmExportTarget(target, read: read) else { fail(uncertain) }
+    return target
 }
 
 /// A pending export can leave controls open. Never activate or launch the
@@ -92,14 +66,11 @@ func commandExportText(_ arguments: [String]) -> Never {
             refuse("[NOT_FRONTMOST] Bring KakaoTalk to the front and inspect any open dialog.")
         }
     }
-    func windows() -> [AXUIElement] {
+    func windows() -> [AXUIElement]? {
         front()
-        guard let list = strictAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement],
-            !list.isEmpty
-        else { refuse(uncertain) }
-        return list
+        return strictAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
     }
-    let baseline = windows()
+    guard let baseline = windows(), !baseline.isEmpty else { refuse(uncertain) }
     guard baseline.allSatisfy({ window in
         guard let attrs = strictAttrs(window, ["AXRole", "AXSubrole"]),
             attrs["AXRole"] as? String == "AXWindow",
@@ -109,30 +80,35 @@ func commandExportText(_ arguments: [String]) -> Never {
         return true
     }) else { refuse("[REFUSED] Close any existing settings window or dialog before exporting.") }
 
-    func newDialog() -> AXUIElement? {
-        let now = windows()
-        let added = newWindows(before: baseline, after: now, same: { CFEqual($0, $1) })
-        guard added.count <= 1, now.count == baseline.count + added.count,
-            newWindows(before: now, after: baseline, same: { CFEqual($0, $1) }).isEmpty
-        else { refuse(uncertain) }
-        return added.first
-    }
-
     let rooms = roomWindows(request.room, number: request.window, among: baseline, in: app)
     guard rooms.count == 1, let room = rooms.first, let summary = probeWindowSummary(room),
-        roomWindowRefusal([summary]) == nil
+        roomWindowRefusal([summary]) == nil, let originalTitle = summary.title
     else { refuse("[REFUSED] Select exactly one open room before exporting.") }
 
-    func roomView() -> View {
-        guard newDialog() == nil, isKeyWindow(room, of: app), dialogGuard(room, in: app) == nil,
-            let current = roomWindows(request.room, number: request.window, in: app).only,
-            CFEqual(current, room)
-        else { refuse(uncertain) }
-        return exportView(room, onFailure: refuse)
+    func roomView() throws -> View {
+        guard let current = windows() else { throw ExportReadError.incomplete }
+        _ = try exportDialog(baseline: baseline, windows: current, phase: .room)
+        let summaries = current.map(modalSummary)
+        guard let sheet = sheetState(of: room), !summaries.contains(where: { $0 == nil })
+        else { throw ExportReadError.incomplete }
+        guard dialogRefusal(roomHasSheet: sheet, windows: summaries) == nil
+        else { throw ExportReadError.mismatch }
+        let view = try exportView(room)
+        guard let title = view.title, let subrole = view.subrole else { throw ExportReadError.incomplete }
+        guard title == originalTitle, subrole == "AXStandardWindow", view.role == "AXWindow"
+        else { throw ExportReadError.mismatch }
+        return view
     }
 
     func press(_ action: ExportPress, _ element: AXUIElement) -> Int32 {
-        guard exportView(element, onFailure: refuse).allows(action) else { refuse(uncertain) }
+        // Re-resolve the pinned chat at the point of input. A failed lookup
+        // here is final, including a missing window-server frame.
+        if action == .menu || action == .settings {
+            guard let current = roomWindows(request.room, number: request.window, in: app).only,
+                CFEqual(current, room), isKeyWindow(room, of: app)
+            else { refuse(uncertain) }
+        }
+        guard let target = try? exportView(element), target.allows(action) else { refuse(uncertain) }
         front()
         // The call itself can time out after delivering the press.
         attempted = true
@@ -144,61 +120,52 @@ func commandExportText(_ arguments: [String]) -> Never {
         return status.rawValue
     }
 
-    guard let menu = roomView().menuButton(open: false) else { refuse(uncertain) }
+    guard let initial = try? roomView(), let menu = initial.menuButton(open: false)
+    else { refuse(uncertain) }
     let menuStatus = press(.menu, menu.element)
-    let item: AXUIElement = awaitExport(3) {
-        let view = roomView()
-        guard let button = view.menuButton(open: true) else {
-            if view.menuButton(open: false) != nil { return nil }
-            fail(uncertain)
+    func focusedWindow() -> AXUIElement? {
+        axElement(strictAttrs(app, ["AXFocusedWindow"])?["AXFocusedWindow"])
+    }
+    let item = verifiedTarget {
+        try roomView().focusedTarget(focus: focusedWindow) {
+            try $0.observeMenuItem(button: menu.element, status: menuStatus)
         }
-        guard CFEqual(menu.element, button.element),
-            let item = view.settingsItem(afterMenu: menuStatus)
-        else { fail(uncertain) }
-        return item
     }
     _ = press(.settings, item)
 
-    let dialog = awaitExport(3, newDialog)
-    func currentDialog() -> AXUIElement {
-        guard let current = newDialog(), CFEqual(current, dialog), sheetState(of: room) == false
-        else { fail(uncertain) }
-        return current
+    let dialog: AXUIElement = awaitExport(3) {
+        guard let added = try exportDialog(baseline: baseline, windows: windows(), phase: .opening)
+        else { throw ExportReadError.incomplete }
+        return added
     }
-    func settings() -> View {
-        let current = currentDialog()
-        guard isExpandDialog(modalSummary(current)) else { fail(uncertain) }
-        let view = exportView(current)
-        guard isKeyWindow(current, of: app) || view.children.contains(where: {
-            $0.role == "AXSheet" && isKeyWindow($0.element, of: app)
-        }) else { fail(uncertain) }
-        return view
+    func settings<T>(_ select: (View) throws -> T) throws -> T {
+        _ = try exportDialog(baseline: baseline, windows: windows(), phase: .settings(dialog))
+        guard let sheet = sheetState(of: room) else { throw ExportReadError.incomplete }
+        guard !sheet else { throw ExportReadError.mismatch }
+        return try exportView(dialog).focusedTarget(focus: focusedWindow, select: select)
     }
-    // The new window can appear before focus and the first pane arrive.
-    // Keep its identity pinned and wait only for a verified observation.
-    let pane: AXUIElement = awaitExport(3) {
-        let current = currentDialog()
-        guard isKeyWindow(current, of: app), isExpandDialog(modalSummary(current)) else { return nil }
-        let view = exportView(current)
-        guard isKeyWindow(current, of: app) else { return nil }
-        return view.paneButton(room: request.room)
-    }
+
+    let pane = verifiedTarget { try settings { try $0.observePane(room: request.room) } }
     _ = press(.pane, pane)
-    let document = awaitExport(3) { settings().documentButton() }
+    let document = verifiedTarget { try settings { try $0.observeDocument() } }
     _ = press(.document, document)
 
-    let panel = awaitExport(3) { settings().panel(request) }
+    func readPanel() throws -> ExportPanel<AXUIElement> {
+        try settings { try $0.observePanel(request) }
+    }
+    let panel = awaitExport(3, readPanel)
     let filename: String
     let before: Set<String>
     switch panel {
     case .cancel(let cancel):
+        guard confirmExportTarget(panel, read: readPanel) else { fail(uncertain) }
         _ = press(.cancel, cancel)
         fail(wrongFolder)
     case .save(let button, let name):
         filename = name
         do { before = try folder.beforeSaving(name) }
         catch { fail("[REFUSED] Check the private folder and make sure the proposed export does not already exist.") }
-        switch settings().panel(request) {
+        switch try? readPanel() {
         case .cancel(let cancel):
             _ = press(.cancel, cancel)
             fail(wrongFolder)
@@ -213,10 +180,14 @@ func commandExportText(_ arguments: [String]) -> Never {
 
     // No OK or close on an unverified save. The panel cannot tell two
     // equally named folders apart. Never look outside the configured one.
-    let ok = awaitExport(60) { settings().completionButton() }
+    func readOK() throws -> AXUIElement {
+        try settings { try $0.observeCompletion() }
+    }
+    let ok = awaitExport(60, readOK)
     var sample: ExportFolder.File?
     var since = ProcessInfo.processInfo.systemUptime
     let stable = waitFor(3) {
+        front()
         do {
             let file = try folder.saved(filename, after: before)
             let now = ProcessInfo.processInfo.systemUptime
@@ -232,14 +203,13 @@ func commandExportText(_ arguments: [String]) -> Never {
     }
     guard let file = sample else { fail(missingFile) }
     guard stable else { fail("[TIMEOUT] Export is not stable. Check the file and completion sheet.") }
-    guard let fresh = settings().completionButton(), CFEqual(fresh, ok),
-        (try? folder.saved(filename, after: before)) == file
+    guard confirmExportTarget(ok, read: readOK), (try? folder.saved(filename, after: before)) == file
     else { fail(uncertain) }
-    _ = press(.ok, fresh)
-    let close = awaitExport(3) { settings().closeButton() }
+    _ = press(.ok, ok)
+    let close = verifiedTarget { try settings { try $0.observeClose() } }
     _ = press(.close, close)
-    guard waitFor(3, { newDialog() == nil }) else {
-        fail("[TIMEOUT] Check whether the settings window closed. The export was kept.")
+    awaitExport(3) {
+        _ = try exportDialog(baseline: baseline, windows: windows(), phase: .closing(dialog))
     }
     guard (try? folder.saved(filename, after: before)) == file else { fail(uncertain) }
     emit(["file": filename, "device": file.device, "inode": file.inode, "size": file.size])

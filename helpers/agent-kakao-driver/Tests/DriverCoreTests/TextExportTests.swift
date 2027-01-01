@@ -408,3 +408,194 @@ private func check(_ tree: Tree) -> ExportCheck {
     try fs.createDirectory(at: dir, withIntermediateDirectories: false, attributes: mode)
     #expect(throws: ExportFolder.Failure.invalid) { try folder.beforeSaving(name) }
 }
+
+private func threeObservations(_ done: () -> Bool) -> Bool {
+    for _ in 0..<3 where done() { return true }
+    return false
+}
+
+private func exportTargets() -> [(ExportPress, () throws -> String)] {
+    let info = settings([
+        label("Chatroom Information"), label(room),
+        Node("upper", "AXButton", enabled: true, frame: CGRect(x: 12, y: 50, width: 60, height: 30)),
+        Node("lower", "AXButton", enabled: true, frame: CGRect(x: 12, y: 100, width: 60, height: 30)),
+    ])
+    var menu = button("Menu")
+    menu.children = [Node("menu", "AXMenu", children: [
+        Node("item", "AXMenuItem", title: "Chatroom Settings", enabled: true)
+    ])]
+    var document = button("Save as a text file")
+    document.frame = CGRect(x: 130, y: 140, width: 150, height: 30)
+    let pane = settings([Node("pane", "AXScrollArea", children: [
+        label("Save Messages as Documents", y: 100), document,
+    ])])
+    func panel(_ directory: String) -> Node {
+        settings([Node("save", "AXSheet", identifier: "save-panel", children: [
+            Node("name", "AXTextField", identifier: "saveAsNameTextField", value: stem),
+            Node("folder", "AXPopUpButton", identifier: "where popup", value: directory),
+            Node("save", "AXButton", identifier: "OKButton", title: "Save", enabled: true),
+            button("Cancel"),
+        ])])
+    }
+    let complete = settings([Node("done", "AXSheet", children: [
+        label("100%"), label("Successfully exported your chat history."), button("OK")
+    ])])
+    return [
+        (.settings, { try menu.observeMenuItem(button: "Menu", status: -25204) }),
+        (.pane, { try info.observePane(room: room) }),
+        (.document, { try pane.observeDocument() }),
+        (.save, {
+            guard case .save(let target, _) = try panel("test-z").observePanel(request)
+            else { throw ExportReadError.mismatch }
+            return target
+        }),
+        (.cancel, {
+            guard case .cancel(let target) = try panel("another").observePanel(request)
+            else { throw ExportReadError.mismatch }
+            return target
+        }),
+        (.ok, { try complete.observeCompletion() }),
+        (.close, { try settings([]).observeClose() }),
+    ]
+}
+
+@Test func exportWaitsRetryOnlyObservationsAndRequireOneFreshReadBeforeEachPress() {
+    for (action, select) in exportTargets() {
+        var attempts = 0
+        var presses: [ExportPress] = []
+        let observed = waitForExport(until: threeObservations) {
+            attempts += 1
+            if attempts == 1 {
+                // A sheet vanishes while its parent is being read.
+                _ = try readExportView("window", read: { node, _ in
+                    guard node == "window" else { return nil }
+                    return ["AXRole": "AXWindow" as NSString, "AXChildren": ["sheet"] as NSArray]
+                }, frameOf: { _ in nil })
+            }
+            return try select()
+        }
+        guard case .ready(let target) = observed else {
+            Issue.record("Did not recover the \(action) observation")
+            continue
+        }
+        #expect(attempts == 2)
+        if confirmExportTarget(target, read: select) { presses.append(action) }
+        #expect(presses == [action])
+
+        var beforePress = 0
+        if confirmExportTarget(target, read: {
+            beforePress += 1
+            if beforePress == 1 { throw ExportReadError.incomplete }
+            return try select()
+        }) { presses.append(action) }
+        #expect(beforePress == 1)
+        #expect(presses == [action])
+        #expect(!confirmExportTarget(target, read: { "replaced" }))
+
+        attempts = 0
+        let expired: ExportObservation<String> = waitForExport(until: threeObservations) {
+            attempts += 1
+            throw ExportReadError.incomplete
+        }
+        #expect(expired == .notReady)
+        #expect(attempts == 3)
+    }
+}
+
+@Test func exportWindowWaitsNeedReadableListsAndTheSameDialog() {
+    let baseline = ["main", "room"]
+    let opened = baseline + ["settings"]
+    let cases: [(ExportWindowPhase<String>, [String], String?)] = [
+        (.room, baseline, nil), (.opening, opened, "settings"),
+        (.settings("settings"), opened, "settings"), (.closing("settings"), baseline, nil),
+    ]
+    for (phase, windows, expected) in cases {
+        var attempts = 0
+        let observed = waitForExport(until: threeObservations) {
+            attempts += 1
+            return try exportDialog(baseline: baseline, windows: attempts == 1 ? nil : windows, phase: phase)
+        }
+        #expect(observed == .ready(expected))
+        #expect(attempts == 2)
+        #expect(waitForExport(until: threeObservations) {
+            try exportDialog(baseline: baseline, windows: nil, phase: phase)
+        } == .notReady)
+        attempts = 0
+        let wrong = waitForExport(until: threeObservations) {
+            attempts += 1
+            return try exportDialog(baseline: baseline, windows: attempts == 1 ? opened + ["extra"] : windows, phase: phase)
+        }
+        #expect(wrong == .refuse)
+        #expect(attempts == 1)
+    }
+    for phase in [ExportWindowPhase.settings("settings"), .closing("settings")] {
+        #expect(ExportObservation {
+            try exportDialog(baseline: baseline, windows: baseline + ["other"], phase: phase)
+        } == .refuse)
+    }
+    #expect(ExportObservation {
+        try exportDialog(baseline: baseline, windows: opened, phase: .closing("settings"))
+    } == .notReady)
+    #expect(ExportObservation {
+        try exportDialog(baseline: baseline, windows: ["main"], phase: .closing("settings"))
+    } == .refuse)
+}
+
+@Test func exportWaitsRefuseKnownMismatchesWithoutWaitingForAnotherRead() {
+    let duplicates = settings([button("Save as a text file"), button("Save as a text file")])
+    let wrongRoom = settings([label("Chatroom Information"), label("Another room")])
+    let wrongFile = settings([Node("sheet", "AXSheet", identifier: "save-panel", children: [
+        Node("field", "AXTextField", identifier: "saveAsNameTextField", value: "KakaoTalk_Chat_Other_2026-09-11-09-05-04"),
+    ])])
+    let duplicateOK = settings([Node("sheet", "AXSheet", children: [button("OK"), button("OK")])])
+    let duplicateClose = settings([Node("second", "AXButton", subrole: "AXCloseButton", enabled: true)])
+    let readers: [() throws -> String] = [
+        { try button("Menu").observeMenuItem(button: "original", status: 0) },
+        { try wrongRoom.observePane(room: room) },
+        { try duplicates.observeDocument() },
+        { _ = try wrongFile.observePanel(request); return "save" },
+        { try duplicateOK.observeCompletion() },
+        { try duplicateClose.observeClose() },
+    ]
+    for read in readers {
+        var attempts = 0
+        let observed = waitForExport(until: threeObservations) {
+            attempts += 1
+            return attempts == 1 ? try read() : "unexpected retry"
+        }
+        #expect(observed == .refuse)
+        #expect(attempts == 1)
+    }
+}
+
+@Test func exportWaitsAllowTransitionsWithoutSelectingAControl() {
+    let panel = settings([Node("panel", "AXSheet", identifier: "save-panel")])
+    #expect(ExportObservation { try panel.observeCompletion() } == .notReady)
+    #expect(ExportObservation { try settings([]).observePanel(request) } == .notReady)
+    #expect(ExportObservation { try settings([]).observePane(room: room) } == .notReady)
+    #expect(ExportObservation { try settings([]).observeDocument() } == .notReady)
+    #expect(ExportObservation { try panel.observeClose() } == .notReady)
+    #expect(ExportObservation { try button("Menu").observeMenuItem(button: "Menu", status: 0) } == .notReady)
+}
+
+@Test func exportWaitsRespectFocusTransitionsAndNeverHideAKnownMismatch() {
+    let complete = settings([Node("sheet", "AXSheet", children: [
+        label("100%"), label("Successfully exported your chat history."), button("OK")
+    ])])
+    var reads = 0
+    let result = waitForExport(until: threeObservations) {
+        reads += 1
+        return try complete.focusedTarget(focus: { reads == 1 ? nil : "sheet" }) {
+            try $0.observeCompletion()
+        }
+    }
+    #expect(result == .ready("OK"))
+    #expect(reads == 2)
+    #expect(!confirmExportTarget("OK") {
+        try complete.focusedTarget(focus: { nil }) { try $0.observeCompletion() }
+    })
+    let wrong = settings([label("Chatroom Information"), label("Another room")])
+    #expect(ExportObservation {
+        try wrong.focusedTarget(focus: { nil }) { try $0.observePane(room: room) }
+    } == .refuse)
+}

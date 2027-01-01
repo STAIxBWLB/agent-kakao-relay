@@ -78,6 +78,60 @@ fn text_export_review_names_each_room_without_changing_machine_status() {
 }
 
 #[test]
+fn export_state_errors_are_not_reported_as_rooms_in_either_language() {
+    for linked in [false, true] {
+        let home = setup();
+        let state = home.path().join(".agent-kakao-relay/state");
+        fs::create_dir_all(&state).unwrap();
+        let exports = state.join("exports");
+        if linked {
+            std::os::unix::fs::symlink(home.path(), exports).unwrap();
+        } else {
+            // ENOTDIR is deterministic even if the test user can bypass mode bits.
+            fs::write(exports, "unreadable as a directory").unwrap();
+        }
+        let beat = serde_json::json!({"state":"running","heartbeat_at":jiff::Timestamp::now()})
+            .to_string();
+        fs::write(home.path().join("bus/status/relay.json"), &beat).unwrap();
+        for (args, message, code) in [
+            (&["status"][..], "Cannot verify the export history", 0),
+            (
+                &["status", "--lang", "en"],
+                "Cannot verify the export history",
+                1,
+            ),
+            (
+                &["status", "--lang", "ko"],
+                "내보내기 기록을 확인할 수 없습니다",
+                1,
+            ),
+        ] {
+            let out = cli(home.path(), args)
+                .env("COLUMNS", "240")
+                .output()
+                .unwrap();
+            let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{text}");
+            assert!(
+                text.contains(message) && text.contains("state/exports"),
+                "{text}"
+            );
+            for wrong in [
+                "Export review needed for",
+                "moving the marker",
+                "대화 내보내기 확인 필요",
+            ] {
+                assert!(!text.contains(wrong), "{text}");
+            }
+        }
+        assert_eq!(
+            run(&mut cli(home.path(), &["status", "--json"])).trim(),
+            beat
+        );
+    }
+}
+
+#[test]
 fn photo_review_is_visible_before_a_fresh_heartbeat_changes() {
     let home = setup();
     let dir = home.path().join(".agent-kakao-relay/state");

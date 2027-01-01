@@ -34,6 +34,8 @@ mod export {
 
     const STATE_ERROR: &str =
         "Cannot verify the export history. Check state/exports before retrying.";
+    const REVIEW_ERROR: &str =
+        "Cannot verify the export history. Check that state/exports is readable and is not a symlink.";
 
     /// The stable slug follows a room rename. Keeping the completion separate
     /// means reviewing an interruption cannot reset the seven-day interval.
@@ -122,23 +124,19 @@ mod export {
 
     /// An unreadable marker still identifies a held slug, even with no
     /// heartbeat or room registry. The filename carries the stable slug.
-    pub fn export_reviews(state_dir: &Path) -> Vec<String> {
+    pub fn export_reviews(state_dir: &Path) -> Result<Vec<String>, String> {
         let dir = state_dir.join("exports");
         if dir.is_symlink() {
-            return vec![STATE_ERROR.into()];
+            return Err(REVIEW_ERROR.into());
         }
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
-            Err(_) => return vec![STATE_ERROR.into()],
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(REVIEW_ERROR.into()),
         };
         let mut rooms = Vec::new();
         for entry in entries {
-            let Ok(entry) = entry else {
-                rooms.push(STATE_ERROR.into());
-                continue;
-            };
-            let path = entry.path();
+            let path = entry.map_err(|_| REVIEW_ERROR)?.path();
             let Some(slug) = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -160,7 +158,25 @@ mod export {
             rooms.push(format!("{title:?} (state/exports/{slug}.pending)"));
         }
         rooms.sort();
-        rooms
+        Ok(rooms)
+    }
+
+    #[test]
+    fn export_state_errors_block_input_before_any_probe() {
+        for linked in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let exports = dir.join("exports");
+            if linked {
+                std::os::unix::fs::symlink(dir, exports).unwrap();
+            } else {
+                fs::write(exports, "not a directory").unwrap();
+            }
+            assert_eq!(export_reviews(dir), Err(REVIEW_ERROR.to_string()));
+            let error =
+                check_export_ui_with(&dir.join("unused"), dir, |_| panic!("unexpected probe"));
+            assert_eq!(error, Err(REVIEW_ERROR.to_string()));
+        }
     }
 
     const OPEN: &str = "A settings window, sheet or menu is open. Close it in KakaoTalk. The relay will check again.";
@@ -229,16 +245,13 @@ mod export {
         state_dir: &Path,
         probe: impl FnOnce(bool) -> bool,
     ) -> Result<(), String> {
-        let rooms = export_reviews(state_dir);
+        let rooms = export_reviews(state_dir)?;
         if rooms.is_empty() {
             return if probe(false) {
                 Ok(())
             } else {
                 Err(INCOMPLETE.into())
             };
-        }
-        if rooms.iter().any(|room| room == STATE_ERROR) {
-            return Err(STATE_ERROR.into());
         }
         let reason = |detail: &str| format!("Export review for {}. {detail}", rooms.join(", "));
         let background = matches!(export_screen(driver).map_err(reason)?, Screen::Background);

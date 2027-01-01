@@ -131,8 +131,11 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
         || heartbeat["rooms"]
             .as_array()
             .is_some_and(|rooms| rooms.iter().any(|room| room["error"].is_string()));
-    let needs_attention =
-        !exports.is_empty() || photo_review.is_some() || unready || blocked || failing;
+    let needs_attention = !matches!(&exports, Ok(rooms) if rooms.is_empty())
+        || photo_review.is_some()
+        || unready
+        || blocked
+        || failing;
     let label = match report["state"].as_str() {
         Some("running") if needs_attention => {
             l.t("Collection needs attention", "수집 상태 확인 필요")
@@ -186,11 +189,20 @@ pub fn status(report: &Value, heartbeat: &Value, lang: &str) -> ExitCode {
             });
         }
     }
-    for room in exports {
-        output::line(&format!(
-            "{} {room}",
-            l.t("Export review needed for", "대화 내보내기 확인 필요")
-        ));
+    match exports {
+        Ok(rooms) => {
+            for room in rooms {
+                output::line(&format!(
+                    "{} {room}",
+                    l.t("Export review needed for", "대화 내보내기 확인 필요")
+                ));
+            }
+        }
+        Err(reason) => output::line(if l.0 {
+            "내보내기 기록을 확인할 수 없습니다. state/exports 폴더의 읽기 권한을 확인하세요. 심볼릭 링크는 사용할 수 없습니다."
+        } else {
+            &reason
+        }),
     }
     if let Some(review) = photo_review {
         output::line(l.t(

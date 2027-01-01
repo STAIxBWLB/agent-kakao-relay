@@ -212,7 +212,7 @@ When clocks advance, the daily run moves forward by the size of the gap (02:30 b
 
 ### Experimental skipping
 
-By default the relay opens every enabled room and logs which reads it could have skipped. After opt-in, it still opens a room for at least seven consecutive qualifying scheduled observations with no unexpected messages or files. The chat list must show one matching room whose activity date precedes its last complete read. A failed scan, interrupted or incomplete cycle, unexpected news in a candidate room, or a change to the room list or schedule restarts the checks. Evidence lives in the private `state/skip-unchanged.json`. Old logs do not count.
+By default the relay opens every enabled room and logs which reads it could have skipped. After opt-in, it still opens a room for at least seven consecutive qualifying scheduled observations with no unexpected messages or files. The chat list must show one matching room whose activity date precedes its last complete read. A failed scan, interrupted or incomplete cycle, unexpected news in a candidate room, or a change to the room list or schedule restarts the checks. Evidence lives in the private `state/skip-unchanged.json`. Old logs do not count. A due export forces a read but neither adds to nor resets an otherwise qualifying series. Messages filled in from the export still count in collection totals. Only new messages from the read and newly collected files count as unexpected activity.
 
 A skipped room retains its last read, message IDs and failure state. Skips are logged separately and excluded from read counts. New or unclear activity requires a read. Manual collection always opens the selected rooms. Sunday in the configured time zone is a full sweep, with a catch-up after a missed Sunday. Rooms with `files_allowed` always open because a file row can gain a `Save` button without new chat activity. Rooms with both `files.photos_enabled` and `photos_allowed` also always open. Downloads still require all file and photo permissions. The cause of late downloads in actual use remains unverified.
 
@@ -378,11 +378,13 @@ After a successful import, the relay waits **seven days** before exporting that 
 
 For the file just created, the driver verifies the English controls and completion text. The log records `english=driver-labels`. The offline command still requires `--english` in the absence of an undated deletion. Both paths refuse an unexpected undated record. The relay removes only its verified CSV after successful import and preserves earlier files.
 
-**If an export stops**, the relay still counts the messages it read. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. An uncertain press stops the rest of the cycle. Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
+**If an export stops**, the relay still counts the messages it read. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. The driver can repeat a partial read while a dialog changes. It never repeats a press. An uncertain press stops the rest of the cycle. Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
 
 While any marker exists, collection, queued sends and dashboard actions first check for an open settings window, sheet or menu without pressing anything. If the app is closed, normal startup can proceed. If a background app reports no windows, the relay can bring it forward and checks again before input.
 
 An open control or an incomplete check blocks input and identifies the rooms awaiting review. Close any open controls yourself. For an incomplete check, verify Accessibility access, bring the app to the front and reopen its main window if closed. Collection and queued sends resume automatically once the check passes. You can then retry the dashboard action. The marker can stay in place.
+
+If status cannot check `state/exports`, input stays blocked. Check that the directory is readable and is not a symlink before reviewing any markers.
 
 **To allow another export of one room**
 
