@@ -812,6 +812,7 @@ fn poll_once_with_guard(
     // Would-skip rooms that had a new message or file this cycle.
     let mut skipped_news: Vec<String> = Vec::new();
     let mut complete = scan.is_some() && runtime.sync_root_writable == Some(true);
+    let mut exports_paused = false;
 
     for (chat, &would_skip) in rooms.iter().zip(&skips) {
         // Pause can be toggled between rooms; honor it quickly.
@@ -860,6 +861,9 @@ fn poll_once_with_guard(
                 history.clean.remove(&slug);
             }
         }
+        // A due export still requires its read, even when this cycle's
+        // remaining menu presses have been deferred.
+        let export = export.filter(|_| !exports_paused);
         let mut count = RoomCycleCount {
             chat: chat.name.clone(),
             slug: slug.clone(),
@@ -1560,6 +1564,10 @@ fn poll_once_with_guard(
                             let (reason, stop) = match failure {
                                 ExportError::Window(reason) => (reason, true),
                                 ExportError::Local(reason) => (reason, false),
+                                ExportError::MenuClosed => {
+                                    exports_paused = true;
+                                    ("[REFUSED] Chatroom Settings was unavailable. The room menu was closed. Further exports will wait until the next collection.".into(), false)
+                                }
                             };
                             // The read is already filed. Report this separately
                             // from read failures, even if the UI is blocked.
@@ -4502,6 +4510,10 @@ from pathlib import Path
 script, command, title, flag, folder, pin, number = sys.argv
 assert (command, flag, pin, number) == ("export-text", "--folder", "--window", "72")
 mode = Path(script).with_suffix(".mode").read_text()
+if mode.startswith(("reply:", "fail:", "nonzero:")):
+    kind, response = mode.split(":", 1)
+    print(json.dumps({"error": response}) if kind == "fail" else response)
+    sys.exit(0 if kind == "reply" else 1)
 if mode in ("outdated", "uncertain"):
     reason = 'unknown command "export-text"; expected rows or check'
     if mode == "uncertain":
@@ -4710,6 +4722,96 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
         }
     }
 
+    fn add_export_room(config: &mut Config, client: &KakaoClient, second: &str) {
+        config.chats.push(ChatConfig {
+            name: second.into(),
+            enabled: true,
+            export_allowed: true,
+            ..Default::default()
+        });
+        set_chats(client.driver(), &[(BUDDY, "Sep 15"), (second, "Sep 15")]);
+        set_open_reply(client.driver(), second, Some(r#"{"window":72}"#));
+        let scan = client.chats_native_at(config.now().date()).unwrap();
+        let entries = crate::rooms::merge(&scan, config, None);
+        crate::rooms::write_rooms_file(
+            &config.sync_root(),
+            &crate::rooms::rooms_file(entries, 0, 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn text_export_menu_close_keeps_later_due_reads_in_the_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, _) = due_export_rig(dir, SHADOW_RUNS);
+        config.chats[1].export_allowed = true;
+        // Changing the grant changes the history profile. Qualify this
+        // room under the new profile so it would otherwise be skipped.
+        let mut history = SkipHistory::begin(&config, dir).unwrap();
+        history.clean.insert("quiet".into(), SHADOW_RUNS);
+        history.save(dir);
+        std::fs::write(
+            client.driver().with_extension("mode"),
+            r#"reply:{"menu_closed":true}"#,
+        )
+        .unwrap();
+        let report = export_pass(dir, &config, &client).0;
+        assert_eq!((report.skipped_unchanged, report.rooms.len()), (0, 2));
+        assert!(report.rooms[1].would_skip && report.rooms[1].read > 0);
+        assert_eq!(log_count(dir, "Chatroom Settings"), 1);
+        assert_eq!(
+            SkipHistory::begin(&config, dir).unwrap().clean["quiet"],
+            SHADOW_RUNS
+        );
+    }
+
+    #[test]
+    fn text_export_verified_menu_close_defers_only_exports_for_one_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, _) = export_rig(dir, r#"reply:{"menu_closed":true}"#);
+        add_export_room(&mut config, &client, "Sample Pal");
+        config.files.enabled = true;
+        config.files.download_dir = Some(dir.display().to_string());
+        config.chats[1].files_allowed = true;
+        let other = dir.join("exports/another.pending");
+        std::fs::create_dir(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "Another").unwrap();
+        let report = {
+            let _collector = state::collection_lock(dir).unwrap();
+            native_cycle(dir, &config, &client, &[])
+        };
+        assert!(!report.collection_blocked);
+        assert_eq!(report.rooms.len(), 2);
+        assert!(report.rooms.iter().all(|r| r.read > 0 && r.error.is_none()));
+        assert_eq!(report.rooms[1].files, 1);
+        assert_eq!(log_count(dir, "Chatroom Settings"), 1);
+        assert_eq!(std::fs::read(&other).unwrap(), b"Another");
+        for room in &report.rooms {
+            let state = crate::native::ExportState::new(dir, &room.slug);
+            assert!(!state.pending());
+            assert!(state.due(config.now().timestamp()).unwrap());
+        }
+        let calls = driver_args(client.driver());
+        // The unrelated marker also causes a check at cycle start.
+        let first = calls
+            .iter()
+            .position(|s| s.starts_with("export-text "))
+            .unwrap();
+        assert!(calls[first].starts_with("export-text Sample Buddy "));
+        assert_eq!(calls[first + 1], "export-check");
+        assert!(calls[first + 2..]
+            .iter()
+            .all(|s| !s.starts_with("export-") && !s.starts_with("probe")));
+
+        std::fs::write(client.driver().with_extension("mode"), "short").unwrap();
+        let next = export_pass(dir, &config, &client).0;
+        assert!(!next.collection_blocked);
+        assert_eq!(log_count(dir, "export: english=driver-labels"), 2);
+        assert!(other.is_file());
+    }
+
     #[test]
     fn text_export_hold_only_affects_one_room_and_never_latches_the_queue() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4736,21 +4838,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             )
         };
         let second = "Sample Pal";
-        config.chats.push(ChatConfig {
-            name: second.into(),
-            enabled: true,
-            export_allowed: true,
-            ..Default::default()
-        });
-        set_chats(client.driver(), &[(BUDDY, "Sep 15"), (second, "Sep 15")]);
-        set_open_reply(client.driver(), second, Some(r#"{"window":72}"#));
-        let scan = client.chats_native_at(config.now().date()).unwrap();
-        let entries = crate::rooms::merge(&scan, &config, None);
-        crate::rooms::write_rooms_file(
-            &config.sync_root(),
-            &crate::rooms::rooms_file(entries, 0, 1),
-        )
-        .unwrap();
+        add_export_room(&mut config, &client, second);
         let failed = pass(&config, &mut runtime);
         assert!(failed.collection_blocked);
         assert_eq!(failed.rooms.len(), 1);
@@ -4913,7 +5001,22 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
 
     #[test]
     fn text_export_refusal_does_not_starve_later_rooms_but_an_open_or_unreadable_ui_stops_input() {
+        let closed_menu = r#"reply:{"menu_closed":true}"#;
         for (mode, reply, diagnostic, proceed) in [
+            (
+                r#"reply:{"pressed":false,"error":"[REFUSED] export-step:menu"}"#,
+                r#"{"clear":true}"#,
+                "room Menu button",
+                true,
+            ),
+            (closed_menu, r#"{"clear":false}"#, "menu is open", false),
+            (closed_menu, "unreadable", "check was incomplete", false),
+            (
+                closed_menu,
+                r#"{"background_empty":true}"#,
+                "check was incomplete",
+                false,
+            ),
             ("before", r#"{"clear":true}"#, "[REFUSED]", true),
             ("before", r#"{"clear":false}"#, "menu is open", false),
             ("before", "unreadable", "check was incomplete", false),
@@ -4958,7 +5061,8 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
                 );
                 assert_eq!(
                     calls.iter().filter(|s| *s == "export-check").count(),
-                    usize::from(mode == "before")
+                    usize::from(mode != "outdated"),
+                    "{mode} {reply}"
                 );
                 assert_eq!(
                     calls.iter().any(|s| s.starts_with("open Sample Pal")),
@@ -5083,6 +5187,37 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
     #[test]
     fn text_export_never_repeats_an_uncertain_press_or_deletes_an_unverified_file() {
         for (mode, detail) in [
+            (
+                "fail:[REFUSED] export-step:settings",
+                "[REFUSED] Export stopped at Chatroom Settings",
+            ),
+            (
+                "fail:[TIMEOUT] export-step:menu-close",
+                "[TIMEOUT] Export stopped at closing the room menu",
+            ),
+            (
+                "fail:[NOT_FRONTMOST] export-step:save",
+                "[NOT_FRONTMOST] Export stopped at Save",
+            ),
+            (
+                "fail:[REFUSED] export-step:settings-hidden-value-z",
+                "Export stopped. Check the settings window",
+            ),
+            (
+                r#"reply:{"menu_closed":true,"extra":"hidden-value-z"}"#,
+                "ambiguous",
+            ),
+            (
+                r#"reply:{"menu_closed":false,"menu_closed":true}"#,
+                "ambiguous",
+            ),
+            (r#"reply:{"menu_closed":false}"#, "ambiguous"),
+            (r#"reply:{"menu_closed":"true"}"#, "ambiguous"),
+            ("reply:[true]", "ambiguous"),
+            (
+                r#"nonzero:{"menu_closed":true}"#,
+                "Export stopped. Check the settings window",
+            ),
             ("[TIMEOUT]", "[TIMEOUT]"),
             ("[NOT_FRONTMOST]", "[NOT_FRONTMOST]"),
             ("folder mismatch", "once by hand"),

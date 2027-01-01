@@ -28,7 +28,9 @@
 //     {"background_empty":true} for an empty window list in the background.
 //     Incomplete reads fail.
 //     An export-text refusal proven to precede the first AXPress exits 0
-//     with {"error":..,"pressed":false}. All other failures exit nonzero.
+//     with {"error":..,"pressed":false}. A verified dismissal of this
+//     call's own room menu by one Escape returns {"menu_closed":true}.
+//     All other failures exit nonzero.
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
 //   agent-kakao-driver probe [--activate]

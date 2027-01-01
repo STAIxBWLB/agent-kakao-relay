@@ -333,6 +333,36 @@ mod export {
 
     fn driver_error(error: String) -> String {
         // Never forward untrusted driver text, which can include a title or path.
+        const GENERAL: &str = "[REFUSED] Export stopped. Check the settings window and any existing file. Nothing was removed.";
+        let command = format!("{} export-text: ", crate::files::DRIVER_NAME);
+        if let Some((kind, step)) = error
+            .strip_prefix(&command)
+            .and_then(|message| message.split_once(" export-step:"))
+        {
+            let tag = match kind {
+                "[REFUSED]" => "[REFUSED]",
+                "[TIMEOUT]" => "[TIMEOUT]",
+                "[NOT_FRONTMOST]" => "[NOT_FRONTMOST]",
+                _ => return GENERAL.into(),
+            };
+            let label = match step {
+                "menu" => "the room Menu button",
+                "settings" => "Chatroom Settings",
+                "menu-close" => "closing the room menu",
+                "dialog" => "the settings window",
+                "pane" => "the settings pane",
+                "document" => "Save as a text file",
+                "panel" => "the save panel",
+                "cancel" => "Cancel",
+                "save" => "Save",
+                "completion" => "the completion sheet",
+                "file" => "the exported file check",
+                "ok" => "OK",
+                "close" => "the settings window close button",
+                _ => return GENERAL.into(),
+            };
+            return format!("{tag} Export stopped at {label}. Any export was left in place.");
+        }
         if error.contains("folder mismatch") {
             "[REFUSED] Wrong export folder. Save there once by hand using the configured private folder.".into()
         } else if error.contains("export missing") {
@@ -342,7 +372,7 @@ mod export {
         } else if error.contains("[NOT_FRONTMOST]") {
             "[NOT_FRONTMOST] Export stopped. Any export was left in place.".into()
         } else {
-            "[REFUSED] Export stopped. Check the settings window and any existing file. Nothing was removed.".into()
+            GENERAL.into()
         }
     }
 
@@ -350,6 +380,9 @@ mod export {
     pub(crate) enum ExportError {
         /// The UI could still be open. No more input in this cycle.
         Window(String),
+        /// The driver closed its menu and the screen is clear. Subsequent
+        /// rooms may have the same menu, so defer their exports this cycle.
+        MenuClosed,
         /// Local errors or a refusal known to leave the screen clear.
         Local(String),
     }
@@ -416,37 +449,44 @@ mod export {
         if !reply.starts_with('{') {
             return Err(ExportError::Window(CHANGED.into()));
         }
-        // An ordinary driver failure, including a timeout, says nothing
-        // about whether AXPress was delivered. Only this reply proves it.
+        // A verified Escape is distinct from refusing before any press.
+        // Both replies require a fresh check before further input.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Closed {
+            menu_closed: bool,
+        }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Refusal {
             pressed: bool,
             error: String,
         }
-        if let Ok(Refusal {
+        let stopped = if let Ok(Closed { menu_closed: true }) = serde_json::from_str(&reply) {
+            ExportError::MenuClosed
+        } else if let Ok(Refusal {
             pressed: false,
             error,
         }) = serde_json::from_str(&reply)
         {
-            if error.starts_with("[REFUSED] ") || error.starts_with("[NOT_FRONTMOST] ") {
-                fs::remove_file(&state.pending)
-                    .map_err(|_| ExportError::Window(STATE_ERROR.into()))?;
-                // A persistent refusal (for example an absent Menu button)
-                // must not starve every later room. A pre-existing dialog
-                // is still possible. Inspect once without activating.
-                return Err(match require_clear(driver) {
-                    Ok(()) if error.starts_with("[NOT_FRONTMOST] ") => {
-                        ExportError::Local("[NOT_FRONTMOST] Export skipped before the first press. Check that KakaoTalk is in front.".into())
-                    }
-                    Ok(()) => ExportError::Local(
-                        "[REFUSED] Export skipped before the first press. Check the selected room and English controls.".into(),
-                    ),
-                    Err(reason) => ExportError::Window(format!("[REFUSED] {reason}")),
-                });
-            }
-        }
-        verify_receipt(folder, directory, title, &reply, before).map_err(ExportError::Window)
+            let reason = if error == "[REFUSED] export-step:menu" {
+                "[REFUSED] Export skipped before the first press. Check the room Menu button."
+            } else if error.starts_with("[NOT_FRONTMOST] ") {
+                "[NOT_FRONTMOST] Export skipped before the first press. Check that KakaoTalk is in front."
+            } else if error.starts_with("[REFUSED] ") {
+                "[REFUSED] Export skipped before the first press. Check the selected room and English controls."
+            } else {
+                return Err(ExportError::Window(CHANGED.into()));
+            };
+            ExportError::Local(reason.into())
+        } else {
+            return verify_receipt(folder, directory, title, &reply, before)
+                .map_err(ExportError::Window);
+        };
+        fs::remove_file(&state.pending).map_err(|_| ExportError::Window(STATE_ERROR.into()))?;
+        require_clear(driver)
+            .map_err(|reason| ExportError::Window(format!("[REFUSED] {reason}")))?;
+        Err(stopped)
     }
 
     fn verify_receipt(
