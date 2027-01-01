@@ -10,7 +10,7 @@ private let missingFile = "[REFUSED] export missing. Check for another folder wi
 
 /// Bound the walk, skip transcripts and directory listings, and never treat
 /// a partial read as evidence that a control or sheet is absent.
-private func exportView(_ root: AXUIElement) -> View {
+private func exportView(_ root: AXUIElement, onFailure: (String) -> Never = fail) -> View {
     var remaining = 500
     func visit(_ element: AXUIElement, depth: Int) -> View {
         guard depth <= 16, remaining > 0, let attrs = strictAttrs(element, [
@@ -18,18 +18,18 @@ private func exportView(_ root: AXUIElement) -> View {
             "AXEnabled", "AXChildren", "AXPosition", "AXSize",
         ]), let role = attrs["AXRole"] as? String, !role.isEmpty,
             let children = rowChildren(attrs, as: AXUIElement.self)
-        else { fail(uncertain) }
+        else { onFailure(uncertain) }
         remaining -= 1
         if ["AXWindow", "AXSheet", "AXMenu"].contains(role) && attrs["AXChildren"] == nil {
-            fail(uncertain)
+            onFailure(uncertain)
         }
         for key in ["AXSubrole", "AXTitle", "AXDescription", "AXIdentifier"] {
-            if let value = attrs[key], !(value is String) { fail(uncertain) }
+            if let value = attrs[key], !(value is String) { onFailure(uncertain) }
         }
         if ["AXButton", "AXMenuItem", "AXPopUpButton", "AXTextField"].contains(role),
             let value = attrs["AXValue"], !(value is String)
         {
-            fail(uncertain)
+            onFailure(uncertain)
         }
         let opaque = ["AXTable", "AXOutline", "AXList", "AXBrowser", "AXTextArea", "AXImage", "AXLink"]
         return View(
@@ -55,27 +55,45 @@ private func awaitExport<T>(_ seconds: Double, _ read: () -> T?) -> T {
     return found
 }
 
+/// A pending export can leave controls open. Never activate or launch the
+/// app, post input, or try to dismiss anything on this path.
+func commandExportCheck(_ arguments: [String]) -> Never {
+    guard arguments.isEmpty, AXIsProcessTrusted(), let running = runningKakao(),
+        exportIsClear(
+            app: appElement(running, timeout: nativeMessagingTimeout),
+            read: strictAttrs, decode: { axElement($0) })
+    else { fail("[REFUSED] Cannot confirm that settings, sheets and menus are closed.") }
+    emit(["clear": true])
+    exit(0)
+}
+
 func commandExportText(_ arguments: [String]) -> Never {
+    var attempted = false
+    func refuse(_ message: String) -> Never {
+        if attempted { fail(message) }
+        emit(["error": message, "pressed": false])
+        exit(0)
+    }
     guard let request = TextExportRequest(arguments) else {
-        fail("[REFUSED] export-text needs TITLE --folder ABSOLUTE_PATH [--window N].")
+        refuse("[REFUSED] export-text needs TITLE --folder ABSOLUTE_PATH [--window N].")
     }
     guard let folder = try? ExportFolder(path: request.folder) else {
-        fail("[REFUSED] Check that the export folder belongs to you, has mode 0700 and is not linked.")
+        refuse("[REFUSED] Check that the export folder belongs to you, has mode 0700 and is not linked.")
     }
     guard AXIsProcessTrusted(), let running = runningKakao() else {
-        fail("[REFUSED] Check Accessibility permission and open the room first.")
+        refuse("[REFUSED] Check Accessibility permission and open the room first.")
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
     func front() {
         guard kakaoFrontmost(running) else {
-            fail("[NOT_FRONTMOST] Bring KakaoTalk to the front and inspect any open dialog.")
+            refuse("[NOT_FRONTMOST] Bring KakaoTalk to the front and inspect any open dialog.")
         }
     }
     func windows() -> [AXUIElement] {
         front()
         guard let list = strictAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement],
             !list.isEmpty
-        else { fail(uncertain) }
+        else { refuse(uncertain) }
         return list
     }
     let baseline = windows()
@@ -86,33 +104,35 @@ func commandExportText(_ arguments: [String]) -> Never {
             kind != "AXDialog", kind != "AXSystemDialog", sheetState(of: window) == false
         else { return false }
         return true
-    }) else { fail("[REFUSED] Close any existing settings window or dialog before exporting.") }
+    }) else { refuse("[REFUSED] Close any existing settings window or dialog before exporting.") }
 
     func newDialog() -> AXUIElement? {
         let now = windows()
         let added = newWindows(before: baseline, after: now, same: { CFEqual($0, $1) })
         guard added.count <= 1, now.count == baseline.count + added.count,
             newWindows(before: now, after: baseline, same: { CFEqual($0, $1) }).isEmpty
-        else { fail(uncertain) }
+        else { refuse(uncertain) }
         return added.first
     }
 
     let rooms = roomWindows(request.room, number: request.window, among: baseline, in: app)
     guard rooms.count == 1, let room = rooms.first, let summary = probeWindowSummary(room),
         roomWindowRefusal([summary]) == nil
-    else { fail("[REFUSED] Select exactly one open room before exporting.") }
+    else { refuse("[REFUSED] Select exactly one open room before exporting.") }
 
     func roomView() -> View {
         guard newDialog() == nil, isKeyWindow(room, of: app), dialogGuard(room, in: app) == nil,
             let current = roomWindows(request.room, number: request.window, in: app).only,
             CFEqual(current, room)
-        else { fail(uncertain) }
-        return exportView(room)
+        else { refuse(uncertain) }
+        return exportView(room, onFailure: refuse)
     }
 
     func press(_ action: ExportPress, _ element: AXUIElement) -> Int32 {
-        guard exportView(element).allows(action) else { fail(uncertain) }
+        guard exportView(element, onFailure: refuse).allows(action) else { refuse(uncertain) }
         front()
+        // The call itself can time out after delivering the press.
+        attempted = true
         let status = AXUIElementPerformAction(element, "AXPress" as CFString)
         guard status == .success || (action == .menu && status == .cannotComplete) else {
             if status == .cannotComplete { fail("[TIMEOUT] The press may have worked. Inspect the room and export folder.") }
@@ -121,7 +141,7 @@ func commandExportText(_ arguments: [String]) -> Never {
         return status.rawValue
     }
 
-    guard let menu = roomView().menuButton(open: false) else { fail(uncertain) }
+    guard let menu = roomView().menuButton(open: false) else { refuse(uncertain) }
     let menuStatus = press(.menu, menu.element)
     let item: AXUIElement = awaitExport(3) {
         let view = roomView()

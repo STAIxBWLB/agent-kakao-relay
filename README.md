@@ -374,14 +374,18 @@ chats:
     export_allowed: true
 ```
 
-The relay exports at most once per room in **seven days**. When an export is due, a scheduled or manual collection reads and stores the room's messages first. The CSV contains the whole history. Only the default stored range is imported. File and photo permissions stay separate.
+After a successful import, the relay waits **seven days** before exporting that room again, even after a restart. When an export is due, a scheduled or manual collection reads and stores the room's messages first. The CSV contains the whole history. Only the default stored range is imported. File and photo permissions stay separate. A slash in a room title appears as `:` in the CSV file name.
 
 For the file just created, the driver verifies the English controls and completion text. The log records `english=driver-labels`. The offline command still requires `--english` in the absence of an undated deletion. Both paths refuse an unexpected undated record. The relay removes only its verified CSV after successful import and preserves earlier files.
 
-**If an export stops**, run `akakao status`. The local marker holds only that room's export, even across restarts. It never expires. Ordinary reads and other rooms continue under the usual dialog checks.
+**If an export stops**, the relay still counts the messages it read. A refusal before the first press leaves no marker. If a window may be open, the relay stops the rest of the cycle. Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
 
-1. Stop the relay and inspect the open windows and private folder. If the driver cancelled a folder mismatch, save once by hand in the configured folder. If another folder has the same name, the relay never searches elsewhere. A failed import leaves the CSV for inspection or offline import.
-2. Verify the outcome and close any remaining dialog yourself. Do not repeat an uncertain press. Move only the `state/exports/<slug>.pending` file shown by `akakao status` out of `~/.agent-kakao-relay/state/exports/`. Leave the `.completed` file in place. It preserves the seven-day interval even if the import failed.
+While any marker exists, collection, queued sends and dashboard actions first check for an open settings window, sheet or menu without pressing anything. If something is open or the check fails, the relay names the affected rooms and refuses input. Close the controls yourself. Collection and queued sends resume automatically once the check passes. You can then retry the dashboard action. The marker can stay in place.
+
+**To allow another export of one room**
+
+1. Stop the relay before moving a marker. It creates the marker before asking the driver to export, so moving it during a call could allow a second attempt. Inspect the open windows and private folder. If the driver cancelled a folder mismatch, save once by hand in the configured folder. If another folder has the same name, the relay never searches elsewhere. A failed import leaves the CSV for inspection or offline import.
+2. Verify the outcome and close any remaining dialog yourself. Do not repeat an uncertain press. Move only the `state/exports/<slug>.pending` file shown by `akakao status` out of `~/.agent-kakao-relay/state/exports/`. Leave the `.completed` file in place. It records the last successful import. A failed import does not restart the seven-day interval.
 3. Restart the relay. See the [driver steps](docs/native-reader.md#text-export) for the exact checks.
 
 ## Files

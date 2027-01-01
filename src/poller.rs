@@ -618,6 +618,12 @@ fn poll_once_with_guard(
         return report;
     }
 
+    // Even status may launch the app. Check pending exports first.
+    if let Err(reason) = crate::native::check_export_ui(client.driver(), state_dir) {
+        driver_blocked(&mut report, runtime, state_dir, reason);
+        return report;
+    }
+
     // The driver's `status`: `kakao.ready`, and whether the cycle may
     // run at all. It launches KakaoTalk when it is not running, and it
     // also blocks on a missing or ungranted driver.
@@ -1546,17 +1552,25 @@ fn poll_once_with_guard(
                                 ),
                             );
                         }
-                        Err(reason) => {
+                        Err(failure) => {
+                            use crate::native::ExportError;
+                            let (reason, stop) = match failure {
+                                ExportError::Window(reason) => (reason, true),
+                                ExportError::Local(reason) => (reason, false),
+                            };
+                            // The read is already filed. Report this separately
+                            // from read failures, even if the UI is blocked.
                             let mut error = format!("export {}: {reason}", chat.name);
                             if export.pending() {
-                                // No further input in this room. A later room
-                                // still has to pass the normal dialog guard.
-                                open_windows.clear();
                                 error.push_str(" Check the window and export folder. Run akakao status before clearing this room's marker.");
                             }
-                            state::log_line(state_dir, &error);
-                            runtime.push_error(error.clone());
-                            count.error = Some(error);
+                            if stop {
+                                open_windows.clear();
+                                driver_blocked(&mut report, runtime, state_dir, error);
+                            } else {
+                                state::log_line(state_dir, &error);
+                                runtime.push_error(error);
+                            }
                         }
                     }
                 }
@@ -1642,6 +1656,9 @@ fn poll_once_with_guard(
         }
         on_room(&count);
         report.rooms.push(count);
+        if report.collection_blocked {
+            break;
+        }
         // Blocked like an open menu: the files pass's dialog guards
         // must not meet a window nobody closed.
         if let Some(reason) = dialog_left_open {
@@ -2264,6 +2281,7 @@ impl BlockBackoff {
 
 fn idle_probe(config: &Config, config_path: &Path, dir: &Path, driver: &Path) -> bool {
     config.send.enabled
+        && crate::native::check_export_ui(driver, dir).is_ok()
         && kakao::idle_ready(driver, || {
             crate::send_queue::has_pending_send(config, dir)
                 && config.check_disk(config_path).is_ok()
@@ -3918,6 +3936,7 @@ case "$1" in
     if [ -f "$reply" ]; then cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0; fi
     printf '%s\n' '{READY_STATUS}' ;;
   open)
+    case "$2" in */*) echo '{{"window":72}}'; exit 0 ;; esac
     reply="$0.open.$2"
     if [ -s "$reply.seq" ]; then
       line=$(head -n 1 "$reply.seq"); tail -n +2 "$reply.seq" > "$reply.seq.t"; mv "$reply.seq.t" "$reply.seq"
@@ -3943,6 +3962,8 @@ case "$1" in
       exit 0
     fi
     cat "$0.photo"; exit 1 ;;
+  export-check)
+    if [ -f "$0.export-check" ]; then cat "$0.export-check"; else echo '{{"clear":true}}'; fi ;;
   export-text)
     exec python3 -I "$0.export" "$@" ;;
   expand)
@@ -4474,10 +4495,19 @@ from pathlib import Path
 script, command, title, flag, folder, pin, number = sys.argv
 assert (command, flag, pin, number) == ("export-text", "--folder", "--window", "72")
 mode = Path(script).with_suffix(".mode").read_text()
+if mode == "array":
+    print(json.dumps([False, "[REFUSED] hidden-value-z"]))
+    sys.exit(0)
+if mode in ("before", "attempted", "malformed"):
+    refusal = dict(error="[REFUSED] hidden-value-z", pressed=mode == "attempted")
+    if mode == "malformed":
+        refusal["extra"] = True
+    print(json.dumps(refusal))
+    sys.exit(0)
 if mode in ("[TIMEOUT]", "[NOT_FRONTMOST]", "folder mismatch", "export missing"):
     print(json.dumps({"error": mode + " hidden-value-z"}))
     sys.exit(1)
-path = Path(folder) / ("KakaoTalk_Chat_" + title + "_2026-09-10-20-00-01.csv")
+path = Path(folder) / ("KakaoTalk_Chat_" + title.replace("/", ":") + "_2026-09-10-20-00-01.csv")
 csv = 'Date,User,Message\n2026-09-10 18:58:01,"Synthetic Own","hidden-value-z"\n'
 if mode != "short":
     csv += ',"","The message has been deleted."\n'
@@ -4493,7 +4523,8 @@ elif mode != "old":
 if mode == "multiple":
     (path.parent / "other.csv").touch()
 s = path.stat()
-print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode == "swapped"), size=s.st_size)))
+name = path.name.replace(":", "/") if mode == "separator" else path.name
+print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "swapped"), size=s.st_size)))
 "#).unwrap();
         (config, client, folder)
     }
@@ -4538,7 +4569,8 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
             config.chats[0].export_allowed = allowed;
             std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
             let (report, _) = export_pass(dir, &config, &client);
-            assert_eq!(report.rooms[0].error.is_some(), enabled && allowed);
+            assert!(report.rooms[0].error.is_none());
+            assert_eq!(log_count(dir, "mode 0700"), usize::from(enabled && allowed));
             assert!(!driver_args(client.driver())
                 .iter()
                 .any(|s| s.starts_with("export-text ")));
@@ -4558,7 +4590,8 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
                 config.export.folder = None;
             }
             let (report, _) = export_pass(dir, &config, &client);
-            assert!(report.rooms[0].error.as_deref().unwrap().contains(missing));
+            assert!(report.rooms[0].error.is_none());
+            assert_eq!(log_count(dir, missing), 1);
             assert_eq!(report.new_messages, 3);
             assert!(!driver_args(client.driver())
                 .iter()
@@ -4592,17 +4625,6 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
                 })),
             )
         };
-        let failed = pass(&config, &mut runtime);
-        assert!(failed.rooms[0]
-            .error
-            .as_ref()
-            .unwrap()
-            .contains("[TIMEOUT]"));
-        let held = &failed.rooms[0].slug;
-        let marker = dir.join("exports").join(format!("{held}.pending"));
-        assert!(marker.is_file());
-        assert!(send_queue_due(&config, &runtime, false, false, None));
-
         let second = "Sample Pal";
         config.chats.push(ChatConfig {
             name: second.into(),
@@ -4612,7 +4634,6 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
         });
         set_chats(client.driver(), &[(BUDDY, "Sep 15"), (second, "Sep 15")]);
         set_open_reply(client.driver(), second, Some(r#"{"window":72}"#));
-        std::fs::write(client.driver().with_extension("mode"), "short").unwrap();
         let scan = client.chats_native_at(config.now().date()).unwrap();
         let entries = crate::rooms::merge(&scan, &config, None);
         crate::rooms::write_rooms_file(
@@ -4620,6 +4641,64 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
             &crate::rooms::rooms_file(entries, 0, 1),
         )
         .unwrap();
+        let failed = pass(&config, &mut runtime);
+        assert!(failed.collection_blocked);
+        assert_eq!(failed.rooms.len(), 1);
+        assert!(failed.rooms[0].error.is_none());
+        assert_eq!(log_count(dir, "[TIMEOUT]"), 1);
+        let held = &failed.rooms[0].slug;
+        let marker = dir.join("exports").join(format!("{held}.pending"));
+        assert!(marker.is_file());
+        assert!(state::LastRead::load(dir).date_of(held, BUDDY).is_some());
+        assert!(!send_queue_due(&config, &runtime, false, false, None));
+        assert!(!driver_args(client.driver())
+            .iter()
+            .any(|c| c.starts_with("export-check") || c.starts_with("open Sample Pal")));
+
+        // A menu or unreadable reply blocks even a fresh process, before
+        // status or any input. Closing it restores the queue during idle.
+        let check = client.driver().with_extension("export-check");
+        for reply in [
+            r#"{"clear":false}"#,
+            "[true]",
+            "bad",
+            r#"{"clear":true,"error":"unclear"}"#,
+        ] {
+            std::fs::write(&check, reply).unwrap();
+            let start = driver_args(client.driver()).len();
+            let mut restarted = RuntimeInfo::default();
+            let blocked = pass(&config, &mut restarted);
+            assert!(blocked.collection_blocked && blocked.rooms.is_empty());
+            assert!(restarted.driver_block.as_deref().unwrap().contains(BUDDY));
+            assert_eq!(&driver_args(client.driver())[start..], ["export-check"]);
+        }
+        let rt = std::sync::RwLock::new(runtime);
+        let now = std::time::Instant::now();
+        let mut recovery = IdleRecovery::default();
+        let settings = dir.join("config.yaml");
+        config.save(&settings).unwrap();
+        let probe = || idle_probe(&config, &settings, dir, client.driver());
+        std::fs::write(
+            client.driver().with_extension("probe"),
+            r#"{"ok":true,"ready":true,"background_empty":false}"#,
+        )
+        .unwrap();
+        recovery.check(dir, &rt, now, || panic!("backoff"));
+        recovery.check(dir, &rt, now + BLOCK_RETRY_MIN, probe);
+        assert!(!send_queue_due(
+            &config,
+            &rt.read().unwrap(),
+            false,
+            false,
+            None
+        ));
+        std::fs::write(check, r#"{"clear":true}"#).unwrap();
+        recovery.check(dir, &rt, now + BLOCK_RETRY_MIN * 3, probe);
+        let mut runtime = rt.into_inner().unwrap();
+        assert!(send_queue_due(&config, &runtime, false, false, None));
+        assert!(marker.is_file());
+
+        std::fs::write(client.driver().with_extension("mode"), "short").unwrap();
         let next = pass(&config, &mut runtime);
         assert_eq!(next.rooms.len(), 2);
         assert!(next
@@ -4646,7 +4725,7 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
     }
 
     #[test]
-    fn text_export_review_after_failed_import_preserves_the_seven_day_limit() {
+    fn text_export_failed_import_keeps_the_marker_without_starting_seven_days() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let (mut config, client, _) = export_rig(dir, "unknown-undated");
@@ -4654,20 +4733,13 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
         config.test_now = Some(first);
         let failed = export_pass(dir, &config, &client).0;
         let slug = &failed.rooms[0].slug;
-        assert!(failed.rooms[0]
-            .error
-            .as_ref()
-            .unwrap()
-            .contains("unnamed deletion"));
+        assert!(failed.rooms[0].error.is_none() && !failed.collection_blocked);
+        assert_eq!(log_count(dir, "unnamed deletion"), 1);
+        assert_eq!(log_count(dir, "--english"), 0);
         let marker = dir.join(format!("exports/{slug}.pending"));
         std::fs::rename(&marker, marker.with_extension("reviewed")).unwrap();
         let history = crate::native::ExportState::new(dir, slug);
-        assert!(!history
-            .due(first + jiff::SignedDuration::from_secs(604799))
-            .unwrap());
-        assert!(history
-            .due(first + jiff::SignedDuration::from_secs(604800))
-            .unwrap());
+        assert!(history.due(first).unwrap());
         std::fs::write(marker.with_extension("completed"), "broken").unwrap();
         assert!(history.due(first).is_err());
     }
@@ -4697,6 +4769,58 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
                 .any(|line| line.starts_with("read ") && line.contains("--keep-window")));
             assert_eq!(log_count(dir, "hidden-value-z"), 0);
             assert_eq!(log_count(dir, "KakaoTalk_Chat_"), 0);
+        }
+    }
+
+    #[test]
+    fn text_export_proven_refusal_before_first_press_clears_only_its_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, _) = export_rig(dir, "before");
+        let other = dir.join("exports/another.pending");
+        std::fs::create_dir(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "Another").unwrap();
+        let (report, closed) = export_pass(dir, &config, &client);
+        assert!(report.rooms[0].error.is_none() && closed.is_empty());
+        assert!(report.collection_blocked);
+        assert!(state::LastRead::load(dir)
+            .date_of(&report.rooms[0].slug, BUDDY)
+            .is_some());
+        assert_eq!(log_count(dir, "[REFUSED]"), 1);
+        assert_eq!(log_count(dir, "hidden-value-z"), 0);
+        assert!(other.is_file());
+        assert_eq!(crate::native::export_reviews(dir).len(), 1);
+        assert_eq!(
+            driver_args(client.driver())
+                .iter()
+                .filter(|s| s.starts_with("export-text "))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn text_export_slashes_are_colons_only_in_the_disk_basename() {
+        for mode in ["ok", "separator"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (_, client, folder) = export_rig(dir, mode);
+            let room = "Sample/One/Two";
+            files::run_driver(client.driver(), &["open", room], Duration::from_secs(3)).unwrap();
+            let state = crate::native::ExportState::new(dir, "example");
+            let saved = crate::native::export_text(
+                client.driver(),
+                room,
+                &folder.canonicalize().unwrap(),
+                &state,
+            );
+            assert!(folder
+                .join("KakaoTalk_Chat_Sample:One:Two_2026-09-10-20-00-01.csv")
+                .is_file());
+            assert_eq!(saved.is_ok(), mode == "ok");
+            assert!(driver_args(client.driver())
+                .iter()
+                .any(|line| line.starts_with("export-text Sample/One/Two ")));
         }
     }
 
@@ -4741,6 +4865,9 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
             ("symlink", "ambiguous"),
             ("old", "ambiguous"),
             ("swapped", "ambiguous"),
+            ("attempted", "ambiguous"),
+            ("malformed", "ambiguous"),
+            ("array", "ambiguous"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
@@ -4750,10 +4877,12 @@ print(json.dumps(dict(file=path.name, device=s.st_dev, inode=s.st_ino + int(mode
                 std::fs::write(&csv, b"original").unwrap();
             }
             let (report, closed) = export_pass(dir, &config, &client);
-            let error = report.rooms[0].error.as_deref().unwrap();
-            assert!(error.contains(detail), "{mode} {error}");
-            assert!(!error.contains("hidden-value-z"));
-            assert!(!report.collection_blocked && closed.is_empty());
+            assert!(report.rooms[0].error.is_none());
+            assert_eq!(log_count(dir, detail), 1, "{mode}");
+            assert_eq!(log_count(dir, "hidden-value-z"), 0);
+            let uncertain = !matches!(mode, "invalid" | "unknown-undated");
+            assert_eq!(report.collection_blocked, uncertain, "{mode}");
+            assert_eq!(closed.is_empty(), uncertain, "{mode}");
             assert_eq!(report.new_messages, 3);
             assert!(crate::native::export_reviews(dir)[0].contains(BUDDY));
             let calls = driver_args(client.driver());

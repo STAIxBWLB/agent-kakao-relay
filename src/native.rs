@@ -101,8 +101,8 @@ mod export {
         }
     }
 
-    /// Only human status views read the local markers. An unreadable marker
-    /// still identifies a held slug, even with no heartbeat or room registry.
+    /// An unreadable marker still identifies a held slug, even with no
+    /// heartbeat or room registry. The filename carries the stable slug.
     pub fn export_reviews(state_dir: &Path) -> Vec<String> {
         let dir = state_dir.join("exports");
         if dir.is_symlink() {
@@ -142,6 +142,33 @@ mod export {
         }
         rooms.sort();
         rooms
+    }
+
+    /// Before entering automation, require a read-only all-clear whenever
+    /// an earlier export could have left a sheet, settings or menu open.
+    pub(crate) fn check_export_ui(driver: &Path, state_dir: &Path) -> Result<(), String> {
+        let rooms = export_reviews(state_dir);
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Check {
+            clear: bool,
+        }
+        if !rooms.iter().any(|room| room == STATE_ERROR)
+            && crate::files::run_driver(driver, &["export-check"], Duration::from_secs(10))
+                .is_ok_and(|raw| {
+                    raw.starts_with('{')
+                        && matches!(serde_json::from_str(&raw), Ok(Check { clear: true }))
+                })
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Cannot confirm that settings, sheets and menus are closed. Check the export for {} and close any open controls. The relay will check again.",
+            rooms.join(", ")
+        ))
     }
 
     const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
@@ -225,12 +252,32 @@ mod export {
         }
     }
 
+    #[derive(Debug)]
+    pub(crate) enum ExportError {
+        /// The UI could still be open. No more input in this cycle.
+        Window(String),
+        /// Local checks before the call or import after verified closure.
+        Local(String),
+    }
+
+    impl From<String> for ExportError {
+        fn from(reason: String) -> Self {
+            Self::Local(reason)
+        }
+    }
+
+    impl From<&str> for ExportError {
+        fn from(reason: &str) -> Self {
+            Self::Local(reason.into())
+        }
+    }
+
     pub(crate) fn export_text(
         driver: &Path,
         title: &str,
         folder: &Path,
         state: &ExportState,
-    ) -> Result<Saved, String> {
+    ) -> Result<Saved, ExportError> {
         let path = folder.to_str().ok_or(FOLDER)?;
         if !folder.is_absolute()
             || folder.file_name().is_none()
@@ -260,18 +307,56 @@ mod export {
             &["export-text", title, "--folder", path],
             Duration::from_secs(90),
         )
-        .map_err(driver_error)?;
-        let receipt: Receipt = serde_json::from_str(&reply).map_err(|_| CHANGED)?;
-        let prefix = format!("KakaoTalk_Chat_{}_", crate::rooms::nfc(title));
+        .map_err(|error| ExportError::Window(driver_error(error)))?;
+
+        // Serde also accepts arrays for structs. Only object receipts
+        // can release a pending export.
+        if !reply.starts_with('{') {
+            return Err(ExportError::Window(CHANGED.into()));
+        }
+        // An ordinary driver failure, including a timeout, says nothing
+        // about whether AXPress was delivered. Only this reply proves it.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Refusal {
+            pressed: bool,
+            error: String,
+        }
+        if let Ok(Refusal {
+            pressed: false,
+            error,
+        }) = serde_json::from_str(&reply)
+        {
+            if error.starts_with("[REFUSED] ") || error.starts_with("[NOT_FRONTMOST] ") {
+                fs::remove_file(&state.pending)
+                    .map_err(|_| ExportError::Window(STATE_ERROR.into()))?;
+                return Err(ExportError::Window(driver_error(error)));
+            }
+        }
+        verify_receipt(folder, directory, title, &reply, before).map_err(ExportError::Window)
+    }
+
+    fn verify_receipt(
+        folder: &Path,
+        directory: File,
+        title: &str,
+        reply: &str,
+        before: HashSet<OsString>,
+    ) -> Result<Saved, String> {
+        let receipt: Receipt = serde_json::from_str(reply).map_err(|_| CHANGED)?;
+        if receipt.file.contains('/') {
+            return Err(CHANGED.into());
+        }
+        let prefix = format!(
+            "KakaoTalk_Chat_{}_",
+            crate::rooms::nfc(title).replace('/', ":")
+        );
         let expected = crate::rooms::nfc(&receipt.file);
         let date = expected
             .strip_prefix(&prefix)
             .and_then(|s| s.strip_suffix(".csv"))
             .ok_or(CHANGED)?;
-        if !reply.starts_with('{')
-            || date.len() != 19
-            || jiff::civil::DateTime::strptime("%Y-%m-%d-%H-%M-%S", date).is_err()
-        {
+        if date.len() != 19 || jiff::civil::DateTime::strptime("%Y-%m-%d-%H-%M-%S", date).is_err() {
             return Err(CHANGED.into());
         }
         let after = contents(folder).map_err(|_| CHANGED)?;
@@ -303,7 +388,7 @@ mod export {
 }
 
 pub use export::export_reviews;
-pub(crate) use export::{export_text, ExportState, Saved};
+pub(crate) use export::{check_export_ui, export_text, ExportError, ExportState, Saved};
 
 // ---------------------------------------------------------------------------
 // Dump shapes

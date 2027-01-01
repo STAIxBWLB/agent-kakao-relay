@@ -22,6 +22,10 @@
 //   agent-kakao-driver read <window title> --limit N [--keep-window] [--pin-photos]
 //   agent-kakao-driver download-photo <window title> INDEX PHOTO_SHA256 --limit N
 //   agent-kakao-driver export-text <window title> --folder DIR [--window N]
+//   agent-kakao-driver export-check
+//     Read only. Prints {"clear":true} only if all windows are unobstructed.
+//     An export-text refusal proven to precede the first AXPress exits 0
+//     with {"error":..,"pressed":false}. All other failures exit nonzero.
 //   agent-kakao-driver chats [--limit N]
 //   agent-kakao-driver check
 //   agent-kakao-driver probe [--activate]
@@ -2724,6 +2728,9 @@ func commandChats(_ args: Args) {
 if CommandLine.arguments.dropFirst().first == "export-text" {
     commandExportText(Array(CommandLine.arguments.dropFirst(2)))
 }
+if CommandLine.arguments.dropFirst().first == "export-check" {
+    commandExportCheck(Array(CommandLine.arguments.dropFirst(2)))
+}
 
 let args = Args.parse(CommandLine.arguments)
 switch args.command {
@@ -2751,5 +2758,5 @@ default:
     fail(
         "unknown command \"\(args.command)\"; expected rows, press-save, scroll-bottom, close, "
             + "close-strays, tab, press-chats, open, read, chats, check, probe, permissions, setup-info, status, "
-            + "send, send-image, export-text or expand")
+            + "send, send-image, export-text, export-check or expand")
 }

@@ -37,6 +37,7 @@ fn write_fake_driver(dir: &Path, dump: &str) -> PathBuf {
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
+  export-check) echo '{{"clear":true}}' ;;
   status)
     [ "$#" -eq 3 ] && [ "$2" = "--snapshot-dir" ] || {{ echo 'unexpected status args' >&2; exit 3; }}
     printf '{{"ok":true,"granted":true,"running":true,"launched":false,"main_window":true,"chat_ui":true,"logged_in":true,"locked":false,"snapshot":null}}\n'
@@ -158,6 +159,7 @@ fn export_hold_survives_restart_without_stopping_ordinary_reads() {
         assert!(runtime.block_logged.is_none());
     }
     let calls = fs::read_to_string(rig.driver.with_extension("args")).unwrap();
+    assert_eq!(calls.lines().filter(|s| *s == "export-check").count(), 2);
     assert!(!calls.contains("export-text"));
 }
 

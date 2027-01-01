@@ -55,7 +55,8 @@ public final class ExportFolder {
     }
 
     private func snapshot(_ filename: String) throws -> (names: Set<String>, target: stat?) {
-        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".."
+        guard !filename.isEmpty, !filename.utf8.contains(UInt8(ascii: "/")), !filename.utf8.contains(0),
+            filename != ".", filename != ".."
         else { throw Failure.invalid }
         let (fd, info) = try Self.openDirectory(path)
         guard info.st_dev == directory.st_dev, info.st_ino == directory.st_ino,

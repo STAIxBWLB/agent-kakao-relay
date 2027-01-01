@@ -327,7 +327,7 @@ pub(crate) fn collect_export(
     state: &crate::native::ExportState,
     title: &str,
     slug: &str,
-) -> Result<(Report, crate::export_parser::EnglishEvidence), String> {
+) -> Result<(Report, crate::export_parser::EnglishEvidence), crate::native::ExportError> {
     let own = own_name(config)?;
     let check_title = || {
         let registered = checked_room(config, state_dir, slug)?;
@@ -349,8 +349,6 @@ pub(crate) fn collect_export(
         &crate::config::expand_tilde(folder),
         state,
     )?;
-    // The export itself completed, even when the subsequent import fails.
-    state.completed(config.now().timestamp())?;
     let import = || {
         let input = crate::export_parser::read_driver_export(&saved, &config.time_zone())?;
         let _store = lock_store(config)?;
@@ -369,6 +367,9 @@ pub(crate) fn collect_export(
         run(Some(&preview.plan_id)).map(|report| (report, input.english))
     };
     let report = import().map_err(|reason| format!("Export kept. Import failed. {reason}"))?;
+    // Start the interval only after applying the import. A later cleanup
+    // failure must not erase that history when the marker is reviewed.
+    state.completed(config.now().timestamp())?;
     saved.remove(state)?;
     Ok(report)
 }

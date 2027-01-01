@@ -642,10 +642,20 @@ impl AppState {
     }
 
     fn ensure_chats_tab(&self, client: &KakaoClient, close_strays: bool) -> Result<bool, String> {
+        self.ensure_chats_tab_with(client, close_strays, &crate::kakao_window::OsaScript)
+    }
+
+    fn ensure_chats_tab_with(
+        &self,
+        client: &KakaoClient,
+        close_strays: bool,
+        runner: &dyn crate::kakao_window::ScriptRunner,
+    ) -> Result<bool, String> {
         #[cfg(test)]
         self.assert_native_allowed();
         self.check_photo_input()?;
-        crate::kakao_window::ensure_chats_tab(client, &crate::kakao_window::OsaScript, close_strays)
+        crate::native::check_export_ui(client.driver(), &self.state_dir)?;
+        crate::kakao_window::ensure_chats_tab(client, runner, close_strays)
     }
 }
 
@@ -2225,6 +2235,8 @@ chats:
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.args"
 case "$1" in
+  export-check) cat "$0.check" ;;
+  tab) echo '{{"tab":"chats"}}' ;;
   chats) cat '{chats}'; grep -q '"error"' '{chats}' && exit 1; exit 0 ;;
   open) cat '{open}'; grep -q '"error"' '{open}' && exit 1; exit 0 ;;
   read) sed "s/Sample Buddy/$2/g" '{dump}' ;;
@@ -2729,6 +2741,48 @@ chats:
             runtime: Arc::new(RwLock::new(RuntimeInfo::default())),
             state_dir: tmp.join("state"),
         })
+    }
+
+    #[test]
+    fn dashboard_export_check_precedes_scan_and_all_window_input() {
+        struct Scripts(std::cell::Cell<usize>);
+        impl crate::kakao_window::ScriptRunner for Scripts {
+            fn run_osascript(&self, _: &str) -> Result<String, String> {
+                self.0.set(self.0.get() + 1);
+                Ok("0".into())
+            }
+        }
+        let scripts = Scripts(std::cell::Cell::new(0));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let (client, driver) = add_rig(tmp.path(), &chats_dump(&[("Garden Club", "12")]), OPENED);
+        let dir = state.state_dir.join("exports");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("example.pending");
+        std::fs::write(&marker, "Example Room").unwrap();
+        let scan = || {
+            state.ensure_chats_tab_with(&client, true, &scripts)?;
+            client.chats_native()
+        };
+        for reply in ["unreadable", r#"{"clear":false}"#] {
+            std::fs::write(driver.with_extension("check"), reply).unwrap();
+            assert!(scan().unwrap_err().contains("Example Room"));
+            assert_eq!(scripts.0.get(), 0);
+        }
+        std::fs::write(driver.with_extension("check"), r#"{"clear":true}"#).unwrap();
+        scan().unwrap();
+        assert!(marker.exists());
+        let calls = args_of(&driver);
+        assert_eq!(
+            &calls[..4],
+            ["export-check", "export-check", "export-check", "tab"]
+        );
+        assert_eq!(calls.len(), 5);
+        assert!(calls[4].starts_with("chats --limit "));
+        assert_eq!(scripts.0.get(), 2);
+        std::fs::remove_file(marker).unwrap();
+        scan().unwrap();
+        assert_eq!(&args_of(&driver)[5..], &calls[3..]);
     }
 
     #[test]

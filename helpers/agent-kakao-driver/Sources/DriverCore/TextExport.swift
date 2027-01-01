@@ -7,8 +7,7 @@ public struct TextExportRequest {
     public let window: Int?
 
     public init?(_ arguments: [String]) {
-        guard let title = arguments.first, !normalizedTitle(title).isEmpty,
-            !title.contains("/"), title != "KakaoTalk"
+        guard let title = arguments.first, !normalizedTitle(title).isEmpty, title != "KakaoTalk"
         else { return nil }
         var directory: String?
         var number: Int?
@@ -34,11 +33,13 @@ public struct TextExportRequest {
         window = number
     }
 
-    /// The panel shows the stem. KakaoTalk adds the extension itself.
+    /// The panel may show either spelling. Only the colon spelling is a
+    /// basename on disk. Never pass a path from the panel to the filesystem.
     public func filename(_ stem: String) -> String? {
         let prefix = "KakaoTalk_Chat_\(room)_"
-        guard stem.hasPrefix(prefix), !stem.contains("/") else { return nil }
-        let suffix = String(stem.dropFirst(prefix.count))
+        let disk = prefix.replacingOccurrences(of: "/", with: ":", options: .literal)
+        let suffix = String(stem.suffix(19))
+        guard stem == prefix + suffix || stem == disk + suffix else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
@@ -46,8 +47,78 @@ public struct TextExportRequest {
         guard suffix.utf8.count == 19, let date = formatter.date(from: suffix),
             formatter.string(from: date) == suffix
         else { return nil }
-        return stem + ".csv"
+        return disk + suffix + ".csv"
     }
+}
+
+/// Inspect roles and child links only. In particular, a Menu button can own
+/// an AXMenu without adding a window or changing the focused element.
+public func exportIsClear<Element: Equatable>(
+    app: Element, read: (Element, [String]) -> [String: AnyObject]?,
+    decode: (AnyObject) -> Element?
+) -> Bool {
+    typealias Attributes = [String: AnyObject]
+    func elements(_ attrs: Attributes, _ key: String) -> [Element]? {
+        guard let raw = attrs[key] as? [AnyObject] else { return nil }
+        let items = raw.compactMap(decode)
+        return items.count == raw.count ? items : nil
+    }
+    func clearRole(_ attrs: Attributes) -> String? {
+        guard let role = attrs["AXRole"] as? String, role.hasPrefix("AX"),
+            !["AXUnknown", "AXMenu", "AXMenuItem", "AXSheet", "AXDialog", "AXSystemDialog"].contains(role),
+            attrs["AXShownMenuUIElement"] == nil
+        else { return nil }
+        if let raw = attrs["AXSubrole"] {
+            guard let kind = raw as? String, !kind.isEmpty,
+                !["AXSheet", "AXDialog", "AXSystemDialog"].contains(kind)
+            else { return nil }
+        }
+        return role
+    }
+
+    let keys = ["AXRole", "AXSubrole", "AXShownMenuUIElement"]
+    func roots() -> (windows: [Element], children: [Element])? {
+        guard let root = read(app, keys + ["AXWindows", "AXChildren", "AXFocusedUIElement"]),
+            clearRole(root) == "AXApplication",
+            let windows = elements(root, "AXWindows"), !windows.isEmpty,
+            let children = elements(root, "AXChildren"), windows.allSatisfy(children.contains),
+            let focus = root["AXFocusedUIElement"].flatMap(decode),
+            let focused = read(focus, keys), let role = clearRole(focused), role != "AXMenuBarItem"
+        else { return nil }
+        return (windows, children)
+    }
+    guard let (windows, children) = roots() else { return false }
+
+    // Never skip a subtree, even a transcript. Exhausting either bound is
+    // an incomplete observation and cannot release the input guard.
+    var remaining = 12_000
+    func inspect(_ element: Element, parent: String, depth: Int) -> Bool {
+        guard depth <= 32, remaining > 0,
+            let attrs = read(element, keys + ["AXChildren"]), let role = clearRole(attrs)
+        else { return false }
+        remaining -= 1
+        if parent == "AXMenuBar" {
+            // A closed menu bar heading can own a dormant menu definition.
+            return role == "AXMenuBarItem" && read(element, ["AXSelected"])?["AXSelected"] as? Bool == false
+        }
+        if role == "AXMenuBarItem" { return false }
+        if role == "AXWindow" || (parent == "AXApplication" && windows.contains(element)) {
+            guard parent == "AXApplication", windows.contains(element), role == "AXWindow",
+                attrs["AXSubrole"] as? String == "AXStandardWindow"
+            else { return false }
+        }
+        guard let items = elements(attrs, "AXChildren") else {
+            // Strict reads can omit an unsupported attribute on a leaf.
+            return attrs["AXChildren"] == nil
+                && !["AXWindow", "AXMenuBar", "AXGroup", "AXScrollArea", "AXTable", "AXList", "AXOutline"].contains(role)
+        }
+        if items.isEmpty && (role == "AXWindow" || role == "AXMenuBar") { return false }
+        return items.allSatisfy { inspect($0, parent: role, depth: depth + 1) }
+    }
+    guard children.allSatisfy({ inspect($0, parent: "AXApplication", depth: 1) }),
+        let after = roots()
+    else { return false }
+    return windows == after.windows && children == after.children
 }
 
 public enum ExportPress: String {

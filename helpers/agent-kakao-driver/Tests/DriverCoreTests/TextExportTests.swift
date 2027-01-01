@@ -33,7 +33,7 @@ private func settings(_ content: [Node]) -> Node {
         [room, "--folder", "relative"], [room, "--folder", "/exports/../other"],
         [room, "--folder", "/"], [room, "--folder", folder, "--folder", folder],
         [room, "--folder", folder, "--window", "-1"], [room, "--folder", folder, "extra"],
-        ["bad/room", "--folder", folder],
+        [" ", "--folder", folder],
     ] {
         #expect(TextExportRequest(invalid) == nil)
     }
@@ -43,6 +43,78 @@ private func settings(_ content: [Node]) -> Node {
         stem.replacingOccurrences(of: "09-11", with: "02-30"),
     ] {
         #expect(request.filename(invalid) == nil)
+    }
+}
+
+@Test func aSlashInTheTitleHasTwoPanelSpellingsAndOneDiskName() throws {
+    let title = "One/Two/Three"
+    let request = try #require(TextExportRequest([title, "--folder", folder]))
+    #expect(request.room == title)
+    let disk = stem.replacingOccurrences(of: room, with: "One:Two:Three")
+    for spelling in [title, "One:Two:Three"] {
+        let panel = stem.replacingOccurrences(of: room, with: spelling)
+        #expect(request.filename(panel) == disk + ".csv")
+    }
+    for spelling in ["One/Two:Three", "One:Two/Three", "One/Two/Other"] {
+        #expect(request.filename(stem.replacingOccurrences(of: room, with: spelling)) == nil)
+    }
+    let pane = settings([
+        label("Chatroom Information"), label(title),
+        Node("upper", "AXButton", enabled: true, frame: CGRect(x: 12, y: 50, width: 60, height: 30)),
+        Node("lower", "AXButton", enabled: true, frame: CGRect(x: 12, y: 100, width: 60, height: 30)),
+    ])
+    #expect(pane.paneButton(room: title) == "lower")
+    #expect(pane.paneButton(room: "One:Two:Three") == nil)
+}
+
+@Test func exportCheckRequiresACompleteUnobstructedReadOfEveryWindow() {
+    typealias Tree = [String: [String: AnyObject]]
+    let standard: [String: AnyObject] = [
+        "AXRole": "AXWindow" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+        "AXChildren": ["button"] as NSArray,
+    ]
+    let clear: Tree = [
+        "app": [
+            "AXRole": "AXApplication" as NSString, "AXWindows": ["main", "room"] as NSArray,
+            "AXChildren": ["main", "room", "bar"] as NSArray, "AXFocusedUIElement": "button" as NSString,
+        ],
+        "main": standard, "room": standard,
+        "button": ["AXRole": "AXButton" as NSString],
+        "bar": ["AXRole": "AXMenuBar" as NSString, "AXChildren": ["heading"] as NSArray],
+        "heading": ["AXRole": "AXMenuBarItem" as NSString, "AXSelected": false as NSNumber],
+        "menu": ["AXRole": "AXMenu" as NSString],
+        "sheet": ["AXRole": "AXSheet" as NSString],
+    ]
+    func allowed(_ tree: Tree) -> Bool {
+        exportIsClear(app: "app", read: { node, keys in
+            tree[node]?.filter { keys.contains($0.key) }
+        }, decode: { $0 as? String })
+    }
+    #expect(allowed(clear))
+    var changed = clear
+    let stable = exportIsClear(app: "app", read: { node, keys in
+        let result = changed[node]?.filter { keys.contains($0.key) }
+        if node == "room" { changed["app"]?["AXWindows"] = ["main"] as NSArray }
+        return result
+    }, decode: { $0 as? String })
+    #expect(!stable)
+    for node in ["app", "main", "room", "button", "bar", "heading"] {
+        var broken = clear
+        broken[node] = nil
+        #expect(!allowed(broken))
+    }
+    for (node, key, value) in [
+        ("app", "AXWindows", [] as NSArray), ("app", "AXWindows", ["room", 1] as NSArray),
+        ("app", "AXChildren", ["main"] as NSArray), ("app", "AXFocusedUIElement", "menu" as NSString),
+        ("app", "AXShownMenuUIElement", "menu" as NSString), ("heading", "AXSelected", true as NSNumber),
+        ("room", "AXSubrole", "AXDialog" as NSString), ("main", "AXChildren", ["sheet"] as NSArray),
+        ("button", "AXChildren", ["menu"] as NSArray), ("button", "AXChildren", ["sheet"] as NSArray),
+        ("button", "AXChildren", ["unreadable"] as NSArray), ("room", "AXChildren", [] as NSArray),
+        ("button", "AXChildren", "malformed" as NSString), ("button", "AXRole", "AXUnknown" as NSString),
+    ] as [(String, String, AnyObject)] {
+        var blocked = clear
+        blocked[node]?[key] = value
+        #expect(!allowed(blocked))
     }
 }
 
@@ -192,6 +264,7 @@ private func settings(_ content: [Node]) -> Node {
     defer { free(resolved) }
     let absolute = String(cString: resolved)
     let folder = try #require(try? ExportFolder(path: absolute))
+    #expect(throws: ExportFolder.Failure.invalid) { try folder.beforeSaving("nested/name.csv") }
     let name = stem + ".csv"
     let file = dir.appendingPathComponent(name)
     let prior = try #require(try? folder.beforeSaving(name))
