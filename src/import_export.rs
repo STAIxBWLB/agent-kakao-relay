@@ -615,3 +615,53 @@ fn run_locked(
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_matches_a_native_message_read_with_a_comma_unread_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            sync_root: tmp.path().join("bus").display().to_string(),
+            timezone: Some(state::kst()),
+            test_now: Some("2026-10-03T16:00:00+09:00".parse().unwrap()),
+            ..Default::default()
+        };
+        let dump = crate::native::parse_dump(include_str!(
+            "../fixtures/native/unread-english-labels.json"
+        ))
+        .unwrap();
+        let read = crate::native::extract_at(&dump, 30, config.now().date());
+        let slug = "sample-group";
+        let envelope = kakao::build_envelope(
+            &read.chat,
+            slug,
+            &read.messages[1],
+            &config.now(),
+            1,
+            &read.engine,
+        );
+        poller::write_envelope(&config.sync_root(), &envelope).unwrap();
+        let record = ExportRecord {
+            sender: Some("Sample A".into()),
+            sent_at: Some("2026-10-03T15:55:42+09:00".parse().unwrap()),
+            may_be_cut: false,
+            precision: Precision::Second,
+            kind: Kind::Text,
+            text: "sample-b".into(),
+        };
+        let report = run_locked(
+            &config,
+            tmp.path(),
+            (&read.chat, slug, "Sample Self"),
+            &[record],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!((report.matched, report.missing, report.times), (1, 0, 0));
+        assert!(!report.has_pending_writes());
+    }
+}

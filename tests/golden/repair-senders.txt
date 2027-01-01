@@ -6,6 +6,8 @@
   Envelopes:          2 bad, 1 with a corrected copy, 1 without
   Manifest lines:     0 bad, 0 with a corrected copy, 0 without
   Unreadable (kept):  1
+  Messages with only 'Unread N' stay. For 'time, Unread N' with an estimated
+  date, check for repeated text at the same clock time on other days.
 
 ▸ Records (1 to move, 1 to keep)
   ~  move  messages/room-a/2026-08-17/c.json (sender: 1 10:15 AM)

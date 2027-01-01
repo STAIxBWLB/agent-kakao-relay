@@ -94,14 +94,14 @@ Message extraction keeps the historical interpretation of extensionless names to
 
 A wrong `(me)` is worse than `(unknown)`. Never guess the user.
 
-The reader excludes times, dates, unread counts, `Edited`, `수정됨`, file sizes and expiry labels when looking for a sender.
+The reader excludes times, dates, unread counts, `Edited`, `수정됨`, file sizes and expiry labels when looking for a sender. A standalone bubble count can be digits alone or `Unread 7`. Neither form names the sender or sets the time. The room list still uses digits alone for counts.
 
 The title of the profile button is known only for the English interface. In the Korean interface such rows are decided by the later signals.
 
 ## Time and date
 
 - A time label is `오전 9:05`, `오후 9:05`, `9:05`, `9:05 AM` or `9:05 PM`. KakaoTalk puts a narrow no-break space (U+202F) before `AM` and `PM`. Whitespace is normalised before every comparison.
-- KakaoTalk can join the unread count and the time in one label: a count, a line break, then the time. The count is removed only when a valid time remains.
+- A joined label supplies the row's own time. KakaoTalk can put a numeric count on the line above the clock or append `, Unread 7` to the clock. The comma form requires a recognized time, a comma and space, the exact word `Unread`, one space and ASCII digits. The whole trimmed label must match. The native reader and file parser keep the same message ID and file capture key as for the clock alone. Message bodies are unchanged.
 - Several messages in one minute share one label, on the last bubble of the run. A bubble without a label takes the next label below it on the same side in its run. If there is none, it takes the last label above.
 - The date comes from the tooltip of a label (`2026. 3. 2.` or `3/2/26`) or from a separator row (`2026-3-2`, `2026.3.2`, `2026/3/2`, `3월 2일`). A separator without a year means this year, or last year if the date would lie in the future.
 - A message without a readable date gets one from the time of the read, and `sent_at_estimated` is `true`.

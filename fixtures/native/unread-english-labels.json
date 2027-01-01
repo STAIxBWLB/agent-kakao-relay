@@ -1,0 +1,38 @@
+{
+  "chat": "Sample Group",
+  "fetched_at": "2026-10-03T07:00:00.000Z",
+  "transcript": {"x": 24, "y": 391, "w": 760, "h": 692},
+  "rows": [
+    {"index": 0, "items": [
+      {"role": "AXStaticText", "value": "Sample A"},
+      {"role": "AXTextArea", "value": "sample-a", "frame": {"x": 80, "y": 420, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "3:50 PM", "help": "10/3/26"}
+    ]},
+    {"index": 1, "items": [
+      {"role": "AXTextArea", "value": "sample-b", "frame": {"x": 80, "y": 470, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "3:55 PM, Unread 7", "help": "10/3/26"}
+    ]},
+    {"index": 2, "items": [
+      {"role": "AXStaticText", "title": "3:56 PM, Unread 6"},
+      {"role": "AXStaticText", "value": "Sample B"},
+      {"role": "AXTextArea", "value": "sample-c", "frame": {"x": 80, "y": 520, "w": 240, "h": 40}}
+    ]},
+    {"index": 3, "items": [
+      {"role": "AXStaticText", "value": "Sample C"},
+      {"role": "AXStaticText", "description": "15:57, Unread 84"},
+      {"role": "AXTextArea", "value": "sample-d", "frame": {"x": 80, "y": 570, "w": 240, "h": 40}}
+    ]},
+    {"index": 4, "items": [
+      {"role": "AXStaticText", "value": "Unread 7"},
+      {"role": "AXTextArea", "value": "3:55 PM, Unread 7", "frame": {"x": 80, "y": 620, "w": 240, "h": 40}},
+      {"role": "AXStaticText", "value": "3:58 PM"}
+    ]},
+    {"index": 5, "items": [
+      {"role": "AXStaticText", "value": "Unread 8"},
+      {"role": "AXTextArea", "value": "Unread 7", "frame": {"x": 80, "y": 670, "w": 240, "h": 40}}
+    ]},
+    {"index": 6, "items": [
+      {"role": "AXTextArea", "value": "sample-g", "frame": {"x": 80, "y": 720, "w": 240, "h": 40}}
+    ]}
+  ]
+}

@@ -33,7 +33,7 @@ public func normalizedTitle(_ text: String) -> String {
     nfc(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
 }
 
-/// A bubble's or row's unread count (`kakao::is_unread_count`): trimmed,
+/// A bubble's or row's numeric count (`kakao::is_unread_number`): trimmed,
 /// non-empty, ASCII digits only.
 public func isUnreadCount(_ text: String) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -740,6 +740,11 @@ public func checkedSaveIndex(_ token: String) -> Int? {
 public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bool {
     guard !name.isEmpty, !size.isEmpty else { return false }
     let clock = #"^(?:[0-9]+\s*\n\s*)?(?:오전|오후)?\s*[0-9]{1,2}:[0-9]{2}\s*(?:AM|PM|am|pm|오전|오후)?$"#
+    // Joined English counts require a native time label. The older file
+    // clock filter above also accepts strings that could be filenames here.
+    let english = #"(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?:\s*(?:AM|PM))?"#
+    let korean = #"(?:오전|오후)\s*(?:[1-9]|1[0-2]):[0-5][0-9]"#
+    let unread = #"^(?:(?:\#(english)|\#(korean)), )?Unread [0-9]+$"#
     // expiry_parts permits a trailing separator and counts only nonempty parts.
     let expiry = #"^(?:(?:Expiry|만료)\s*[:~]\s*~?|~)\s*[./-]*[0-9]+(?:[./-]+[0-9]+){2}[./-]*$"#
     var filename: String?
@@ -748,6 +753,7 @@ public func matchesSaveTarget(texts: [String], name: String, size: String) -> Bo
         let label = nfc(text.trimmingCharacters(in: .whitespacesAndNewlines))
         if label.isEmpty || label == "·" || isUnreadCount(label)
             || label.range(of: clock, options: .regularExpression) != nil
+            || label.range(of: unread, options: .regularExpression) != nil
             || label.range(of: expiry, options: .regularExpression) != nil
         { continue }
         var value = label

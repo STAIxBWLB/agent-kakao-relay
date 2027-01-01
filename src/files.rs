@@ -164,7 +164,7 @@ fn has_known_extension(text: &str) -> bool {
 }
 
 /// True for `3:13 PM`, `오후 3:13`, `14:05` and friends, also when an unread
-/// count is fused in front of it (`"1\n3:55 PM"`).
+/// count is joined to the clock by a newline or comma.
 fn is_time(text: &str) -> bool {
     let mut core = crate::kakao::strip_unread_prefix(text.trim());
     for prefix in ["오전", "오후"] {
@@ -3926,6 +3926,39 @@ pub(crate) mod tests {
         };
         assert_eq!(key(&unread), key(&drained));
         assert!(!is_sender_candidate("1"));
+    }
+
+    #[test]
+    fn english_unread_labels_cannot_replace_a_file_name_or_sender() {
+        let parse = |texts: &[&str]| parse_rows(&[row(0, true, texts)]).remove(0);
+        let key = |file: &FileRow| {
+            file_key(
+                "sample",
+                file.sender.as_deref(),
+                file.time_raw.as_deref(),
+                &file.name,
+                &file.size_label,
+            )
+        };
+        for clock in ["3:55 PM", "3:55 PM", "3:55PM", "15:55"] {
+            let joined = format!("{clock}, Unread 7");
+            let plain = parse(&["Sample A", "sample.pdf", "Size: 1KB", clock]);
+            assert_eq!(plain.time_raw.as_deref(), Some(clock));
+            for texts in [
+                vec!["Sample A", &joined, "sample.pdf", "Size: 1KB", "Unread 6"],
+                vec!["Sample A", "Unread 6", "sample.pdf", "Size: 1KB", &joined],
+                vec!["Sample A", "Unread 7", "sample.pdf", "Size: 1KB", clock],
+            ] {
+                let file = parse(&texts);
+                assert_eq!(file, plain);
+                assert_eq!(key(&file), key(&plain));
+            }
+            assert!(!is_sender_candidate(&joined));
+        }
+        assert!(!is_sender_candidate("Unread 7"));
+        assert!(!is_time("Unread 7"));
+        let file = parse(&["Unread 7", "sample.pdf", "Size: 1KB"]);
+        assert_eq!((file.sender, file.time_raw), (None, None));
     }
 
     #[test]

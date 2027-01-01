@@ -774,6 +774,62 @@ mod phase_two_model {
     }
 
     #[test]
+    fn rereading_a_comma_unread_label_files_the_correction_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let dump = crate::native::parse_dump(include_str!(
+            "../../fixtures/native/unread-english-labels.json"
+        ))
+        .unwrap();
+        let now = jiff::civil::date(2026, 10, 3)
+            .at(16, 0, 0, 0)
+            .to_zoned_datetime(crate::state::kst())
+            .unwrap();
+        let read = crate::native::extract_at(&dump, 30, now.date());
+        // End the read at this bubble so there is no later dated anchor.
+        let old = RawMessage {
+            author: "3:55 PM, Unread 7".into(),
+            body: "sample-b".into(),
+            time_raw: read.messages[0].time_raw.clone(),
+            ..Default::default()
+        };
+        let file = |raw: &RawMessage| {
+            let mut store = DedupeStore::load(dir).unwrap();
+            let plan = filing_plan(
+                std::slice::from_ref(raw),
+                1,
+                &read.chat,
+                "sample-group",
+                &now,
+                &read.engine,
+                &mut store,
+            );
+            let row = &plan[0];
+            if !row.should_write(&mut store, &read.chat) {
+                return None;
+            }
+            let path = crate::poller::write_envelope(dir, &row.envelope).unwrap();
+            row.record(&mut store, &read.chat);
+            store.observe_high_water(&read.chat, &row.envelope.message.sent_at);
+            store.save(dir).unwrap();
+            Some(path)
+        };
+        let original = file(&old).unwrap();
+        let before = fs::read(&original).unwrap();
+        let prior = capture(&original).unwrap();
+        assert_eq!(prior.sent_at, "2026-10-03T15:50:00+09:00");
+        assert_eq!(prior.sent_at_estimated, Some(true));
+        let fixed = capture(&file(&read.messages[1]).unwrap()).unwrap();
+        assert_ne!(fixed.id, prior.id);
+        assert_eq!(fixed.sender, "Sample A");
+        assert_eq!(fixed.text, "sample-b");
+        assert_eq!(fixed.sent_at, "2026-10-03T15:55:00+09:00");
+        assert_eq!(fixed.sent_at_estimated, Some(false));
+        assert!(file(&read.messages[1]).is_none());
+        assert_eq!(fs::read(original).unwrap(), before);
+    }
+
+    #[test]
     fn upgrade_preserves_the_legacy_window_then_files_only_the_new_day() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
