@@ -60,10 +60,12 @@ public enum ExportCheck: Equatable {
 /// an AXMenu without adding a window or changing the focused element.
 public func exportCheck<Element: Equatable>(
     app: Element?, read: (Element, [String]) -> [String: AnyObject]?,
-    decode: (AnyObject) -> Element?
+    decode: (AnyObject) -> Element?,
+    expectedWindows: [Element]? = nil,
+    allowing: (button: Element, menu: ExportNode<Element>)? = nil
 ) -> ExportCheck {
     // nil means the app is not running. A failed AX read is never passed as nil here.
-    guard let app else { return .clear }
+    guard let app else { return expectedWindows == nil ? .clear : .incomplete }
     typealias Attributes = [String: AnyObject]
     var foundOpen = false
     func flag(_ value: AnyObject?) -> Bool? {
@@ -76,17 +78,21 @@ public func exportCheck<Element: Equatable>(
         return items.count == raw.count ? items : nil
     }
     let dialogs = ["AXSheet", "AXDialog", "AXSystemDialog"]
-    func checkedRole(_ attrs: Attributes) -> String? {
+    func checkedRole(_ attrs: Attributes, of element: Element) -> String? {
         guard let role = attrs["AXRole"] as? String, role.hasPrefix("AX"), role != "AXUnknown"
         else { return nil }
-        var open = dialogs.contains(role) || role == "AXMenu" || role == "AXMenuItem"
+        var open = dialogs.contains(role)
+        if role == "AXMenu" || role == "AXMenuItem" {
+            // Focus can point into the one room menu read separately before Escape.
+            open = allowing?.menu.all.contains { $0.element == element && $0.role == role } != true
+        }
         if let raw = attrs["AXSubrole"] {
             guard let kind = raw as? String, !kind.isEmpty else { return nil }
             if dialogs.contains(kind) { open = true }
         }
         if let shown = attrs["AXShownMenuUIElement"] {
-            guard decode(shown) != nil else { return nil }
-            open = true
+            guard let menu = decode(shown) else { return nil }
+            if element != allowing?.button || menu != allowing?.menu.element { open = true }
         }
         if open { foundOpen = true }
         return role
@@ -95,15 +101,15 @@ public func exportCheck<Element: Equatable>(
     let keys = ["AXRole", "AXSubrole", "AXShownMenuUIElement"]
     func roots() -> (windows: [Element], children: [Element])? {
         guard let root = read(app, keys + ["AXWindows", "AXChildren", "AXFocusedUIElement", "AXFrontmost"]),
-            checkedRole(root) == "AXApplication",
-            let windows = elements(root, "AXWindows"),
+            checkedRole(root, of: app) == "AXApplication",
+            let windows = elements(root, "AXWindows"), expectedWindows == nil || windows == expectedWindows,
             let children = elements(root, "AXChildren"), windows.allSatisfy(children.contains)
         else { return nil }
         if windows.isEmpty && flag(root["AXFrontmost"]) != false { return nil }
         // A strict read can omit focus. A present link must be readable.
         if let raw = root["AXFocusedUIElement"] {
             guard let focus = decode(raw), let focused = read(focus, keys),
-                let role = checkedRole(focused)
+                let role = checkedRole(focused, of: focus)
             else { return nil }
             if role == "AXMenuBarItem" { foundOpen = true }
         }
@@ -115,12 +121,16 @@ public func exportCheck<Element: Equatable>(
     // Bound the control walk. The number of chat and transcript rows
     // must not decide whether the relay can resume input.
     var remaining = 12_000
+    var seenRoomMenu = false
     func inspect(_ element: Element, parent: String, depth: Int) -> Bool {
         guard depth <= 32, remaining > 0,
-            let attrs = read(element, keys), let role = checkedRole(attrs)
+            let attrs = read(element, keys), let role = checkedRole(attrs, of: element)
         else { return false }
         remaining -= 1
         if foundOpen { return false }
+        // Only the identified button may own that menu. Its own complete
+        // tree is re-read separately at the point of input.
+        if role == "AXMenu" || role == "AXMenuItem" { return false }
         if parent == "AXMenuBar" {
             // A closed menu bar heading can own a dormant menu definition.
             guard role == "AXMenuBarItem",
@@ -146,12 +156,20 @@ public func exportCheck<Element: Equatable>(
                 && !["AXWindow", "AXMenuBar", "AXGroup", "AXScrollArea", "AXList", "AXOutline"].contains(role)
         }
         if items.isEmpty && (role == "AXWindow" || role == "AXMenuBar") { return false }
-        return items.allSatisfy { inspect($0, parent: role, depth: depth + 1) }
+        return items.allSatisfy { child in
+            if let allowing, element == allowing.button, child == allowing.menu.element {
+                guard role == "AXButton", !seenRoomMenu else { return false }
+                seenRoomMenu = true
+                return true
+            }
+            return inspect(child, parent: role, depth: depth + 1)
+        }
     }
     guard children.allSatisfy({ inspect($0, parent: "AXApplication", depth: 1) }) else {
         return foundOpen ? .open : .incomplete
     }
-    guard let after = roots(), windows == after.windows, children == after.children
+    guard allowing == nil || seenRoomMenu,
+        let after = roots(), windows == after.windows, children == after.children
     else { return .incomplete }
     if foundOpen { return .open }
     // A background app can hide its windows. Only the caller can request
@@ -205,7 +223,7 @@ public struct ExportNode<Element> {
         self.children = children
     }
 
-    private var all: [Self] { [self] + children.flatMap(\.all) }
+    fileprivate var all: [Self] { [self] + children.flatMap(\.all) }
     private var labels: Set<String> {
         Set([title, detail, value].compactMap { $0 }.filter { !$0.isEmpty })
     }
@@ -224,6 +242,7 @@ public struct ExportNode<Element> {
         switch action {
         case .close: return false
         case .pane: return labels.isEmpty
+        case .settings: return labels == [action.rawValue] && children.isEmpty
         case .save: return labels == [action.rawValue] && identifier == "OKButton"
         default: return labels == [action.rawValue]
         }
@@ -251,24 +270,28 @@ public struct ExportNode<Element> {
         all.contains { $0.role == "AXStaticText" && ($0.value ?? $0.title) == label }
     }
 
-    /// Never use a menu found on another window or in the app's menu bar.
+    /// Every menu in the window must belong to the one direct menu's subtree.
     public func menuButton(open: Bool) -> Self? {
-        guard let button = control(.menu),
-            all.filter({ $0.role == "AXMenu" }).count == (open ? 1 : 0),
-            button.children.filter({ $0.role == "AXMenu" }).count == (open ? 1 : 0)
+        guard let button = control(.menu), sheets.isEmpty else { return nil }
+        let menus = all.filter { $0.role == "AXMenu" }
+        if !open { return menus.isEmpty ? button : nil }
+        let direct = button.children.filter { $0.role == "AXMenu" }
+        guard direct.count == 1, direct[0].all.filter({ $0.role == "AXMenu" }).count == menus.count
         else { return nil }
         return button
     }
 
-    /// -25204 is tolerable only for Menu, and only with the observed result.
-    public func settingsItem(afterMenu status: Int32) -> Element? {
-        guard status == 0 || status == -25204, let menu = menuButton(open: true)?.children.first(where: {
-            $0.role == "AXMenu"
-        }), let item = menu.control(.settings),
-            menu.children.contains(where: { $0.role == "AXMenuItem" && $0.labels == ["Chatroom Settings"] }),
-            item.children.isEmpty
+    private var directSettingsItem: Element? {
+        let items = children.filter { $0.role == "AXMenuItem" && $0.labels.contains(ExportPress.settings.rawValue) }
+        guard items.count == 1, let item = items.first, item.allows(.settings)
         else { return nil }
         return item.element
+    }
+
+    /// -25204 is tolerable only for Menu, and only with the observed result.
+    public func settingsItem(afterMenu status: Int32) -> Element? {
+        guard status == 0 || status == -25204 else { return nil }
+        return menuButton(open: true)?.children.first(where: { $0.role == "AXMenu" })?.directSettingsItem
     }
 
     private var isSettings: Bool {
@@ -313,6 +336,14 @@ public func readExportView<Element>(
             let value = attrs["AXValue"], !(value is String)
         {
             throw ExportReadError.incomplete
+        }
+        // A missing enabled state on the target is not proof of a
+        // disabled item and must never authorize a dismissal.
+        if role == "AXMenuItem", ["AXTitle", "AXDescription", "AXValue"].contains(where: {
+            attrs[$0] as? String == ExportPress.settings.rawValue
+        }) {
+            guard let enabled = attrs["AXEnabled"], CFGetTypeID(enabled) == CFBooleanGetTypeID()
+            else { throw ExportReadError.incomplete }
         }
         let opaque = ["AXTable", "AXOutline", "AXList", "AXBrowser", "AXTextArea", "AXImage", "AXLink"]
         return ExportNode(
@@ -364,6 +395,52 @@ public func confirmExportTarget<Value: Equatable>(
     (try? read()) == expected
 }
 
+public enum ExportMenuTarget<Element: Equatable>: Equatable {
+    case settings(Element), unavailable(Element)
+}
+
+/// The caller has just pressed Menu. Inspect the rest of the app first,
+/// then re-read the pinned room immediately before the sole Escape. Only
+/// the post-key observation can repeat, and only while that menu remains.
+public func closeExportMenu<Element: Equatable>(
+    before: ExportNode<Element>, opened: ExportNode<Element>, button: Element, status: Int32, baseline: [Element],
+    screen: @escaping (ExportNode<Element>?) -> ExportCheck,
+    read: @escaping () -> (view: ExportNode<Element>, windows: [Element], pinned: Element?, key: Element?, front: Bool)?,
+    escape: () -> Void, until poll: (() -> Bool) -> Bool
+) -> Bool {
+    guard baseline.contains(before.element), before.element == opened.element,
+        let title = before.title, opened.title == title,
+        before.menuButton(open: false)?.element == button,
+        let owner = opened.menuButton(open: true), owner.element == button,
+        let menu = owner.children.first(where: { $0.role == "AXMenu" }),
+        (try? opened.observeMenuItem(button: button, status: status)) == .unavailable(menu.element),
+        screen(menu) == .clear
+    else { return false }
+
+    func currentRoom() -> ExportNode<Element>? {
+        guard let current = read(), current.front, current.windows == baseline,
+            current.pinned == opened.element, current.key == opened.element,
+            current.view.element == opened.element, current.view.title == title,
+            current.view.role == "AXWindow", current.view.subrole == "AXStandardWindow"
+        else { return nil }
+        return current.view
+    }
+    func stillOpen(_ view: ExportNode<Element>) -> Bool {
+        (try? view.observeMenuItem(button: button, status: status)) == .unavailable(menu.element)
+    }
+
+    guard let fresh = currentRoom(), stillOpen(fresh) else { return false }
+    escape()
+    var closed = false
+    let finished = poll {
+        guard let view = currentRoom() else { return true }
+        if stillOpen(view) { return false }
+        closed = view.menuButton(open: false)?.element == button && screen(nil) == .clear
+        return true
+    }
+    return finished && closed
+}
+
 public enum ExportWindowPhase<Element> {
     case room, opening, settings(Element), closing(Element)
 }
@@ -406,7 +483,8 @@ extension ExportNode where Element: Equatable {
         return target
     }
 
-    public func observeMenuItem(button: Element, status: Int32) throws -> Element {
+    public func observeMenuItem(button: Element, status: Int32) throws -> ExportMenuTarget<Element> {
+        guard status == 0 || status == -25204 else { throw ExportReadError.mismatch }
         if let closed = menuButton(open: false) {
             throw closed.element == button ? ExportReadError.incomplete : ExportReadError.mismatch
         }
@@ -414,8 +492,8 @@ extension ExportNode where Element: Equatable {
             let menu = current.children.first(where: { $0.role == "AXMenu" })
         else { throw ExportReadError.mismatch }
         guard !menu.children.isEmpty else { throw ExportReadError.incomplete }
-        guard let item = settingsItem(afterMenu: status) else { throw ExportReadError.mismatch }
-        return item
+        if let item = menu.directSettingsItem { return .settings(item) }
+        return .unavailable(menu.element)
     }
 }
 

@@ -257,6 +257,170 @@ private func check(_ tree: Tree) -> ExportCheck {
     #expect(unrelated.settingsItem(afterMenu: 0) == nil)
 }
 
+private func menuRoom(_ items: [Node]?, menu: String = "opened", id: String = "Menu") -> Node {
+    let menus = items.map { [Node(menu, "AXMenu", children: $0)] } ?? []
+    return Node("chat", "AXWindow", subrole: "AXStandardWindow", title: room, children: [
+        Node(id, "AXButton", title: "Menu", enabled: true, children: menus)
+    ])
+}
+
+@Test func onlyDirectSettingsItemsCompeteInTheRoomMenu() {
+    let direct = Node("settings", "AXMenuItem", title: "Chatroom Settings", enabled: true)
+    let nested = Node("nested", "AXMenuItem", title: "Chatroom Settings", enabled: true)
+    let more = Node("more", "AXMenuItem", title: "More", enabled: true, children: [
+        Node("submenu", "AXMenu", children: [nested])
+    ])
+    let view = menuRoom([more, direct])
+    #expect(view.menuButton(open: true)?.element == "Menu")
+    for status: Int32 in [0, -25204] {
+        #expect(view.settingsItem(afterMenu: status) == "settings")
+        #expect(menuRoom([more]).settingsItem(afterMenu: status) == nil)
+    }
+    #expect(menuRoom([more, direct, direct]).settingsItem(afterMenu: 0) == nil)
+    var parent = direct
+    parent.children = more.children
+    #expect(menuRoom([parent]).settingsItem(afterMenu: 0) == nil)
+    #expect(!parent.allows(.settings))
+    #expect(ExportObservation { try menuRoom([more]).observeMenuItem(button: "Menu", status: 0) }
+        == .ready(.unavailable("opened")))
+    #expect(ExportObservation { try view.observeMenuItem(button: "Menu", status: -25204) }
+        == .ready(.settings("settings")))
+    var outside = view
+    outside.children.append(Node("other", "AXMenu", children: [direct]))
+    #expect(outside.menuButton(open: true) == nil)
+    #expect(outside.settingsItem(afterMenu: 0) == nil)
+    #expect(ExportObservation { try outside.observeMenuItem(button: "Menu", status: 0) } == .refuse)
+}
+
+@Test func anUnreadableSettingsItemCannotQualifyForEscape() {
+    for enabled in [nil, "unknown" as NSString, 1 as NSNumber] as [AnyObject?] {
+        let result = ExportObservation {
+            try readExportView("item", read: { _, _ in
+                var attrs: [String: AnyObject] = [
+                    "AXRole": "AXMenuItem" as NSString, "AXTitle": "Chatroom Settings" as NSString,
+                ]
+                attrs["AXEnabled"] = enabled
+                return attrs
+            }, frameOf: { _ in nil }).element
+        }
+        #expect(result == .notReady)
+    }
+}
+
+@Test func menuCheckOnlyExemptsTheIdentifiedRoomMenu() {
+    let menu = Node("opened", "AXMenu", children: [Node("item", "AXMenuItem", title: "More")])
+    let tree: Tree = [
+        "app": [
+            "AXRole": "AXApplication" as NSString, "AXWindows": ["main", "chat"] as NSArray,
+            "AXChildren": ["main", "chat"] as NSArray, "AXFocusedUIElement": "item" as NSString,
+        ],
+        "chat": [
+            "AXRole": "AXWindow" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+            "AXChildren": ["button"] as NSArray,
+        ],
+        "main": [
+            "AXRole": "AXWindow" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+            "AXChildren": ["list"] as NSArray,
+        ],
+        "list": ["AXRole": "AXTable" as NSString],
+        "button": [
+            "AXRole": "AXButton" as NSString, "AXChildren": ["opened"] as NSArray,
+            "AXShownMenuUIElement": "opened" as NSString,
+        ],
+        "opened": ["AXRole": "AXMenu" as NSString],
+        "item": ["AXRole": "AXMenuItem" as NSString],
+        "other": ["AXRole": "AXMenu" as NSString],
+        "sheet": ["AXRole": "AXSheet" as NSString],
+    ]
+    func rest(_ tree: Tree) -> ExportCheck {
+        exportCheck(app: "app", read: { node, keys in
+            tree[node]?.filter { keys.contains($0.key) }
+        }, decode: { $0 as? String }, expectedWindows: ["main", "chat"], allowing: ("button", menu))
+    }
+    #expect(check(tree) == .open)
+    #expect(rest(tree) == .clear)
+    for (node, key, value) in [
+        ("app", "AXWindows", ["chat"] as NSArray), ("app", "AXFocusedUIElement", "other" as NSString),
+        ("main", "AXChildren", ["sheet"] as NSArray), ("main", "AXChildren", ["opened"] as NSArray),
+        ("main", "AXChildren", ["other"] as NSArray), ("list", "AXShownMenuUIElement", "other" as NSString),
+        ("button", "AXChildren", [] as NSArray), ("button", "AXChildren", ["opened", "other"] as NSArray),
+        ("button", "AXShownMenuUIElement", "other" as NSString),
+    ] as [(String, String, AnyObject)] {
+        var changed = tree
+        changed[node]?[key] = value
+        #expect(rest(changed) != .clear)
+    }
+}
+
+@Test func escapeRequiresTheSameIneligibleMenuAndProofOfClosure() {
+    let other = Node("item", "AXMenuItem", title: "More", enabled: true)
+    let eligible = Node("settings", "AXMenuItem", title: "Chatroom Settings", enabled: true)
+    let opened = menuRoom([other])
+    let closed = menuRoom(nil)
+    let baseline = ["main", "chat"]
+    typealias Read = (view: Node, windows: [String], pinned: String?, key: String?, front: Bool)
+    func read(_ view: Node) -> Read { (view, baseline, "chat", "chat", true) }
+    func attempt(
+        _ initial: Node, _ before: Read?, _ after: [Read?], screen: ExportCheck = .clear,
+        finalScreen: ExportCheck = .clear, prior: Node = menuRoom(nil), status: Int32 = 0,
+        keys: Int, success: Bool = false
+    ) {
+        var sent = 0
+        var index = 0
+        let result = closeExportMenu(
+            before: prior, opened: initial, button: "Menu", status: status, baseline: baseline,
+            screen: { $0 == nil ? finalScreen : screen },
+            read: {
+                if sent == 0 { return before }
+                defer { index += 1 }
+                return after[min(index, after.count - 1)]
+            },
+            escape: { sent += 1 }, until: threeObservations)
+        #expect(result == success)
+        #expect(sent == keys)
+    }
+
+    attempt(opened, read(opened), [read(opened), read(closed)], keys: 1, success: true)
+    attempt(opened, read(opened), [read(closed)], status: -25204, keys: 1, success: true)
+    attempt(opened, read(opened), [read(closed)], prior: opened, status: -25204, keys: 0)
+    attempt(opened, read(opened), [read(closed)], status: -25205, keys: 0)
+    attempt(opened, read(opened), [read(opened)], keys: 1)
+    attempt(opened, read(opened), [nil, read(closed)], keys: 1)
+    for check in [ExportCheck.open, .incomplete, .backgroundEmpty] {
+        attempt(opened, read(opened), [read(closed)], screen: check, keys: 0)
+        attempt(opened, read(opened), [read(closed)], finalScreen: check, keys: 1)
+    }
+    var wrongTitle = opened
+    wrongTitle.title = "Sample Y"
+    var sheet = opened
+    sheet.children.append(Node("sheet", "AXSheet"))
+    var outside = opened
+    outside.children.append(Node("elsewhere", "AXMenu"))
+    for changed in [
+        wrongTitle, sheet, outside, menuRoom([eligible]), menuRoom([]),
+        menuRoom([other], menu: "replacement"), menuRoom([other], id: "replacement"),
+    ] {
+        attempt(opened, read(changed), [read(closed)], keys: 0)
+        attempt(opened, read(opened), [read(changed), read(closed)], keys: 1)
+    }
+    attempt(menuRoom([eligible]), read(opened), [read(closed)], keys: 0)
+    attempt(closed, read(opened), [read(closed)], keys: 0)
+    attempt(opened, read(closed), [read(closed)], keys: 0)
+    attempt(opened, nil, [read(closed)], keys: 0)
+    for view in [opened, closed] {
+        for bad in [
+            (view, baseline + ["extra"], "chat", "chat", true),
+            (view, ["chat"], "chat", "chat", true),
+            (view, baseline, "different", "chat", true),
+            (view, baseline, "chat", "main", true),
+            (view, baseline, "chat", "chat", false),
+        ] as [Read] {
+            attempt(opened, bad, [read(closed)], keys: 0)
+            attempt(opened, read(opened), [bad, read(closed)], keys: 1)
+        }
+    }
+}
+
 @Test func settingsPaneRequiresTheRoomAndExactlyTwoUnlabelledSideButtons() {
     let upper = Node("upper", "AXButton", enabled: true, frame: CGRect(x: 12, y: 50, width: 60, height: 30))
     let lower = Node("lower", "AXButton", enabled: true, frame: CGRect(x: 12, y: 100, width: 60, height: 30))
@@ -478,7 +642,11 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
         label("100%"), label("Successfully exported your chat history."), button("OK")
     ])])
     return [
-        (.settings, { try menu.observeMenuItem(button: "Menu", status: -25204) }),
+        (.settings, {
+            guard case .settings(let item) = try menu.observeMenuItem(button: "Menu", status: -25204)
+            else { throw ExportReadError.mismatch }
+            return item
+        }),
         (.pane, { try info.observePane(room: room) }),
         (.document, { try pane.observeDocument() }),
         (.save, {
@@ -586,7 +754,7 @@ private func exportTargets() -> [(ExportPress, () throws -> String)] {
     let duplicateOK = settings([Node("sheet", "AXSheet", children: [button("OK"), button("OK")])])
     let duplicateClose = settings([Node("second", "AXButton", subrole: "AXCloseButton", enabled: true)])
     let readers: [() throws -> String] = [
-        { try button("Menu").observeMenuItem(button: "original", status: 0) },
+        { _ = try button("Menu").observeMenuItem(button: "original", status: 0); return "unexpected" },
         { try settings([Node("unexpected", "AXSheet")]).observePane(room: room) },
         { try duplicates.observeDocument() },
         { _ = try wrongFile.observePanel(request); return "save" },

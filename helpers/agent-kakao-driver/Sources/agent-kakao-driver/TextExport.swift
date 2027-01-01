@@ -4,7 +4,15 @@ import DriverCore
 import Foundation
 
 private typealias View = ExportNode<AXUIElement>
-private let uncertain = "[REFUSED] Cannot verify the export controls. Inspect the room and any open dialog before continuing."
+
+// The relay supplies the wording for these fixed step codes.
+private enum ExportStep: String {
+    case menu, settings, dialog, pane, document, panel, cancel, save, completion, file, ok, close
+    case menuClose = "menu-close"
+
+    func error(_ kind: String = "[REFUSED]") -> String { "\(kind) export-step:\(rawValue)" }
+}
+
 private let wrongFolder = "[REFUSED] folder mismatch. Save once by hand in the configured private export folder."
 private let missingFile = "[REFUSED] export missing. Check for another folder with the same name. Nothing was deleted."
 
@@ -13,19 +21,18 @@ private func exportView(_ root: AXUIElement) throws -> View {
 }
 
 /// Wait only for observations. Every input is outside the wait closures.
-private func awaitExport<T>(_ seconds: Double, _ read: @escaping () throws -> T) -> T {
+private func awaitExport<T>(_ step: ExportStep, _ seconds: Double, _ read: @escaping () throws -> T) -> T {
     switch waitForExport(until: { waitFor(seconds, $0) }, read: read) {
     case .ready(let value): return value
-    case .refuse: fail(uncertain)
-    case .notReady:
-        fail("[TIMEOUT] Cannot confirm the export step. Inspect the open window and export folder.")
+    case .refuse: fail(step.error())
+    case .notReady: fail(step.error("[TIMEOUT]"))
     }
 }
 
 /// A fresh read outside the wait must still identify the same target.
-private func verifiedTarget<T: Equatable>(_ read: @escaping () throws -> T) -> T {
-    let target = awaitExport(3, read)
-    guard confirmExportTarget(target, read: read) else { fail(uncertain) }
+private func verifiedTarget<T: Equatable>(_ step: ExportStep, _ read: @escaping () throws -> T) -> T {
+    let target = awaitExport(step, 3, read)
+    guard confirmExportTarget(target, read: read) else { fail(step.error()) }
     return target
 }
 
@@ -46,6 +53,7 @@ func commandExportCheck(_ arguments: [String]) -> Never {
 
 func commandExportText(_ arguments: [String]) -> Never {
     var attempted = false
+    var step = ExportStep.menu
     func refuse(_ message: String) -> Never {
         if attempted { fail(message) }
         emit(["error": message, "pressed": false])
@@ -63,14 +71,14 @@ func commandExportText(_ arguments: [String]) -> Never {
     let app = appElement(running, timeout: nativeMessagingTimeout)
     func front() {
         guard kakaoFrontmost(running) else {
-            refuse("[NOT_FRONTMOST] Bring KakaoTalk to the front and inspect any open dialog.")
+            refuse(step.error("[NOT_FRONTMOST]"))
         }
     }
     func windows() -> [AXUIElement]? {
         front()
         return strictAttrs(app, ["AXWindows"])?["AXWindows"] as? [AXUIElement]
     }
-    guard let baseline = windows(), !baseline.isEmpty else { refuse(uncertain) }
+    guard let baseline = windows(), !baseline.isEmpty else { refuse(step.error()) }
     guard baseline.allSatisfy({ window in
         guard let attrs = strictAttrs(window, ["AXRole", "AXSubrole"]),
             attrs["AXRole"] as? String == "AXWindow",
@@ -106,34 +114,97 @@ func commandExportText(_ arguments: [String]) -> Never {
         if action == .menu || action == .settings {
             guard let current = roomWindows(request.room, number: request.window, in: app).only,
                 CFEqual(current, room), isKeyWindow(room, of: app)
-            else { refuse(uncertain) }
+            else { refuse(step.error()) }
         }
-        guard let target = try? exportView(element), target.allows(action) else { refuse(uncertain) }
+        guard let target = try? exportView(element), target.allows(action),
+            action != .menu || target.menuButton(open: false) != nil
+        else { refuse(step.error()) }
         front()
         // The call itself can time out after delivering the press.
         attempted = true
         let status = AXUIElementPerformAction(element, "AXPress" as CFString)
         guard status == .success || (action == .menu && status == .cannotComplete) else {
-            if status == .cannotComplete { fail("[TIMEOUT] The press may have worked. Inspect the room and export folder.") }
-            fail(uncertain)
+            if status == .cannotComplete { fail(step.error("[TIMEOUT]")) }
+            fail(step.error())
         }
         return status.rawValue
     }
 
     guard let initial = try? roomView(), let menu = initial.menuButton(open: false)
-    else { refuse(uncertain) }
+    else { refuse(step.error()) }
     let menuStatus = press(.menu, menu.element)
     func focusedWindow() -> AXUIElement? {
         axElement(strictAttrs(app, ["AXFocusedWindow"])?["AXFocusedWindow"])
     }
-    let item = verifiedTarget {
-        try roomView().focusedTarget(focus: focusedWindow) {
+    // A transient observation may recover for the ordinary settings press.
+    // It cannot authorize an app-wide key after losing sight of the menu.
+    var mayDismiss = true
+    func selection() throws -> (View, ExportMenuTarget<AXUIElement>) {
+        let view: View
+        do { view = try roomView() }
+        catch {
+            mayDismiss = false
+            throw error
+        }
+        let key = focusedWindow()
+        if key != room { mayDismiss = false }
+        let target = try view.focusedTarget(focus: { key }) {
             try $0.observeMenuItem(button: menu.element, status: menuStatus)
         }
+        return (view, target)
     }
-    _ = press(.settings, item)
+    let (opened, choice) = awaitExport(step, 3, selection)
+    step = .settings
+    switch choice {
+    case .settings(let item):
+        guard confirmExportTarget(choice, read: { try selection().1 }) else { fail(step.error()) }
+        _ = press(.settings, item)
+    case .unavailable:
+        guard mayDismiss else { fail(step.error()) }
+        step = .menuClose
+        // Prepare both events before the final read. Escape targets the process
+        // and could hide the room if the menu has already gone.
+        guard let source = CGEventSource(stateID: .combinedSessionState),
+            let down = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)
+        else { fail(step.error()) }
+        down.flags = []
+        up.flags = []
+        let closed = closeExportMenu(
+            before: initial, opened: opened, button: menu.element, status: menuStatus, baseline: baseline,
+            screen: { allowed in
+                exportCheck(app: app, read: strictAttrs, decode: { axElement($0) },
+                    expectedWindows: baseline, allowing: allowed.map { (menu.element, $0) })
+            },
+            read: {
+                guard let current = windows(), current == baseline,
+                    current.allSatisfy({ sheetState(of: $0) == false }),
+                    let pinned = roomWindows(request.room, number: request.window, among: current, in: app).only,
+                    let view = try? roomView(), let latest = windows(),
+                    let owner = try? exportView(menu.element)
+                else { return nil }
+                // The button may have changed during the room walk.
+                if view.menuButton(open: false) != nil {
+                    guard owner.menuButton(open: false)?.element == menu.element else { return nil }
+                } else if !confirmExportTarget(choice, read: {
+                    try owner.observeMenuItem(button: menu.element, status: menuStatus)
+                }) { return nil }
+                return (view, latest, pinned, focusedWindow(), kakaoFrontmost(running))
+            },
+            escape: {
+                down.postToPid(running.processIdentifier)
+                up.postToPid(running.processIdentifier)
+            }, until: { done in
+                let deadline = ProcessInfo.processInfo.systemUptime + 3
+                return waitFor(3, done) && ProcessInfo.processInfo.systemUptime <= deadline
+            })
+        guard closed else { fail(step.error()) }
+        emit(["menu_closed": true])
+        exit(0)
+    }
 
-    let dialog: AXUIElement = awaitExport(3) {
+    step = .dialog
+    let dialog: AXUIElement = awaitExport(step, 3) {
         guard let added = try exportDialog(baseline: baseline, windows: windows(), phase: .opening)
         else { throw ExportReadError.incomplete }
         return added
@@ -145,36 +216,42 @@ func commandExportText(_ arguments: [String]) -> Never {
         return try exportView(dialog).focusedTarget(focus: focusedWindow, select: select)
     }
 
-    let pane = verifiedTarget { try settings { try $0.observePane(room: request.room) } }
+    step = .pane
+    let pane = verifiedTarget(step) { try settings { try $0.observePane(room: request.room) } }
     _ = press(.pane, pane)
-    let document = verifiedTarget { try settings { try $0.observeDocument() } }
+    step = .document
+    let document = verifiedTarget(step) { try settings { try $0.observeDocument() } }
     _ = press(.document, document)
 
     func readPanel() throws -> ExportPanel<AXUIElement> {
         try settings { try $0.observePanel(request) }
     }
-    let panel = awaitExport(3, readPanel)
+    step = .panel
+    let panel = awaitExport(step, 3, readPanel)
     let filename: String
     let before: Set<String>
     switch panel {
     case .cancel(let cancel):
-        guard confirmExportTarget(panel, read: readPanel) else { fail(uncertain) }
+        step = .cancel
+        guard confirmExportTarget(panel, read: readPanel) else { fail(step.error()) }
         _ = press(.cancel, cancel)
         fail(wrongFolder)
     case .save(let button, let name):
+        step = .save
         filename = name
         do { before = try folder.beforeSaving(name) }
-        catch { fail("[REFUSED] Check the private folder and make sure the proposed export does not already exist.") }
+        catch { fail(step.error()) }
         switch try? readPanel() {
         case .cancel(let cancel):
+            step = .cancel
             _ = press(.cancel, cancel)
             fail(wrongFolder)
         case .save(let fresh, let sameName):
             guard CFEqual(fresh, button), sameName == name,
                 (try? folder.beforeSaving(name)) == before
-            else { fail(uncertain) }
+            else { fail(step.error()) }
             _ = press(.save, fresh)
-        case nil: fail(uncertain)
+        case nil: fail(step.error())
         }
     }
 
@@ -183,7 +260,9 @@ func commandExportText(_ arguments: [String]) -> Never {
     func readOK() throws -> AXUIElement {
         try settings { try $0.observeCompletion() }
     }
-    let ok = awaitExport(60, readOK)
+    step = .completion
+    let ok = awaitExport(step, 60, readOK)
+    step = .file
     var sample: ExportFolder.File?
     var since = ProcessInfo.processInfo.systemUptime
     let stable = waitFor(3) {
@@ -199,19 +278,21 @@ func commandExportText(_ arguments: [String]) -> Never {
         } catch ExportFolder.Failure.missing {
             sample = nil
             return false
-        } catch { fail(uncertain) }
+        } catch { fail(step.error()) }
     }
     guard let file = sample else { fail(missingFile) }
-    guard stable else { fail("[TIMEOUT] Export is not stable. Check the file and completion sheet.") }
+    guard stable else { fail(step.error("[TIMEOUT]")) }
+    step = .ok
     guard confirmExportTarget(ok, read: readOK), (try? folder.saved(filename, after: before)) == file
-    else { fail(uncertain) }
+    else { fail(step.error()) }
     _ = press(.ok, ok)
-    let close = verifiedTarget { try settings { try $0.observeClose() } }
+    step = .close
+    let close = verifiedTarget(step) { try settings { try $0.observeClose() } }
     _ = press(.close, close)
-    awaitExport(3) {
+    awaitExport(step, 3) {
         _ = try exportDialog(baseline: baseline, windows: windows(), phase: .closing(dialog))
     }
-    guard (try? folder.saved(filename, after: before)) == file else { fail(uncertain) }
+    guard (try? folder.saved(filename, after: before)) == file else { fail(ExportStep.file.error()) }
     emit(["file": filename, "device": file.device, "inode": file.inode, "size": file.size])
     exit(0)
 }

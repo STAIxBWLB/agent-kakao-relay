@@ -378,7 +378,11 @@ After a successful import, the relay waits **seven days** before exporting that 
 
 For the file just created, the driver verifies the English controls and completion text. The log records `english=driver-labels`. The offline command still requires `--english` in the absence of an undated deletion. Both paths refuse an unexpected undated record. The relay removes only its verified CSV after successful import and preserves earlier files.
 
-**If an export stops**, the relay still counts the messages it read. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. The driver can repeat a partial read while a dialog changes. It never repeats a press. An uncertain press stops the rest of the cycle. Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
+**If an export stops**, the relay still counts the messages it read and reports the step when known. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. The driver can repeat a partial read while a dialog changes. It never repeats a press.
+
+The driver looks for `Chatroom Settings` directly in the room menu and ignores matches in submenus. If that item is unavailable, the driver may send one Escape after confirming it still has the menu it opened. This path has only been tested with synthetic data. After a verified dismissal, the relay clears that room's marker and checks for open controls once. If clear, reads and file collection continue. Exports can resume next cycle. A failed check or uncertain input stops the cycle.
+
+Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
 
 While any marker exists, collection, queued sends and dashboard actions first check for an open settings window, sheet or menu without pressing anything. If the app is closed, normal startup can proceed. If a background app reports no windows, the relay can bring it forward and checks again before input.
 
