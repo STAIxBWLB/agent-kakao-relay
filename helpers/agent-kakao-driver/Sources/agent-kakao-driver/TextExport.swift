@@ -160,17 +160,29 @@ func commandExportText(_ arguments: [String]) -> Never {
     _ = press(.settings, item)
 
     let dialog = awaitExport(3, newDialog)
-    func settings() -> View {
-        guard let current = newDialog(), CFEqual(current, dialog),
-            isExpandDialog(modalSummary(current)), sheetState(of: room) == false
+    func currentDialog() -> AXUIElement {
+        guard let current = newDialog(), CFEqual(current, dialog), sheetState(of: room) == false
         else { fail(uncertain) }
+        return current
+    }
+    func settings() -> View {
+        let current = currentDialog()
+        guard isExpandDialog(modalSummary(current)) else { fail(uncertain) }
         let view = exportView(current)
         guard isKeyWindow(current, of: app) || view.children.contains(where: {
             $0.role == "AXSheet" && isKeyWindow($0.element, of: app)
         }) else { fail(uncertain) }
         return view
     }
-    guard let pane = settings().paneButton(room: request.room) else { fail(uncertain) }
+    // The new window can appear before focus and the first pane arrive.
+    // Keep its identity pinned and wait only for a verified observation.
+    let pane: AXUIElement = awaitExport(3) {
+        let current = currentDialog()
+        guard isKeyWindow(current, of: app), isExpandDialog(modalSummary(current)) else { return nil }
+        let view = exportView(current)
+        guard isKeyWindow(current, of: app) else { return nil }
+        return view.paneButton(room: request.room)
+    }
     _ = press(.pane, pane)
     let document = awaitExport(3) { settings().documentButton() }
     _ = press(.document, document)

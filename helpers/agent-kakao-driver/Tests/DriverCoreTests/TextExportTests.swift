@@ -145,6 +145,57 @@ private func check(_ tree: Tree) -> ExportCheck {
     #expect(check(tooMany) == .incomplete)
 }
 
+@Test func exportCheckSkipsLargeChatAndTranscriptTablesButStillChecksWindowControls() {
+    func window(_ content: [String]) -> [String: AnyObject] {
+        ["AXRole": "AXWindow" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
+         "AXChildren": content as NSArray]
+    }
+    func table(_ count: Int) -> [String: AnyObject] {
+        ["AXRole": "AXTable" as NSString, "AXChildren": Array(repeating: "row", count: count) as NSArray]
+    }
+    var tree: Tree = [
+        "app": ["AXRole": "AXApplication" as NSString, "AXWindows": ["main", "room"] as NSArray,
+                "AXChildren": ["main", "room"] as NSArray],
+        "main": window(["list"]),
+        "list": ["AXRole": "AXScrollArea" as NSString, "AXChildren": ["chats"] as NSArray],
+        "chats": table(1_500),
+        "room": window(["transcript", "button"]),
+        "transcript": table(60),
+        "row": ["AXRole": "AXRow" as NSString, "AXChildren": Array(repeating: "cell", count: 8) as NSArray],
+        "cell": ["AXRole": "AXStaticText" as NSString],
+        "button": ["AXRole": "AXButton" as NSString],
+        "menu": ["AXRole": "AXMenu" as NSString],
+        "sheet": ["AXRole": "AXSheet" as NSString],
+    ]
+    var rowReads = 0
+    var tableChildReads = 0
+    let result = exportCheck(app: "app", read: { node, keys in
+        if node == "row" || node == "cell" { rowReads += 1 }
+        if ["chats", "transcript"].contains(node) && keys.contains("AXChildren") {
+            tableChildReads += 1
+        }
+        return tree[node]?.filter { keys.contains($0.key) }
+    }, decode: { $0 as? String })
+    #expect(result == .clear)
+    #expect(rowReads == 0)
+    #expect(tableChildReads == 0)
+
+    tree["button"]?["AXChildren"] = ["menu"] as NSArray
+    #expect(check(tree) == .open)
+    tree["button"]?["AXChildren"] = nil
+    tree["main"] = window(["list", "sheet"])
+    #expect(check(tree) == .open)
+    tree["main"] = window(["list"])
+    tree["transcript"]?["AXShownMenuUIElement"] = "menu" as NSString
+    #expect(check(tree) == .open)
+    tree["transcript"]?["AXShownMenuUIElement"] = nil
+    tree["app"]?["AXFocusedUIElement"] = "menu" as NSString
+    #expect(check(tree) == .open)
+    tree["app"]?["AXFocusedUIElement"] = nil
+    tree["chats"] = nil
+    #expect(check(tree) == .incomplete)
+}
+
 @Test func anEmptyBackgroundWindowListRequestsAnotherCheckOnlyAfterStrictReads() {
     let absent = exportCheck(app: nil as String?, read: { _, _ in
         Issue.record("An absent app must not receive an AX read")

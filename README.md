@@ -382,7 +382,7 @@ For the file just created, the driver verifies the English controls and completi
 
 While any marker exists, collection, queued sends and dashboard actions first check for an open settings window, sheet or menu without pressing anything. If the app is closed, normal startup can proceed. If a background app reports no windows, the relay can bring it forward and checks again before input.
 
-An open control or an incomplete check blocks input and identifies the rooms awaiting review. Close any open controls yourself. For an incomplete check, verify Accessibility access and bring the app to the front. Collection and queued sends resume automatically once the check passes. You can then retry the dashboard action. The marker can stay in place.
+An open control or an incomplete check blocks input and identifies the rooms awaiting review. Close any open controls yourself. For an incomplete check, verify Accessibility access, bring the app to the front and reopen its main window if closed. Collection and queued sends resume automatically once the check passes. You can then retry the dashboard action. The marker can stay in place.
 
 **To allow another export of one room**
 

@@ -112,12 +112,12 @@ public func exportCheck<Element: Equatable>(
     guard let (windows, children) = roots() else { return .incomplete }
     if foundOpen { return .open }
 
-    // Never skip a subtree, even a transcript. Exhausting either bound is
-    // an incomplete observation and cannot release the input guard.
+    // Bound the control walk. The number of chat and transcript rows
+    // must not decide whether the relay can resume input.
     var remaining = 12_000
     func inspect(_ element: Element, parent: String, depth: Int) -> Bool {
         guard depth <= 32, remaining > 0,
-            let attrs = read(element, keys + ["AXChildren"]), let role = checkedRole(attrs)
+            let attrs = read(element, keys), let role = checkedRole(attrs)
         else { return false }
         remaining -= 1
         if foundOpen { return false }
@@ -135,10 +135,15 @@ public func exportCheck<Element: Equatable>(
                 attrs["AXSubrole"] as? String == "AXStandardWindow"
             else { return false }
         }
-        guard let items = elements(attrs, "AXChildren") else {
+        // The room Menu button and attached sheets live outside the
+        // tables. Check the table's shown menu above and app focus in
+        // roots(), without even fetching the potentially huge row array.
+        if role == "AXTable" { return true }
+        guard let links = read(element, ["AXChildren"]) else { return false }
+        guard let items = elements(links, "AXChildren") else {
             // Strict reads can omit an unsupported attribute on a leaf.
-            return attrs["AXChildren"] == nil
-                && !["AXWindow", "AXMenuBar", "AXGroup", "AXScrollArea", "AXTable", "AXList", "AXOutline"].contains(role)
+            return links["AXChildren"] == nil
+                && !["AXWindow", "AXMenuBar", "AXGroup", "AXScrollArea", "AXList", "AXOutline"].contains(role)
         }
         if items.isEmpty && (role == "AXWindow" || role == "AXMenuBar") { return false }
         return items.allSatisfy { inspect($0, parent: role, depth: depth + 1) }

@@ -4914,6 +4914,10 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             if let Some(reason) = diagnostic {
                 assert!(report.collection_blocked && report.rooms.is_empty());
                 assert_eq!(log_count(dir, reason), 1);
+                assert_eq!(
+                    log_count(dir, "reopen the main window"),
+                    usize::from(reason == "check was incomplete")
+                );
                 assert_eq!(log_count(dir, "Example Room"), 1);
                 assert_eq!(calls.len(), 4);
             } else {

@@ -164,7 +164,7 @@ mod export {
     }
 
     const OPEN: &str = "A settings window, sheet or menu is open. Close it in KakaoTalk. The relay will check again.";
-    const INCOMPLETE: &str = "The export window check was incomplete. Check Accessibility access and bring KakaoTalk to the front. The relay will check again.";
+    const INCOMPLETE: &str = "The export window check was incomplete. Check Accessibility access, bring KakaoTalk to the front and reopen the main window if closed. The relay will check again.";
     const UPDATE: &str = "[OUTDATED_DRIVER] Update the driver and relay together for text export.";
 
     fn unknown_command(error: &str, command: &str) -> bool {
