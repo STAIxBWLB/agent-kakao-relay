@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Treat `3:55 PM, Unread 7` as the message time and `Unread 7` as a count. Both stay out of sender names. Preview older records with `repair-senders`. Messages with a count alone stay in place.
+
 - Allow text export to close the verified Chatroom Settings window while another app is in front, only after this export's `OK` press succeeds. KakaoTalk must still report that window as focused.
 
 - Accept the observed positions of the two Chatroom Settings buttons. During optional text export, select a single matching folder from the save panel's list when needed. Report missing and repeated folder names separately without logging the names. A real export and import still need verification.

@@ -5,8 +5,11 @@
   [--quarantine <dir>]
 
 ▸ Description
-  Finds records whose sender is an unread count, and moves those that have a
-  corrected copy to a quarantine folder. Pause the relay before --apply.
+  Lists unread labels stored as senders in messages and file records. A message
+  with only 'Unread N' stays in place. For an estimated message with 'time,
+  Unread N', exactly one dated copy must match the clock and have been sent by
+  capture time. Review repeated text across dates. Pause the relay before
+  --apply. It quarantines only bad records with confirmed copies.
 
 ▸ Flags (7)
   --apply                    Move the records (default: dry run)

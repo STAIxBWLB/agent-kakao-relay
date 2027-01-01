@@ -270,6 +270,12 @@ At startup the relay recovers any pending rename and loads or creates the config
 
 `rooms` needs a running relay. The `repair-*` commands only list what they would do. With `--apply --plan <id>` they move exactly the listed files to a quarantine folder and delete nothing.
 
+An upgrade leaves old records in place. Reading a visible message again can save one corrected copy if an unread label changed its sender or time. Run `repair-senders` to preview affected messages and file manifest lines. Pause the relay before applying a plan.
+
+- Messages with only `Unread 7` as sender stay in place. A joined label such as `3:55 PM, Unread 7` supplies a clock for matching a clean copy in the same room with the same normalized text. Dated messages and older two-line labels also require the same date.
+- For an estimated message with a comma label, exactly one copy with a known send time must match that clock and have been sent by capture time. Check the preview carefully. A short message repeated at the same time on another day can match if the original is missing.
+- File manifest lines require a clean copy with the same room, filename and size. A joined label also requires the same clock.
+
 ## Checking collection results
 
 - A missing `rooms/rooms.json` can be initialized. An unreadable or damaged registry stops discovery, room changes and collection. Check read access and restore the existing file before retrying. Deleting it can reassign folders.

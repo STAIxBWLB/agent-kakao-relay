@@ -6,6 +6,8 @@
   <ESC>[34mEnvelopes:<ESC>[0m          2 bad, 1 with a corrected copy, 1 without
   <ESC>[34mManifest lines:<ESC>[0m     0 bad, 0 with a corrected copy, 0 without
   <ESC>[34mUnreadable (kept):<ESC>[0m  1
+  <ESC>[90mMessages with only 'Unread N' stay. For 'time, Unread N' with an estimated<ESC>[0m
+  <ESC>[90mdate, check for repeated text at the same clock time on other days.<ESC>[0m
 
 <ESC>[1;35m▸ Records<ESC>[0m<ESC>[90m (1 to move, 1 to keep)<ESC>[0m
   <ESC>[90m~ <ESC>[0m move  messages/room-a/2026-08-17/c.json (sender: 1 10:15 AM)

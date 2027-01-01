@@ -47,7 +47,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::atomic_file::rename_new;
 use crate::cli_views::shown;
 use crate::kakao::{
-    canonical_time_key, is_unread_count, normalize_hash_input, strip_unread_prefix,
+    canonical_time_key, comma_unread_time, is_unread_count, is_worded_unread_count,
+    normalize_hash_input, strip_unread_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -881,15 +882,10 @@ pub fn device(path: &Path) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Unread-prefixed senders
+// Unread labels stored as senders
 //
-// Older versions of both parsers could take KakaoTalk's unread count fused with a
-// time label (`"1\n3:55 PM"`) as the sender, and the record kept a borrowed
-// time. The file parser could also take a count shown on its own (`"1"`) as
-// the sender; that record's time was borrowed from a neighbouring row, so it
-// pairs on room, name and size only. A bad record is only
-// quarantined once its corrected copy (re-read after the fix) is on the
-// bus; one without a copy stays where it is.
+// Older readers could store an unread label as the sender and borrow a
+// neighbouring clock. Only a confirmed copy justifies quarantine.
 
 /// The manifest, relative to the sync root.
 pub(crate) const MANIFEST: &str = "media/captured.jsonl";
@@ -907,32 +903,49 @@ pub struct SenderRepairPlan {
     /// The manifest exactly as read. `apply_senders` rewrites it only while
     /// it still reads the same (the relay appends to it concurrently).
     manifest: String,
-    /// Corrected envelopes that justify removing unread-prefixed copies.
+    /// Corrected envelopes that justify removing bad copies.
     required_keepers: Vec<PathBuf>,
     digests: Digests,
 }
 
-/// The canonical `HH:MM` of the time fused into an unread-prefixed sender,
-/// or `None` for a clean sender.
+/// The canonical time key of either joined unread label.
 fn unread_label(sender: &str) -> Option<String> {
     let time = strip_unread_prefix(sender);
     (time.len() != sender.len()).then(|| canonical_time_key(time))
 }
 
-/// Find every envelope under `<sync_root>/messages` and every line of
-/// `<sync_root>/media/captured.jsonl` whose `sender` carries an unread-count
-/// prefix, plus every manifest line whose `sender` is a bare unread count,
-/// and whether a corrected copy of it exists. Reads only.
-///
-/// Corrected copy of an envelope: same `room_slug`, same normalized text, a
-/// clean sender, and `sent_at` date and HH:MM equal to the label's time. Of a manifest
-/// line: same `room_slug`, NFC-equal `name`, same `size_bytes`, a clean (or
-/// null) sender, and canonical `time_raw` equal to the label's time; for a
-/// bare count no time condition (its time was borrowed from a neighbouring
-/// row), so room, name and size alone decide. Envelopes never carried a bare count:
-/// the native reader always refused it as an author.
+/// The native reader also accepts a clock with no space before AM/PM.
+/// Expand it only for comparison with a stored HH:MM, never for hashing.
+fn envelope_clock(clock: &str) -> String {
+    for suffix in ["AM", "PM"] {
+        if let Some(time) = clock.strip_suffix(suffix) {
+            return canonical_time_key(&format!("{time} {suffix}"));
+        }
+    }
+    canonical_time_key(clock)
+}
+
+struct SenderCopy {
+    path: PathBuf,
+    date: String,
+    observed: Option<jiff::Timestamp>,
+}
+
+enum SenderRule {
+    SameDate(String),
+    UniqueByCapture(Option<jiff::Timestamp>),
+}
+
+/// List wrong message and manifest senders without changing the store.
+/// Joined labels match clean copies by room, normalized text and clock.
+/// Two-line labels and dated comma records also require the same date.
+/// An estimated comma record needs exactly one observed copy sent by
+/// capture time, regardless of date. Messages labelled only "Unread N"
+/// stay in place. Manifest matches use room, NFC name and size, plus the
+/// label clock for joined labels only.
 pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
-    let mut clean = HashMap::<_, Vec<_>>::new();
+    let mut clean = HashMap::<_, Vec<SenderCopy>>::new();
+    let mut envelopes = Vec::new();
     let mut bad = Vec::new();
     let mut unreadable = 0;
     let mut digests = Digests::default();
@@ -952,37 +965,77 @@ pub fn plan_senders(sync_root: &Path) -> Result<SenderRepairPlan, Refusal> {
             .to_string();
         let text = normalize_hash_input(message["text"].as_str().unwrap_or(""));
         let sender = message["sender"].as_str().unwrap_or("");
-        let date = message["sent_at"]
-            .as_str()
-            .and_then(|at| at.get(..10))
-            .unwrap_or("")
-            .to_string();
-        match unread_label(sender) {
-            Some(label) => bad.push((path, sender.to_string(), (slug, text, date, label))),
-            None => {
-                if let Some(hhmm) = message["sent_at"].as_str().and_then(|at| at.get(11..16)) {
-                    clean
-                        .entry((slug, text, date, hhmm.to_string()))
-                        .or_default()
-                        .push(path);
-                }
-            }
+        let sent = message["sent_at"].as_str().unwrap_or("");
+        let date = sent.get(..10).unwrap_or("").to_string();
+        // Envelopes written before this field existed are estimates.
+        let estimated = message["sent_at_estimated"].as_bool().unwrap_or(true);
+        if is_worded_unread_count(sender.trim()) {
+            envelopes.push((path, sender.to_string(), false));
+        } else if let Some(clock) = comma_unread_time(sender) {
+            let rule = if estimated {
+                SenderRule::UniqueByCapture(
+                    message["captured_at"]
+                        .as_str()
+                        .and_then(crate::state::parse_rfc3339),
+                )
+            } else {
+                SenderRule::SameDate(date)
+            };
+            bad.push((
+                path,
+                sender.to_string(),
+                (slug, text, envelope_clock(clock)),
+                rule,
+            ));
+        } else if let Some(label) = unread_label(sender) {
+            bad.push((
+                path,
+                sender.to_string(),
+                (slug, text, label),
+                SenderRule::SameDate(date),
+            ));
+        } else if let Some(hhmm) = sent.get(11..16) {
+            let observed = if estimated || sender.trim().is_empty() || is_unread_count(sender) {
+                None
+            } else {
+                crate::state::parse_rfc3339(sent)
+            };
+            clean
+                .entry((slug, text, hhmm.to_string()))
+                .or_default()
+                .push(SenderCopy {
+                    path,
+                    date,
+                    observed,
+                });
         }
     }
-    let mut required_keepers = Vec::new();
-    let mut envelopes: Vec<(PathBuf, String, bool)> = bad
-        .into_iter()
-        .map(|(path, sender, key)| {
-            // Keep the key for further matches but check each path only once.
-            let corrected = if let Some(paths) = clean.get_mut(&key) {
-                required_keepers.append(paths);
-                true
-            } else {
-                false
-            };
-            (path, sender, corrected)
-        })
-        .collect();
+
+    let mut keepers = BTreeSet::new();
+    for (path, sender, key, rule) in bad {
+        let copies = clean.get(&key).into_iter().flatten();
+        let corrected = match rule {
+            SenderRule::SameDate(date) => {
+                let mut same_day = copies.filter(|copy| copy.date == date).peekable();
+                let found = same_day.peek().is_some();
+                keepers.extend(same_day.map(|copy| &copy.path));
+                found
+            }
+            SenderRule::UniqueByCapture(Some(limit)) => {
+                let mut eligible =
+                    copies.filter(|copy| copy.observed.is_some_and(|at| at <= limit));
+                if let (Some(copy), None) = (eligible.next(), eligible.next()) {
+                    keepers.insert(&copy.path);
+                    true
+                } else {
+                    false
+                }
+            }
+            SenderRule::UniqueByCapture(None) => false,
+        };
+        envelopes.push((path, sender, corrected));
+    }
+    let required_keepers = keepers.into_iter().cloned().collect();
     envelopes.sort();
 
     let manifest_path = sync_root.join(MANIFEST);
@@ -2049,6 +2102,171 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn estimated_comma_sender_needs_one_observed_copy_by_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("messages");
+        let bad = write_envelope(
+            &root,
+            "sample",
+            "2026-10-04",
+            "3:55 PM, Unread 7",
+            "sample  text",
+            "10:15:00",
+            "2026-10-04T06:55:00Z",
+            Some(true),
+        );
+        let add = |slug: &str, day: &str, sender: &str, time: &str, estimated| {
+            write_envelope(
+                &root,
+                slug,
+                day,
+                sender,
+                "sample text",
+                time,
+                &format!("{day}T{time}+09:00"),
+                estimated,
+            )
+        };
+        let planned = || {
+            let before = snapshot(tmp.path());
+            let plan = plan_senders(tmp.path()).unwrap();
+            assert_eq!(snapshot(tmp.path()), before);
+            plan
+        };
+        assert!(sender_moves(&planned()).is_empty());
+        let other_day = "2026-10-03";
+        add("sample", other_day, "Sample B", "15:55:00", Some(true));
+        add("sample", other_day, "Sample B", "15:55:01", None);
+        add("sample", other_day, "Unread 7", "15:55:02", Some(false));
+        add("other", other_day, "Sample B", "15:55:03", Some(false));
+        add("sample", other_day, "Sample B", "15:56:00", Some(false));
+        // One second past capture, even though both clocks say 15:55.
+        add("sample", "2026-10-04", "Sample B", "15:55:01", Some(false));
+        assert!(sender_moves(&planned()).is_empty());
+
+        let copy = add("sample", other_day, "Sample A", "15:55:04", Some(false));
+        let plan = planned();
+        assert_eq!(plan.required_keepers, std::slice::from_ref(&copy));
+        assert_eq!(sender_moves(&plan).len(), 1);
+        assert!(plan
+            .envelopes
+            .contains(&(bad.clone(), "3:55 PM, Unread 7".into(), true)));
+        // Equality with capture is eligible, making this a two-copy case.
+        let equal = add("sample", "2026-10-04", "Sample C", "15:55:00", Some(false));
+        assert!(sender_moves(&planned()).is_empty());
+        std::fs::remove_file(equal).unwrap();
+        std::fs::write(&copy, b"{}").unwrap();
+        let before = snapshot(tmp.path());
+        assert!(apply_senders(&plan, &tmp.path().join("quarantine")).is_err());
+        assert_eq!(snapshot(tmp.path()), before);
+        assert!(bad.exists());
+    }
+
+    #[test]
+    fn dated_comma_and_two_line_senders_keep_the_date_but_bare_messages_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("messages");
+        let date = "2026-10-04";
+        for (sender, time, estimated) in [
+            ("3:55PM, Unread 6", "12:01:00", false),
+            ("1\\n3:55 PM", "12:02:00", true),
+            ("Unread 7", "12:03:00", true),
+            ("Unread 84", "12:04:00", false),
+            ("3:55 PM, Unread 8", "12:05:00", true),
+        ] {
+            write_envelope(
+                &root,
+                "sample",
+                date,
+                sender,
+                "sample",
+                time,
+                "invalid",
+                Some(estimated),
+            );
+        }
+        let add_copy = |day: &str| {
+            write_envelope(
+                &root,
+                "sample",
+                day,
+                "Sample A",
+                "sample",
+                "15:55:00",
+                "2026-10-04T16:00:00+09:00",
+                Some(false),
+            )
+        };
+        add_copy("2026-10-03");
+        let first = plan_senders(tmp.path()).unwrap();
+        assert_eq!(first.envelopes.len(), 5);
+        assert!(sender_moves(&first).is_empty());
+
+        let keeper = add_copy(date);
+        let plan = plan_senders(tmp.path()).unwrap();
+        assert_eq!(sender_moves(&plan).len(), 2);
+        assert_eq!(plan.required_keepers, [keeper]);
+        let report = shown(|report| crate::cli_views::repair_senders(report, &plan, false));
+        assert!(report.contains("3:55PM, Unread 6"));
+        assert!(report.contains("Unread 84"));
+        assert!(report
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("repeated text"));
+        let quarantine = tmp.path().join("quarantine");
+        apply_senders(&plan, &quarantine).unwrap();
+        for (path, sender, moved) in plan.envelopes {
+            assert_eq!(
+                moved,
+                matches!(sender.as_str(), "3:55PM, Unread 6" | "1\n3:55 PM")
+            );
+            assert_ne!(path.exists(), moved);
+        }
+    }
+
+    #[test]
+    fn manifest_unread_word_uses_the_clock_only_when_joined() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("messages")).unwrap();
+        std::fs::create_dir(tmp.path().join("media")).unwrap();
+        let line = |sender: &str, clock: &str| {
+            let item = serde_json::json!({"room_slug":"sample", "sender":sender, "name":"sample.pdf",
+                "size_bytes": 128, "time_raw":clock});
+            format!("{item}\n")
+        };
+        let joined = line("3:55 PM, Unread 7", "11:10");
+        let wrong = line("3:56 PM, Unread 7", "15:55");
+        let bare = line("Unread 7", "11:12");
+        let good = line("Sample A", "15:55");
+        let manifest = tmp.path().join(MANIFEST);
+        std::fs::write(&manifest, format!("{joined}{wrong}{bare}")).unwrap();
+        assert!(sender_moves(&plan_senders(tmp.path()).unwrap()).is_empty());
+        std::fs::write(&manifest, format!("{joined}{wrong}{bare}{good}")).unwrap();
+        let before = snapshot(tmp.path());
+        let plan = plan_senders(tmp.path()).unwrap();
+        assert_eq!(snapshot(tmp.path()), before);
+        assert_eq!(
+            plan.manifest_lines,
+            [
+                (0, "3:55 PM, Unread 7".into(), true),
+                (1, "3:56 PM, Unread 7".into(), false),
+                (2, "Unread 7".into(), true),
+            ]
+        );
+        let quarantine = tmp.path().join("quarantine");
+        apply_senders(&plan, &quarantine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&manifest).unwrap(),
+            format!("{wrong}{good}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(quarantine.join(MANIFEST)).unwrap(),
+            format!("{joined}{bare}")
+        );
     }
 
     /// Dry run: every bad envelope and manifest line is listed

@@ -277,8 +277,12 @@ const MAINTENANCE: &[Topic] = &[
         name: "repair-senders",
         args: REPAIR_ARGS,
         summary: "Quarantine records with a wrong sender",
-        description: "Finds records whose sender is an unread count, and moves those that have a \
-                      corrected copy to a quarantine folder. Pause the relay before --apply.",
+        description: "Lists unread labels stored as senders in messages and file records. \
+                      A message with only 'Unread N' stays in place. For an estimated message \
+                      with 'time, Unread N', exactly one dated copy must match the clock and \
+                      have been sent by capture time. Review repeated text across dates. \
+                      Pause the relay before --apply. It quarantines only bad records with \
+                      confirmed copies.",
         flags: &[APPLY, PLAN, SYNC_ROOT, QUARANTINE],
         example: "repair-senders --root ~/bus",
     },
@@ -1224,7 +1228,14 @@ pub fn repair_senders(report: &mut Report, plan: &SenderRepairPlan, apply: bool)
         ("Unreadable (kept)", plan.unreadable.to_string()),
     ];
     repair_header(report, "Repair senders", apply, &rows);
-    // The bad sender is an unread count and a time on two lines.
+    if !apply && !plan.envelopes.is_empty() {
+        report.note(
+            "Messages with only 'Unread N' stay. For 'time, Unread N' with an estimated \
+             date, check for repeated text at the same clock time on other days.",
+            None,
+        );
+    }
+    // Render two-line labels and narrow spaces on one line.
     let sender = |raw: &str| raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut rows = Vec::new();
     for (path, raw, corrected) in &plan.envelopes {

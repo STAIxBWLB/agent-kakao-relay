@@ -1016,12 +1016,9 @@ fn is_time_label(text: &str) -> bool {
     is_korean_time(text) || is_english_time(text)
 }
 
-/// A static text as the extractor reads it: trimmed, and an unread count
-/// fused with the time label (`"1\n3:55 PM"`) stripped, but only when
-/// what is left is a time label native accepts; looser variants (`pm`,
-/// `PM 3:55`, `3:5`) stay as they are. Every check of a dump label goes
-/// through this and `is_time_text`, the extractor's and the stale-dump
-/// copy's alike, so they cannot drift apart.
+/// Trim static labels and keep only the clock of a joined unread label
+/// when the native reader accepts it. Both extraction and stale-dump
+/// diagnostics reject looser clock variants such as "pm" and "3:5".
 fn label_text(text: &str) -> &str {
     let text = text.trim();
     let stripped = crate::kakao::strip_unread_prefix(text);
@@ -1034,7 +1031,7 @@ fn label_text(text: &str) -> &str {
 
 /// Whether a label (`label_text`) is a time label, whitespace-normalized
 /// first: the English UI puts U+202F before AM/PM.
-fn is_time_text(label: &str) -> bool {
+pub(crate) fn is_time_text(label: &str) -> bool {
     is_time_label(&normalize_ws(label))
 }
 
@@ -1395,7 +1392,7 @@ fn row_labels(items: &[DumpItem]) -> impl Iterator<Item = &str> {
 /// Not an unread count and not a date label: a row title.
 fn is_title_label(text: &str) -> bool {
     let trimmed = text.trim();
-    !crate::kakao::is_unread_count(trimmed) && !crate::rooms::looks_like_timestamp_or_date(trimmed)
+    !crate::kakao::is_unread_number(trimmed) && !crate::rooms::looks_like_timestamp_or_date(trimmed)
 }
 
 /// A chat-list row's kind, the driver's `rowKind`:
@@ -1406,7 +1403,10 @@ pub fn row_kind(items: &[DumpItem]) -> Option<RoomKind> {
     let mut labels = row_labels(items);
     labels.find(|text| is_title_label(text))?;
     Some(
-        if labels.next().is_some_and(crate::kakao::is_unread_count) {
+        if labels
+            .next()
+            .is_some_and(|label| crate::kakao::is_unread_number(label.trim()))
+        {
             RoomKind::Group
         } else {
             RoomKind::Direct
@@ -1710,7 +1710,7 @@ fn extract_with_row_times(
         }
         let previous_photo = photo_anchor.take();
 
-        // An unread count fused with the time label (`"1\n3:55 PM"`) is
+        // A time joined to an unread count in either order is
         // the row's time label, never its author (`label_text`).
         let labels: Vec<(&DumpItem, &str)> = row
             .items
@@ -2134,6 +2134,7 @@ mod tests {
     const ENGLISH_UI_GROUP: &str = include_str!("../fixtures/native/english-ui-group.json");
     const CHATS_LIST: &str = include_str!("../fixtures/native/chats-list.json");
     const UNREAD_TIME_LABEL: &str = include_str!("../fixtures/native/unread-time-label.json");
+    const UNREAD_ENGLISH: &str = include_str!("../fixtures/native/unread-english-labels.json");
     const EDITED_LABEL: &str = include_str!("../fixtures/native/edited-label.json");
     const OWN_FILE_ROW: &str = include_str!("../fixtures/native/own-file-row.json");
     const OWN_FILE_RUN_LABEL: &str = include_str!("../fixtures/native/own-file-run-label.json");
@@ -3082,6 +3083,80 @@ mod tests {
         assert!(out.messages.iter().all(|m| !m.author.contains('\n')));
         assert!(out.messages[1].has_attachment);
         assert_eq!(out.messages[1].attachment_count, 1);
+    }
+
+    #[test]
+    fn english_unread_labels_supply_only_their_own_time_and_never_an_author() {
+        let dump = parse_dump(UNREAD_ENGLISH).unwrap();
+        let out = extract_at(&dump, 30, today());
+        let date = Some("2026-10-03");
+        assert_eq!(out.messages[1].author, "Sample A");
+        assert_eq!(
+            plain(&out),
+            vec![
+                ("Sample A", "sample-a", "3:50 PM", date),
+                ("Sample A", "sample-b", "3:55 PM", date),
+                ("Sample B", "sample-c", "3:56 PM", date),
+                ("Sample C", "sample-d", "15:57", date),
+                ("Sample C", "3:55 PM, Unread 7", "3:58 PM", date),
+                ("Sample C", "Unread 7", "3:58 PM", date),
+                ("Sample C", "sample-g", "3:58 PM", date),
+            ]
+        );
+    }
+
+    #[test]
+    fn unread_label_without_a_name_or_neighbours_does_not_invent_a_sender() {
+        let dump = parse_dump(UNREAD_ENGLISH).unwrap();
+        for (index, time) in [(1, "3:55 PM"), (5, "")] {
+            let row = dump.rows[index].clone();
+            let single = ReadDump {
+                rows: vec![row],
+                ..dump.clone()
+            };
+            let out = extract_at(&single, 30, today());
+            assert_eq!(out.messages[0].author, UNKNOWN_AUTHOR);
+            assert_eq!(out.messages[0].time_raw, time);
+        }
+    }
+
+    #[test]
+    fn comma_unread_and_plain_clocks_have_the_same_native_identity() {
+        let reference = "2026-10-03T17:00:00+09:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(crate::state::kst());
+        let read = |clock: &str| {
+            let mut dump = parse_dump(UNREAD_ENGLISH).unwrap();
+            dump.rows[1].items[1].value = Some(clock.into());
+            let out = extract_at(&dump, 30, today());
+            let raw = &out.messages[1];
+            assert_eq!(raw.author, "Sample A");
+            let envelope =
+                crate::kakao::build_envelope(&dump.chat, "sample", raw, &reference, 1, &out.engine);
+            (
+                raw.time_raw.clone(),
+                envelope.message.sent_at,
+                envelope.message.id,
+            )
+        };
+        for clock in ["3:55 PM", "3:55 PM", "3:55PM", "11:55AM", "15:55"] {
+            let plain = read(clock);
+            assert_eq!(plain.0, normalize_ws(clock));
+            assert_eq!(read(&format!("{clock}, Unread 7")), plain);
+        }
+    }
+
+    #[test]
+    fn unread_lookalikes_remain_names_and_bodies() {
+        for text in ["Unread Kim", "3:55 PM, lunch", "Unread", "3:55 PM, Unread"] {
+            let mut dump = parse_dump(UNREAD_ENGLISH).unwrap();
+            dump.rows[0].items[0].value = Some(text.into());
+            dump.rows[0].items[1].value = Some(text.into());
+            let out = extract_at(&dump, 30, today());
+            assert_eq!(out.messages[0].author, text);
+            assert_eq!(out.messages[0].body, text);
+        }
     }
 
     /// The `Edited` label on an unnamed row is never its
@@ -4474,6 +4549,25 @@ mod tests {
                 "chat_224be898bd4c",
             ]
         );
+    }
+
+    #[test]
+    fn unread_word_in_the_room_list_is_neither_a_count_nor_a_group_size() {
+        let label = |text: &str| DumpItem {
+            role: STATIC_TEXT.into(),
+            value: Some(text.into()),
+            ..Default::default()
+        };
+        let mut preview = label("Unread 8");
+        preview.role = TEXT_AREA.into();
+        let mut dump = chats_dump();
+        dump.rows.truncate(1);
+        dump.rows[0].items = vec![label("Unread 7"), label("Unread 6"), preview];
+        let scan = extract_chats(&dump, chats_today()).unwrap();
+        let row = &scan.rooms[0];
+        assert_eq!(row.title, "Unread 7");
+        assert_eq!(row.kind, Some(RoomKind::Direct));
+        assert_eq!(row.last_message.as_deref(), Some("Unread 8"));
     }
 
     /// The row title is the first non-count, non-date static text — not the

@@ -697,30 +697,42 @@ pub fn parse_time_raw(raw: &str) -> Option<(u32, u32)> {
     Some((hour, minute))
 }
 
-/// A bubble's unread count as KakaoTalk shows it on its own (`"1"`): trimmed,
-/// non-empty, ASCII digits only. The one definition of "unread count" both
-/// parsers and the repair use, so a count is never a sender.
-pub fn is_unread_count(text: &str) -> bool {
-    let text = text.trim();
+/// The chat list's member counts and the older two-line label only use
+/// digits. Callers trim the whole label before checking its parts.
+pub(crate) fn is_unread_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// KakaoTalk can render a bubble's unread count and its time as one static
-/// text, `"1\n3:55 PM"`. Returns the time part (trimmed) when
-/// `text` is an unread count, a newline, and a time label `parse_time_raw`
-/// accepts; any other text comes back unchanged.
+pub(crate) fn is_worded_unread_count(text: &str) -> bool {
+    text.strip_prefix("Unread ").is_some_and(is_unread_number)
+}
+
+/// A standalone bubble count, with or without the English label.
+pub fn is_unread_count(text: &str) -> bool {
+    let text = text.trim();
+    is_unread_number(text) || is_worded_unread_count(text)
+}
+
+/// Use the native reader's exact clock grammar, including AM/PM without
+/// a space. Preserve the original clock bytes for the file capture key.
+pub(crate) fn comma_unread_time(text: &str) -> Option<&str> {
+    let (time, count) = text.trim().split_once(", ")?;
+    (is_worded_unread_count(count) && time.trim_end() == time && crate::native::is_time_text(time))
+        .then_some(time)
+}
+
+/// Return the clock from either joined label. Keep the existing two-line
+/// grammar and leave every other input untouched.
 pub fn strip_unread_prefix(text: &str) -> &str {
-    let Some((count, time)) = text.split_once('\n') else {
-        return text;
-    };
-    if !is_unread_count(count) {
-        return text;
+    if let Some(time) = comma_unread_time(text) {
+        return time;
     }
-    if parse_time_raw(time).is_some() {
-        time.trim()
-    } else {
-        text
+    if let Some((count, time)) = text.split_once('\n') {
+        if is_unread_number(count.trim()) && parse_time_raw(time).is_some() {
+            return time.trim();
+        }
     }
+    text
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,7 +1801,45 @@ mod tests {
     }
 
     #[test]
-    fn is_unread_count_is_bare_ascii_digits() {
+    fn only_a_whole_comma_unread_label_gives_a_clock() {
+        assert_eq!(strip_unread_prefix(" 3:55 PM, Unread 7 "), "3:55 PM");
+        for text in [
+            "3:55 PM, lunch",
+            "3:55 PM, Unread",
+            "3:55 PM, 7",
+            "3:55 PM, unread 7",
+            "3:55 PM, Unread 7 more",
+            "3:55 PM, Unread  7",
+            "3:55 PM, Unread ７",
+            "3:55 PM,Unread 7",
+            "3:55 PM , Unread 7",
+            "3:55 PM,  Unread 7",
+            "3:55 pm, Unread 7",
+            "3:5, Unread 7",
+            "24:00, Unread 7",
+            "3:55:00, Unread 7",
+            "PM 3:55, Unread 7",
+            "Unread 7\n3:55 PM",
+            " 3:55 PM ",
+        ] {
+            assert_eq!(strip_unread_prefix(text), text);
+        }
+    }
+
+    #[test]
+    fn is_unread_count_requires_ascii_digits_and_an_exact_optional_word() {
+        assert!(is_unread_count(" Unread 84 "));
+        for text in [
+            "Unread",
+            "unread 7",
+            "Unread  7",
+            "Unread ７",
+            "Unread 7+",
+            "Unread Kim",
+            "Unread 7 more",
+        ] {
+            assert!(!is_unread_count(text), "{text:?}");
+        }
         assert!(is_unread_count("1"));
         assert!(is_unread_count(" 12 "));
         for text in ["", " ", "300+", "1\n3:55 PM", "a1", "１", "Nari Cho"] {
