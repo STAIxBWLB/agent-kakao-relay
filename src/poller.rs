@@ -1395,23 +1395,6 @@ fn poll_once_with_guard(
                         &|| honor_pause && state::is_paused(state_dir),
                         room_budget.and_then(|budget| pass_started.checked_add(budget)),
                     );
-                    match pending {
-                        Err(reason) => file_report.errors.push(reason),
-                        Ok(Some(plan))
-                            if files::room_collected(&file_report, &file_ring, &chat.name) =>
-                        {
-                            match plan.finish(
-                                &sync_root,
-                                &slug,
-                                &file_messages,
-                                &file_report.expired_rows,
-                            ) {
-                                Ok(note) => file_report.notes.push(note),
-                                Err(reason) => file_report.errors.push(reason),
-                            }
-                        }
-                        _ => {}
-                    }
                     count.files_pass_ms = pass_started.elapsed().as_millis() as u64;
                     count.files += file_report.captured;
                     count.files_failed += file_report.failed;
@@ -1470,10 +1453,26 @@ fn poll_once_with_guard(
                             .errors
                             .push(format!("cannot persist file ring: {err}"));
                     }
-                    files_collected = Some(
-                        count.files_failed == 0
-                            && files::room_collected(&file_report, &file_ring, &chat.name),
-                    );
+                    // Only a complete, durable pass can establish absence.
+                    // Photo failures are counted outside the file report.
+                    let mut complete_pass = count.files_failed == 0
+                        && files::room_collected(&file_report, &file_ring, &chat.name);
+                    let outcome = match pending {
+                        Ok(Some(plan)) if complete_pass => plan
+                            .finish(&sync_root, &slug, &file_messages, &file_report.expired_rows)
+                            .map(Some),
+                        Ok(_) => Ok(None),
+                        Err(reason) => Err(reason),
+                    };
+                    match outcome {
+                        Ok(Some(note)) => state::log_line(state_dir, &note),
+                        Err(reason) => {
+                            state::log_line(state_dir, &reason);
+                            complete_pass = false;
+                        }
+                        Ok(None) => {}
+                    }
+                    files_collected = Some(complete_pass);
                 }
                 if read_complete(
                     transcript_read,
@@ -7713,6 +7712,38 @@ esac
         }
     }
 
+    fn pending_export_attachment(config: &Config, chat: &str, photo: bool) -> std::path::PathBuf {
+        let root = config.sync_root();
+        let slug = &build_slug_map(config, &root).unwrap()[chat];
+        let room = root.join("messages").join(slug);
+        std::fs::create_dir_all(&room).unwrap();
+        let list = room.join("attachments.jsonl");
+        let item = serde_json::json!({"message_id":"example-z", "sent_at":"2026-09-02T12:00:00Z",
+            "name": (!photo).then_some("sample-z.pdf"), "count":1, "status":"pending"});
+        std::fs::write(&list, format!("{item}\n")).unwrap();
+        list
+    }
+
+    #[test]
+    fn a_photo_cap_keeps_export_requests_pending_even_if_the_file_pass_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client, downloads) = dialog_rig(dir, &["Quiet"]);
+        config.files.photos_enabled = true;
+        config.chats[0].photos_allowed = true;
+        config.files.per_cycle_limit = 0;
+        let dump = photo_dump(&read_dump(
+            "Quiet",
+            &[("Synthetic", "photo", "09:00", None)],
+        ));
+        std::fs::write(format!("{}.read.Quiet", client.driver().display()), dump).unwrap();
+        let list = pending_export_attachment(&config, "Quiet", true);
+        let before = std::fs::read(&list).unwrap();
+        let report = files_shadow_cycle(dir, &config, &client, clock_ui(downloads, 0), false);
+        assert_eq!((report.new, report.files_failed), (1, 1));
+        assert_eq!(std::fs::read(list).unwrap(), before);
+    }
+
     #[test]
     fn photo_skips_are_counted_once_per_room_and_not_retried() {
         for reason in [
@@ -7752,6 +7783,8 @@ esac
                 r#"{"error":"[PHOTO_UNKNOWN] check the menu"}"#,
             )
             .unwrap();
+            let list = pending_export_attachment(&config, BUDDY, true);
+            let before = std::fs::read(&list).unwrap();
             let mut rt = RuntimeInfo::default();
             let mut calls = 0;
             let report = guarded_cycle(dir, &config, &client, &mut rt, &mut |_| {
@@ -7761,6 +7794,7 @@ esac
                 }
                 Ok(false)
             });
+            assert_eq!(std::fs::read(&list).unwrap(), before, "{reason}");
             let uncertain = reason == "unresolved input";
             assert_eq!(report.new_messages, 3, "{reason}");
             let notes: Vec<_> = rt
@@ -10747,7 +10781,10 @@ esac
             }
             std::fs::create_dir_all(&ring).unwrap();
         });
+        let list = pending_export_attachment(&config, "Quiet", false);
+        let before = std::fs::read(&list).unwrap();
         let room = files_shadow_cycle(dir, &config, &client, ui, false);
+        assert_eq!(std::fs::read(&list).unwrap(), before);
         assert!(room.read > 0 && room.error.is_none(), "{room:?}");
         assert_eq!(log_count(dir, "cannot persist file ring after Quiet"), 1);
         assert_eq!(state::LastRead::load(dir).date_of("quiet", "Quiet"), None);
@@ -10809,13 +10846,19 @@ esac
         seed_last_read(dir);
         seed_pending(dir, "late.pdf", 0);
 
+        let list = pending_export_attachment(&config, "Quiet", false);
+        let before = std::fs::read(&list).unwrap();
         let room = files_shadow_cycle(dir, &config, &client, clock_ui(downloads.clone(), 0), false);
+        assert_eq!(std::fs::read(&list).unwrap(), before);
         assert!(room.read > 0 && room.error.is_none(), "{room:?}");
         assert!(!files::FileRing::load(dir).room_settled("Quiet"));
         assert_eq!(state::LastRead::load(dir).date_of("quiet", "Quiet"), None);
 
         std::fs::write(downloads.join("late.pdf"), [b'x'; 1024]).unwrap();
         files_shadow_cycle(dir, &config, &client, clock_ui(downloads, 0), false);
+        let item: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(list).unwrap()).unwrap();
+        assert_eq!(item["status"], "unavailable");
         assert!(files::FileRing::load(dir).room_settled("Quiet"));
         assert_eq!(
             state::LastRead::load(dir).date_of("quiet", "Quiet"),

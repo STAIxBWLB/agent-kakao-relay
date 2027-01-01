@@ -330,7 +330,17 @@ The preview returns a plan ID, counts and a monthly breakdown of missing text me
 
 The CSV names attachments but contains no file data. The preview counts outstanding files and photos separately. A label such as `3 photos` means three photos under one message ID. A photo with a stored message from the same sender in the same minute is ambiguous, even in an older folder with the same room title. Apply records requests in `messages/<room-slug>/attachments.jsonl` without creating placeholder messages or starting a download.
 
-Each line in this private list holds `message_id`, `sent_at`, a file `name` when applicable, `count` and `status`. A request stays `pending` until matched or until a complete collection with the relevant [file and photo permissions](#files). That pass uses only the existing visible range and adds no scroll or button press. It reports linked files, saved files without a unique match (`unlinked`), expired files and unavailable attachments. The last two include files past their expiry date and attachments outside the visible range or unsupported by the current collector, such as grouped photos. These outcomes end automatic processing. A later import can still link a saved file if new evidence makes the match unique.
+The list is a private snapshot with one JSON object per line. Read it separately from the dated message folders.
+
+| Field | Value |
+| --- | --- |
+| `message_id` | Full native occurrence ID, even if its message has yet to be collected |
+| `sent_at` | RFC 3339 time at minute precision |
+| `name` | NFC filename, omitted for photos |
+| `count` | One for a file or single photo, the number of photos for a group |
+| `status` | `pending`, `linked`, `unlinked`, `expired` or `unavailable` |
+
+A request stays pending until linked or until a complete collection with the relevant [file and photo permissions](#files). A paused, capped or failed pass or a pending save leaves the list unchanged. Collection uses the existing visible range without additional scrolling or button presses. A saved file without a unique match is `unlinked`. Only a past expiry date supports `expired`. An attachment outside the visible range or unsupported by the collector, such as a photo group, is `unavailable`. The relay stops waiting for expired or unavailable attachments. A later import can still link a saved file when new evidence gives a unique match.
 
 The relay checks other folders for stored messages bearing the selected room title. A match in the selected folder takes priority. The relay counts matches found only in other folders separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
 
@@ -360,7 +370,7 @@ The relay presses `Save` only when `files.enabled: true` and the room has both `
 
 Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `chat`, `room_slug`, `sender`, `name`, `size_label`, `size_bytes`, `expiry`, `time_raw`, `saved_path`, `captured_at` and, when known, the `message_id`. `adopted: true` means that the link between file and message was inferred. Skip lines that you cannot parse.
 
-A later link appends a line with the original `saved_path` and `captured_at`, preserving all earlier bytes. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate. A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. Other possible messages, including unfiled requests, prevent a link.
+A later link appends a line with the original `saved_path`, `captured_at` and all other field values. Only `message_id` changes. Earlier bytes stay intact. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate. A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. Other possible messages, including unfiled requests, prevent a link.
 
 File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
 

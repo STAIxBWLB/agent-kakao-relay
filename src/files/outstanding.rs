@@ -1,6 +1,6 @@
 //! Offline attachment requests. No path here starts a download. A completed
 //! eligible room pass settles the requests against the existing manifest.
-use super::{current_captures, lock_manifest, Captured, MessageIndex};
+use super::{lock_manifest, read_captures, MessageIndex};
 use crate::{atomic_file, import_export::Times, kakao, recover, repair::MANIFEST, state};
 use jiff::{tz::TimeZone, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,11 @@ fn add_candidates(
         }
     }
     for (id, item) in &plan.items {
+        // A retired placeholder is no longer a competing request. Its
+        // eventual envelope is still eligible through the history above.
+        if matches!(item.status, Status::Expired | Status::Unavailable) {
+            continue;
+        }
         if let Some(name) = &item.name {
             if relevant.contains(name.as_str()) && seen.insert((name.clone(), id.clone())) {
                 let sent = state::parse_rfc3339(&item.sent_at).expect("validated attachment time");
@@ -151,7 +156,7 @@ pub(crate) struct Plan {
     before: Vec<u8>,
     items: Items,
     manifest: Vec<u8>,
-    links: Vec<Captured>,
+    links: HashMap<usize, String>,
     active: HashSet<String>,
 }
 
@@ -165,7 +170,7 @@ impl Plan {
             before,
             items,
             manifest: Vec::new(),
-            links: Vec::new(),
+            links: HashMap::new(),
             active: HashSet::new(),
         })
     }
@@ -183,9 +188,10 @@ impl Plan {
         complete_pass: bool,
     ) -> Result<(), String> {
         self.manifest = read(&root.join(MANIFEST))?;
-        let entries = current_captures(self.manifest.as_slice()).map_err(|_| READ_ERROR)?;
+        let entries = read_captures(self.manifest.as_slice(), |entry, line| (entry, line))
+            .map_err(|_| READ_ERROR)?;
         let mut saved = HashMap::<String, HashSet<Option<String>>>::new();
-        for mut entry in entries.into_iter().filter(|c| {
+        for (entry, line) in entries.into_iter().filter(|(c, _)| {
             c.room_slug == slug
                 && !c.saved_path.is_empty()
                 && state::parse_rfc3339(&c.captured_at).is_some()
@@ -200,8 +206,7 @@ impl Plan {
             if let Some(id) = index.link(&name, entry.time_raw.as_deref()) {
                 if self.active.contains(&id) && self.items[&id].name.as_ref() == Some(&name) {
                     self.items.get_mut(&id).unwrap().status = Status::Linked;
-                    entry.message_id = Some(id);
-                    self.links.push(entry);
+                    self.links.insert(line, id);
                     counts.links += 1;
                     continue;
                 }
@@ -278,7 +283,15 @@ impl Plan {
             if !self.manifest.ends_with(b"\n") {
                 out.write_all(b"\n").map_err(|_| WRITE_ERROR)?;
             }
-            for entry in self.links {
+            // Preserve explicit nulls, false flags and fields introduced
+            // by other versions. Only the link changes in the new record.
+            for (number, bytes) in self.manifest.split(|&b| b == b'\n').enumerate() {
+                let Some(id) = self.links.get(&number) else {
+                    continue;
+                };
+                let mut entry: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(bytes).map_err(|_| READ_ERROR)?;
+                entry.insert("message_id".into(), id.as_str().into());
                 let mut line = serde_json::to_vec(&entry).map_err(|_| WRITE_ERROR)?;
                 line.push(b'\n');
                 out.write_all(&line).map_err(|_| WRITE_ERROR)?;

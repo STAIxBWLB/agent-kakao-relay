@@ -1391,7 +1391,8 @@ mod attachments {
         let capture = json!({
             "schema": "kakao-file/v1", "chat": ROOM, "room_slug": SLUG, "sender": OTHER,
             "name": name, "size_label": "7 B", "size_bytes": 7, "expiry": null, "time_raw": time,
-            "saved_path": path, "captured_at": "2026-09-11T00:04:00+09:00"
+            "saved_path": path, "captured_at": "2026-09-11T00:04:00+09:00",
+            "adopted": false, "extension": {"source": "synthetic", "version": 1}
         });
         let manifest = rig.config.sync_root().join("media/captured.jsonl");
         // Preserve the original bytes even when re-encoding would lose spaces.
@@ -1582,6 +1583,37 @@ mod attachments {
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|item| item["message_id"] == id));
         assert_eq!(fs::read(manifest).unwrap(), prefix);
+    }
+
+    #[test]
+    fn a_retired_unfiled_occurrence_cannot_block_a_later_unique_match() {
+        let rig = room();
+        let name = "later-z.pdf";
+        let rows = vec![file(name, 1); 2];
+        rig.apply(&rows, &rig.preview(&rows).plan_id).unwrap();
+        let id = native_file(&rig, name, "12:01 AM", 1);
+        let manifest = saved(&rig, name, "00:01");
+        let prefix = fs::read(&manifest).unwrap();
+        let blocked = rig.preview(&rows);
+        assert_eq!(blocked.attachments.links, 0);
+        let mut data = String::new();
+        for mut item in entries(&rig) {
+            if item["message_id"] != id {
+                item["status"] = "unavailable".into();
+            }
+            data.push_str(&format!("{item}\n"));
+        }
+        fs::write(ledger(&rig), &data).unwrap();
+        assert!(rig.apply(&rows, &blocked.plan_id).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), prefix);
+        let dry = rig.preview(&rows);
+        assert_eq!((dry.attachments.links, dry.attachments.unavailable), (1, 1));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(rig.preview(&rows).attachments.links, 0);
+        let linked = fs::read(&manifest).unwrap();
+        let entry: Value =
+            serde_json::from_slice(linked.strip_prefix(prefix.as_slice()).unwrap()).unwrap();
+        assert_eq!(entry["message_id"], id);
     }
 
     #[test]

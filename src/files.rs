@@ -1373,9 +1373,17 @@ pub struct Captured {
 /// A later link updates the original capture in place in this view. Its
 /// first position still determines capture order, even after path reuse.
 pub(crate) fn current_captures(reader: impl std::io::BufRead) -> std::io::Result<Vec<Captured>> {
+    read_captures(reader, |entry, _| entry)
+}
+
+// A late link needs the source line, including fields unknown to this reader.
+fn read_captures<T>(
+    reader: impl std::io::BufRead,
+    keep: impl Fn(Captured, usize) -> T,
+) -> std::io::Result<Vec<T>> {
     let mut captures = Vec::new();
     let mut positions = HashMap::new();
-    for line in reader.split(b'\n') {
+    for (number, line) in reader.split(b'\n').enumerate() {
         let Ok(entry) = serde_json::from_slice::<Captured>(&line?) else {
             continue;
         };
@@ -1388,11 +1396,11 @@ pub(crate) fn current_captures(reader: impl std::io::BufRead) -> std::io::Result
             let key = (entry.saved_path.clone(), entry.captured_at.clone());
             let index = *positions.entry(key).or_insert(captures.len());
             if let Some(current) = captures.get_mut(index) {
-                *current = entry;
+                *current = keep(entry, number);
                 continue;
             }
         }
-        captures.push(entry);
+        captures.push(keep(entry, number));
     }
     Ok(captures)
 }

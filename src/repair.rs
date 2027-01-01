@@ -2164,13 +2164,23 @@ mod tests {
         corrected.captured_at = "2026-09-02T12:02:00+09:00".into();
         let mut link = first.clone();
         link.message_id = Some("linked".into());
-        for entry in [&first, &corrected, &link] {
+        let room = tmp.path().join("messages/room-z");
+        std::fs::create_dir_all(&room).unwrap();
+        std::fs::write(room.join("attachments.jsonl"), "{}\n{}\n").unwrap();
+        for entry in [&first, &link] {
             crate::files::append_manifest(tmp.path(), entry).unwrap();
         }
+        let linked = plan_senders(tmp.path()).unwrap();
+        assert_eq!(linked.unreadable, 0);
+        assert_eq!(
+            linked.manifest_lines,
+            [(0, "3".to_string(), false), (1, "3".to_string(), false)]
+        );
+        crate::files::append_manifest(tmp.path(), &corrected).unwrap();
         let plan = plan_senders(tmp.path()).unwrap();
         assert_eq!(
             plan.manifest_lines,
-            [(0, "3".to_string(), true), (2, "3".to_string(), true)]
+            [(0, "3".to_string(), true), (1, "3".to_string(), true)]
         );
         let quarantine = tmp.path().join("moved");
         apply_senders(&plan, &quarantine).unwrap();

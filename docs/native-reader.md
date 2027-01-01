@@ -158,7 +158,9 @@ A change to the rules for time, sender or text can therefore give an old message
 
 A file placeholder uses the native filename as its body. Photo placeholders use the empty body and the native photo count, so one grouped message retains a single occurrence ID. A stored row from the same sender in the same minute makes the photo ambiguous. Applying an import updates the room's attachment list without publishing placeholder messages.
 
-The [existing file pass](../README.md#files) keeps its permission checks and visible range. No extra driver call is made. For files, `MessageIndex::link` compares NFC names and canonical clocks across visible messages, stored file messages and pending occurrences. An unfiled occurrence can block a match. Only a single filed candidate can receive a link. Readers count a later link for the same saved path and capture time once. Photo links come only from the existing experimental capture path. An incomplete file pass cannot establish absence.
+The [existing file pass](../README.md#files) keeps its permission checks and visible range. No extra driver call is made. For files, `MessageIndex::link` compares NFC names and canonical clocks across visible messages, stored file messages and pending occurrences. An unfiled occurrence can block a match. Only a single filed candidate can receive a link. Readers count a later link for the same saved path and capture time once. Photo links come only from the existing experimental capture path. The room list changes only after an eligible, complete pass with no pending save and a successful file state write.
+
+A file is `expired` only when its matching row shows a past expiry date. Older attachments beyond the range shown when the room opens are `unavailable`. The relay stops waiting in either case. A retired request cannot prevent a later unique link to a stored message.
 
 ## Room list
 
