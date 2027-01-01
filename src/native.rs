@@ -19,14 +19,6 @@ use unicode_normalization::UnicodeNormalization;
 use crate::config::RoomKind;
 use crate::kakao::{RawMessage, ReadOutput, SELF_AUTHOR, UNKNOWN_AUTHOR};
 
-// A crash after any UI press must not cause another attempt on restart.
-pub(crate) const EXPORT_PENDING: &str = "export-pending";
-pub(crate) const EXPORT_REVIEW: &str = "Check Chatroom Settings and the private export folder. After review, move state/export-pending aside before resuming. Do not repeat an uncertain press.";
-
-pub(crate) fn export_pending(state: &std::path::Path) -> bool {
-    !matches!(state.join(EXPORT_PENDING).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
 mod export {
     use std::collections::HashSet;
     use std::ffi::OsString;
@@ -37,7 +29,120 @@ mod export {
 
     use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
 
-    use super::{EXPORT_PENDING, EXPORT_REVIEW};
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::PathBuf;
+
+    const STATE_ERROR: &str =
+        "Cannot verify the export history. Check state/exports before retrying.";
+
+    /// The stable slug follows a room rename. Keeping the completion separate
+    /// means reviewing an interruption cannot reset the seven-day interval.
+    pub(crate) struct ExportState {
+        pending: PathBuf,
+        completed: PathBuf,
+    }
+
+    impl ExportState {
+        pub(crate) fn new(state_dir: &Path, slug: &str) -> Self {
+            let dir = state_dir.join("exports");
+            Self {
+                pending: dir.join(format!("{slug}.pending")),
+                completed: dir.join(format!("{slug}.completed")),
+            }
+        }
+
+        pub(crate) fn pending(&self) -> bool {
+            !matches!(self.pending.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        }
+
+        pub(crate) fn due(&self, now: jiff::Timestamp) -> Result<bool, String> {
+            if self.pending.parent().is_some_and(Path::is_symlink) {
+                return Err(STATE_ERROR.into());
+            }
+            if self.pending() {
+                return Ok(false);
+            }
+            let file = match crate::atomic_file::open_regular(&self.completed) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                Err(_) => return Err(STATE_ERROR.into()),
+            };
+            let mut stamp = String::new();
+            file.take(128)
+                .read_to_string(&mut stamp)
+                .map_err(|_| STATE_ERROR)?;
+            let last = stamp.parse::<jiff::Timestamp>().map_err(|_| STATE_ERROR)?;
+            Ok(now.duration_since(last) >= jiff::SignedDuration::from_hours(7 * 24))
+        }
+
+        fn begin(&self, title: &str) -> Result<(), String> {
+            let parent = self.pending.parent().ok_or(STATE_ERROR)?;
+            if parent.is_symlink() {
+                return Err(STATE_ERROR.into());
+            }
+            crate::atomic_file::create_private_dir_all(parent).map_err(|_| STATE_ERROR)?;
+            let mut marker = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&self.pending)
+                .map_err(|_| STATE_ERROR)?;
+            marker
+                .write_all(title.as_bytes())
+                .and_then(|_| marker.sync_all())
+                .map_err(|_| STATE_ERROR.into())
+        }
+
+        pub(crate) fn completed(&self, now: jiff::Timestamp) -> Result<(), String> {
+            crate::atomic_file::write_atomic_private(&self.completed, now.to_string().as_bytes())
+                .map_err(|_| {
+                    "Export kept. Cannot record the completion time in state/exports.".into()
+                })
+        }
+    }
+
+    /// Only human status views read the local markers. An unreadable marker
+    /// still identifies a held slug, even with no heartbeat or room registry.
+    pub fn export_reviews(state_dir: &Path) -> Vec<String> {
+        let dir = state_dir.join("exports");
+        if dir.is_symlink() {
+            return vec![STATE_ERROR.into()];
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+            Err(_) => return vec![STATE_ERROR.into()],
+        };
+        let mut rooms = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                rooms.push(STATE_ERROR.into());
+                continue;
+            };
+            let path = entry.path();
+            let Some(slug) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| crate::rooms::valid_slug(s))
+            else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "pending") {
+                continue;
+            }
+            let mut title = String::new();
+            if crate::atomic_file::open_regular(&path)
+                .and_then(|file| file.take(4096).read_to_string(&mut title))
+                .is_err()
+                || title.is_empty()
+            {
+                title = slug.to_string();
+            }
+            rooms.push(format!("{title:?} (state/exports/{slug}.pending)"));
+        }
+        rooms.sort();
+        rooms
+    }
 
     const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
     const CHANGED: &str = "Export not removed. The new file is missing, changed or ambiguous. Check for another folder with the same name.";
@@ -76,11 +181,11 @@ mod export {
             Ok(())
         }
 
-        pub(crate) fn remove(self, state: &Path) -> Result<(), String> {
+        pub(crate) fn remove(self, state: &ExportState) -> Result<(), String> {
             self.verify()?;
             unlinkat(&self.directory, &self.name, AtFlags::empty())
                 .map_err(|_| "Import completed. Export kept because removal failed.")?;
-            fs::remove_file(state.join(EXPORT_PENDING)).map_err(|_| {
+            fs::remove_file(&state.pending).map_err(|_| {
                 "Import completed and export removed. Check the pending marker.".into()
             })
         }
@@ -124,7 +229,7 @@ mod export {
         driver: &Path,
         title: &str,
         folder: &Path,
-        state: &Path,
+        state: &ExportState,
     ) -> Result<Saved, String> {
         let path = folder.to_str().ok_or(FOLDER)?;
         if !folder.is_absolute()
@@ -149,13 +254,7 @@ mod export {
             return Err(FOLDER.into());
         }
         let before = contents(folder)?;
-        let marker = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(state.join(EXPORT_PENDING))
-            .map_err(|_| "Cannot mark export intent. Check the state directory.")?;
-        marker.sync_all().map_err(|_| EXPORT_REVIEW)?;
+        state.begin(title)?;
         let reply = crate::files::run_driver(
             driver,
             &["export-text", title, "--folder", path],
@@ -203,7 +302,8 @@ mod export {
     }
 }
 
-pub(crate) use export::export_text;
+pub use export::export_reviews;
+pub(crate) use export::{export_text, ExportState, Saved};
 
 // ---------------------------------------------------------------------------
 // Dump shapes

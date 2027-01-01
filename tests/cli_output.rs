@@ -40,6 +40,44 @@ fn run(cmd: &mut Command) -> String {
 }
 
 #[test]
+fn text_export_review_names_each_room_without_changing_machine_status() {
+    let home = setup();
+    let dir = home.path().join(".agent-kakao-relay/state/exports");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("sample-a.pending"), "Test room A").unwrap();
+    fs::write(dir.join("sample-b.pending"), "Test room B").unwrap();
+    fs::write(dir.join("sample-c.completed"), "2026-09-01T00:00:00Z").unwrap();
+    let beat =
+        serde_json::json!({"state":"running","heartbeat_at":jiff::Timestamp::now()}).to_string();
+    fs::write(home.path().join("bus/status/relay.json"), &beat).unwrap();
+    for args in [
+        &["status"][..],
+        &["status", "--lang", "en"],
+        &["status", "--lang", "ko"],
+    ] {
+        let out = cli(home.path(), args)
+            .env("COLUMNS", "220")
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(
+            text.contains("Test room A") && text.contains("Test room B"),
+            "{text}"
+        );
+        assert!(text.contains("state/exports/sample-b.pending"));
+        assert!(!text.contains("sample-c"));
+    }
+    assert_eq!(
+        run(&mut cli(home.path(), &["status", "--json"])).trim(),
+        beat
+    );
+    fs::rename(dir.join("sample-a.pending"), dir.join("sample-a.reviewed")).unwrap();
+    let result = cli(home.path(), &["status"]).output().unwrap();
+    let text = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+    assert!(!text.contains("Test room A") && text.contains("Test room B"));
+}
+
+#[test]
 fn photo_review_is_visible_before_a_fresh_heartbeat_changes() {
     let home = setup();
     let dir = home.path().join(".agent-kakao-relay/state");

@@ -58,15 +58,16 @@ fn example_covers_supported_config_keys() {
     check!(&yaml["kakao"], KakaoConfig => self_chat, own_name);
     check!(&yaml["schedule"], ScheduleConfig => time);
     check!(&yaml["chats"], ChatConfig =>
-        name, enabled, priority, send_allowed, files_allowed, photos_allowed, kind
+        name, enabled, priority, send_allowed, files_allowed, photos_allowed, export_allowed, kind
     );
     check!(&yaml["media"], MediaConfig => cache_dirs);
     check!(&yaml["files"], FilesConfig =>
         enabled, photos_enabled, download_dir, room_folders, max_mb, per_cycle_limit,
         max_pages, helper, room_time_budget_secs, accept_nonfriend_warning
     );
-    check!(&yaml["export"], ExportConfig => enabled, folder, rooms, english);
+    check!(&yaml["export"], ExportConfig => enabled, folder);
     assert!(!active.export.enabled);
+    assert!(active.chats.iter().all(|chat| !chat.export_allowed));
     check!(&yaml["collect"], CollectConfig => expand_long, skip_unchanged);
     check!(&yaml["send"], SendConfig => enabled, max_age_seconds);
     check!(&yaml["ui"], UiConfig => bind, token);

@@ -149,11 +149,13 @@ pub struct ChatConfig {
     /// Managed rooms are read on every poll cycle.
     pub enabled: bool,
     pub priority: Priority,
-    /// Neither permission is implied by enabling reads.
+    /// Enabling reads grants none of these permissions.
     pub send_allowed: bool,
     pub files_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub photos_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub export_allowed: bool,
     /// `direct` (1:1) or `group`: tells this room apart from another room
     /// with the same title in KakaoTalk's chat list. Unset, the title
     /// alone must be unique. Any other value fails the config load.
@@ -336,19 +338,18 @@ impl Default for ChatConfig {
             send_allowed: false,
             files_allowed: false,
             photos_allowed: false,
+            export_allowed: false,
             kind: None,
         }
     }
 }
 
-/// Only explicitly granted registry slugs can request a text export.
+/// Desktop text exports also require a grant on each managed room.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportConfig {
     pub enabled: bool,
     pub folder: Option<String>,
-    pub rooms: std::collections::BTreeMap<String, bool>,
-    pub english: bool,
 }
 
 impl ExportConfig {
@@ -356,8 +357,8 @@ impl ExportConfig {
         self == &Self::default()
     }
 
-    pub(crate) fn allows(&self, chat: &ChatConfig, slug: &str) -> bool {
-        self.enabled && chat.enabled && self.rooms.get(slug) == Some(&true)
+    pub(crate) fn allows(&self, chat: &ChatConfig) -> bool {
+        self.enabled && chat.enabled && chat.export_allowed
     }
 }
 
@@ -826,6 +827,30 @@ mod tests {
         assert_eq!(config.sync_root, DEFAULT_SYNC_ROOT);
         assert!(!config.send.enabled);
         assert_eq!(config.ui.bind, DEFAULT_BIND);
+    }
+
+    #[test]
+    fn text_exports_require_global_and_managed_room_consent() {
+        let mut chat: ChatConfig = serde_yaml::from_str(
+            "name: Sample\nenabled: true\nfiles_allowed: true\nphotos_allowed: true\n",
+        )
+        .unwrap();
+        assert!(!chat.export_allowed);
+        assert!(!serde_yaml::to_string(&chat)
+            .unwrap()
+            .contains("export_allowed"));
+        let mut export = ExportConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(!export.allows(&chat));
+        chat.export_allowed = true;
+        assert!(export.allows(&chat));
+        chat.enabled = false;
+        assert!(!export.allows(&chat));
+        chat.enabled = true;
+        export.enabled = false;
+        assert!(!export.allows(&chat));
     }
 
     #[test]

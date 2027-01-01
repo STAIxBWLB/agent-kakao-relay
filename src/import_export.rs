@@ -324,6 +324,7 @@ pub(crate) fn collect_export(
     config: &Config,
     state_dir: &Path,
     client: &kakao::KakaoClient,
+    state: &crate::native::ExportState,
     title: &str,
     slug: &str,
 ) -> Result<(Report, crate::export_parser::EnglishEvidence), String> {
@@ -346,15 +347,12 @@ pub(crate) fn collect_export(
         client.driver(),
         title,
         &crate::config::expand_tilde(folder),
-        state_dir,
+        state,
     )?;
+    // The export itself completed, even when the subsequent import fails.
+    state.completed(config.now().timestamp())?;
     let import = || {
-        let input = crate::export_parser::read_file(
-            &saved.file,
-            &config.time_zone(),
-            config.export.english,
-        )?;
-        saved.verify()?;
+        let input = crate::export_parser::read_driver_export(&saved, &config.time_zone())?;
         let _store = lock_store(config)?;
         let name = check_title()?;
         let run = |id: Option<&str>| {
@@ -371,7 +369,7 @@ pub(crate) fn collect_export(
         run(Some(&preview.plan_id)).map(|report| (report, input.english))
     };
     let report = import().map_err(|reason| format!("Export kept. Import failed. {reason}"))?;
-    saved.remove(state_dir)?;
+    saved.remove(state)?;
     Ok(report)
 }
 

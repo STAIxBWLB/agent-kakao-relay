@@ -1157,6 +1157,7 @@ mod tests {
                     send_allowed: true,
                     files_allowed: false,
                     photos_allowed: false,
+                    export_allowed: false,
                     kind: None,
                 }],
                 ..Config::default()
@@ -1337,6 +1338,7 @@ mod tests {
             send_allowed: true,
             files_allowed: false,
             photos_allowed: false,
+            export_allowed: false,
             kind: None,
         });
         let path = fx.write_pending("req-3", &valid_request("req-3", "Ghost Room"));

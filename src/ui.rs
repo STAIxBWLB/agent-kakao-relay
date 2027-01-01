@@ -1657,6 +1657,7 @@ fn set_room_config(
             send_allowed,
             files_allowed: false,
             photos_allowed: false,
+            export_allowed: false,
             kind: None,
         }),
     }
@@ -3620,6 +3621,35 @@ chats:
         let (calls, room, _) = dialog_cycle(tmp.path(), &revoked, &client, None, None);
         assert!(room.read > 0);
         assert!(!calls.iter().any(|call| call == "save"));
+    }
+
+    #[tokio::test]
+    async fn saving_rooms_preserves_the_export_grant_and_leaves_new_rooms_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = persistence_state(tmp.path());
+        let mut config = state.config.read().unwrap().clone();
+        config.export.enabled = true;
+        config.chats[0].export_allowed = true;
+        set_room_config(&mut config, "New", true, Priority::Medium, false);
+        config.save(&state.config_path).unwrap();
+        *state.config.write().unwrap() = config.clone();
+        let body = serde_json::json!({
+            "rooms": [
+                {"name": "Existing", "managed": true, "priority": "high", "send_allowed": false},
+                {"name": "New", "managed": true, "priority": "low", "send_allowed": false}
+            ],
+            "revision": rooms_revision(&config),
+        });
+        let Json(saved) = api_rooms_save(
+            State(state.clone()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved["saved"], 2);
+        let saved = Config::load(&state.config_path).unwrap();
+        assert!(saved.export.allows(saved.chat("Existing").unwrap()));
+        assert!(!saved.chat("New").unwrap().export_allowed);
     }
 
     #[tokio::test]

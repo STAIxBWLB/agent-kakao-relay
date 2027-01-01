@@ -1038,6 +1038,7 @@ pub fn import_export(
     let language = match evidence {
         EnglishEvidence::UnnamedDeletion => "English (undated deletion)",
         EnglishEvidence::Confirmed => "English (--english)",
+        EnglishEvidence::DriverLabels => "English (driver labels and completion)",
     };
     report.header(
         TOOL,

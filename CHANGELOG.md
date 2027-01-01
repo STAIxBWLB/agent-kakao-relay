@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add optional text export through Chatroom Settings in the English Mac app. Enable it globally and by room slug after saving once by hand in a private folder. The relay imports the verified CSV, keeps it on failure and stops after an uncertain press. Update the relay and driver together. Only synthetic tests have run.
+- Add optional text export through Chatroom Settings in the English Mac app. Enable it globally and on individual rooms after saving once by hand in a private folder. Exports run at most once per room in seven days. A failed import keeps the CSV. After an interruption, `akakao status` identifies the room whose export needs review. Ordinary reads continue. Update the relay and driver together. Only synthetic tests have run.
 - Collection errors for the attachment list now explain when the relay retries. The offline import command retains its preview instructions.
 
 - Preview outstanding files and photos per room with `import-export`. Apply records one request per message and can append a link for a uniquely matched saved file. The existing collection pass reports expired and unavailable attachments under the same permission settings. Manifest readers count a capture and its later link once.
