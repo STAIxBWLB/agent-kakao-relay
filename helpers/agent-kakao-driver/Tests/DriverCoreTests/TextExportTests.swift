@@ -445,6 +445,35 @@ private func menuRoom(_ items: [Node]?, menu: String = "opened", id: String = "M
     }
 }
 
+@Test func settingsButtonsAllowOnlySmallOverhangAndClearVerticalOrder() {
+    let upper = CGRect(x: -1, y: 65, width: 131, height: 42)
+    let lower = CGRect(x: -1, y: 105, width: 131, height: 42)
+    func target(_ a: CGRect, _ b: CGRect) -> String? {
+        settings([
+            label("Chatroom Information"), label(room),
+            Node("lower", "AXButton", enabled: true, frame: b),
+            Node("upper", "AXButton", enabled: true, frame: a),
+        ]).paneButton(room: room)
+    }
+    #expect(target(upper, lower) == "lower")
+    for (extra, accepted) in [(CGFloat(4), true), (4.01, false)] {
+        let expected: String? = accepted ? "lower" : nil
+        #expect(target(upper.offsetBy(dx: 1 - extra, dy: 0), lower) == expected)
+        #expect(target(upper, lower.offsetBy(dx: 1 - extra, dy: 0)) == expected)
+        #expect(target(upper.offsetBy(dx: 0, dy: -65 - extra), lower) == expected)
+        #expect(target(upper, lower.offsetBy(dx: 0, dy: 480 - lower.maxY + extra)) == expected)
+        #expect(target(upper, lower.offsetBy(dx: 0, dy: 2 - extra)) == expected)
+    }
+    // Both centres must be strictly clear of the other button.
+    #expect(target(CGRect(x: 0, y: 100, width: 20, height: 8),
+        CGRect(x: 0, y: 104, width: 20, height: 16)) == nil)
+    #expect(target(CGRect(x: 0, y: 100, width: 20, height: 16),
+        CGRect(x: 0, y: 112, width: 20, height: 8)) == nil)
+    #expect(target(upper, lower.offsetBy(dx: 131, dy: 0)) == nil)
+    #expect(target(upper.offsetBy(dx: 161, dy: 0), lower.offsetBy(dx: 161, dy: 0)) == nil)
+    #expect(target(upper, .zero) == nil)
+}
+
 @Test func aChangedTargetCannotReceiveAnExportPress() {
     for action in [ExportPress.menu, .settings, .pane, .document, .save, .cancel, .ok, .close] {
         var target = Node("candidate", action == .settings ? "AXMenuItem" : "AXButton",
@@ -545,6 +574,237 @@ private func menuRoom(_ items: [Node]?, menu: String = "opened", id: String = "M
         [name, popup, button("Save")], [wrong, popup, disabledSave],
     ] {
         #expect(ExportObservation { try view(invalid).observePanel(request) } == .refuse)
+    }
+}
+
+private typealias PanelAction = ExportFolderAction<String>
+private let folderItem = Node("item", "AXMenuItem", title: "test-z", enabled: true)
+private let separator = Node("separator", "AXMenuItem", title: "")
+
+/// Collapsed save panel. No sidebar, file browser or expansion control is needed.
+private func saveView(
+    _ items: [Node]? = nil, shown: String = "other", proposed: String = stem,
+    sheet: String = "panel", popup: String = "popup", menu: String = "list"
+) -> Node {
+    let list = items.map { [Node(menu, "AXMenu", children: $0)] } ?? []
+    return settings([Node(sheet, "AXSheet", identifier: "save-panel", children: [
+        Node("field", "AXTextField", identifier: "saveAsNameTextField", value: proposed),
+        Node(popup, "AXPopUpButton", identifier: "where popup", value: shown, enabled: true, children: list),
+        Node("save", "AXButton", identifier: "OKButton", title: "Save", enabled: true),
+        button("Cancel"),
+    ])])
+}
+
+private func panelRun(
+    _ views: [Node?], initial: Node = saveView(), lostFocus: Int? = nil,
+    lostFront: PanelAction? = nil, failed: PanelAction? = nil, occupied: Bool = false
+) -> (result: ExportPanelOutcome?, actions: [PanelAction], listingAfter: [PanelAction]?) {
+    var actions: [PanelAction] = []
+    var listingAfter: [PanelAction]?
+    var index = 0
+    let result = try? selectExportFolder(
+        request: request, initial: initial,
+        read: {
+            defer { index += 1 }
+            guard index < views.count, let view = views[index] else { throw ExportReadError.incomplete }
+            return try view.focusedTarget(focus: { lostFocus == index ? "elsewhere" : "panel" }) { $0 }
+        },
+        prepareSave: { name in
+            #expect(name == stem + ".csv")
+            #expect(listingAfter == nil)
+            listingAfter = actions
+            return !occupied
+        },
+        perform: { action in
+            guard action != lostFront else { return false }
+            actions.append(action)
+            return action != failed
+        }, until: threeObservations)
+    return (result, actions, listingAfter)
+}
+
+@Test func collapsedPanelReadsTheFolderListFromTitlesAlone() throws {
+    var tree: Tree = [
+        "settings": [
+            "AXRole": "AXWindow" as NSString, "AXSubrole": "AXDialog" as NSString,
+            "AXTitle": "Window" as NSString, "AXChildren": ["heading", "panel"] as NSArray,
+        ],
+        "heading": ["AXRole": "AXStaticText" as NSString, "AXValue": "Chatroom Settings" as NSString],
+        "panel": [
+            "AXRole": "AXSheet" as NSString, "AXIdentifier": "save-panel" as NSString,
+            "AXChildren": ["field", "popup", "save", "Cancel"] as NSArray,
+        ],
+        "field": [
+            "AXRole": "AXTextField" as NSString, "AXIdentifier": "saveAsNameTextField" as NSString,
+            "AXValue": stem as NSString,
+        ],
+        "popup": [
+            "AXRole": "AXPopUpButton" as NSString, "AXIdentifier": "where popup" as NSString,
+            "AXValue": "other" as NSString, "AXEnabled": true as NSNumber,
+        ],
+        "save": [
+            "AXRole": "AXButton" as NSString, "AXIdentifier": "OKButton" as NSString,
+            "AXTitle": "Save" as NSString, "AXEnabled": true as NSNumber,
+        ],
+        "Cancel": [
+            "AXRole": "AXButton" as NSString, "AXTitle": "Cancel" as NSString, "AXEnabled": true as NSNumber,
+        ],
+    ]
+    func read() throws -> Node {
+        try readExportView("settings", folderName: request.folderName, read: { id, keys in
+            tree[id]?.filter { keys.contains($0.key) }
+        }, frameOf: { _ in nil })
+    }
+    let initial = try read()
+    let rows = (0..<21).map { "entry-\($0)" }
+    for id in rows {
+        tree[id] = [
+            "AXRole": "AXMenuItem" as NSString, "AXTitle": id as NSString, "AXEnabled": true as NSNumber,
+        ]
+    }
+    tree[rows[5]]?["AXTitle"] = "" as NSString
+    tree[rows[19]]?["AXTitle"] = request.folderName as NSString
+    tree["list"] = ["AXRole": "AXMenu" as NSString, "AXChildren": rows as NSArray]
+    tree["popup"]?["AXChildren"] = ["list"] as NSArray
+    let list = try read()
+    tree["popup"]?["AXChildren"] = nil
+    tree["popup"]?["AXValue"] = request.folderName as NSString
+    let final = try read()
+    let run = panelRun([initial, list, list, final, final], initial: initial)
+    #expect(run.result == .saved(stem + ".csv"))
+    #expect(run.actions == [.open("popup"), .choose(rows[19]), .save("save")])
+}
+
+@Test func savePanelUsesTheListOnlyForADifferentFolder() {
+    let right = saveView(shown: "test-z")
+    let direct = panelRun([right], initial: right)
+    #expect(direct.actions == [.save("save")])
+    #expect(direct.listingAfter == [])
+    #expect(direct.result == .saved(stem + ".csv"))
+
+    let list = saveView([separator, folderItem])
+    let actions: [PanelAction] = [.open("popup"), .choose("item")]
+    let result = panelRun([saveView(), saveView(), list, list, list, right, right])
+    #expect(result.actions == actions + [.save("save")])
+    #expect(result.listingAfter == actions)
+    #expect(result.result == .saved(stem + ".csv"))
+    let occupied = panelRun([saveView(), list, list, right, right], occupied: true)
+    #expect(occupied.actions == actions)
+    #expect(occupied.result == nil)
+
+    for shown in ["other", "another"] {
+        let unchanged = saveView(shown: shown)
+        let cancelled = panelRun([saveView(), list, list, unchanged, unchanged])
+        #expect(cancelled.actions == actions + [.cancel("Cancel")])
+        #expect(cancelled.result == .cancelled(.unavailable))
+        #expect(cancelled.listingAfter == nil)
+    }
+}
+
+@Test func onlyASingleDirectEnabledLeafWithAnExactTitleCanBeChosen() {
+    var disabled = folderItem
+    disabled.enabled = false
+    let nested = Node("submenu", "AXMenu", children: [folderItem])
+    let parent = Node("parent", "AXMenuItem", title: "test-z", enabled: true, children: [nested])
+    let other = Node("other", "AXMenuItem", title: "other", enabled: true, children: [nested])
+    let different = Node("case", "AXMenuItem", title: "Test-Z", detail: "test-z", value: "test-z", enabled: true)
+    #expect(folderItem.allows(.folderItem, folderName: request.folderName))
+    #expect(!parent.allows(.folderItem, folderName: request.folderName))
+    #expect(!different.allows(.folderItem, folderName: request.folderName))
+    for (items, problem) in [
+        ([separator], ExportFolderProblem.unavailable), ([different], .unavailable),
+        ([disabled], .unavailable), ([parent], .unavailable), ([other], .unavailable),
+        ([folderItem, disabled], .repeated), ([parent, folderItem], .repeated),
+        ([folderItem, folderItem], .repeated),
+    ] {
+        let view = saveView(items)
+        let result = panelRun([saveView(), view, view, view, saveView(), saveView()])
+        #expect(result.actions == [.open("popup"), .dismiss("list", problem), .cancel("Cancel")])
+        #expect(result.result == .cancelled(problem))
+        #expect(result.listingAfter == nil)
+    }
+}
+
+@Test func folderWaitsStopOnIncompleteReadsChangedTargetsAndUnexpectedMenus() {
+    let initial = saveView()
+    let right = saveView(shown: "test-z")
+    let list = saveView([folderItem])
+    let missing = saveView([separator])
+    let changed = saveView(shown: "test-z", proposed: String(stem.dropLast()) + "5")
+    var elsewhere = list
+    elsewhere.children.append(Node("other", "AXMenu", children: [folderItem]))
+    var changedControls = initial
+    changedControls.children[2].children[2].enabled = false
+    let open: [PanelAction] = [.open("popup")]
+    let chosen = open + [.choose("item")]
+    let dismissed = open + [.dismiss("list", .unavailable)]
+    let cases: [([Node?], [PanelAction])] = [
+        ([nil, list], []), ([right, list], []), ([list], []),
+        ([initial, initial, initial, initial], open),
+        ([initial, nil, list, list], open), ([initial, elsewhere], open),
+        ([initial, list, saveView([folderItem], menu: "other")], open),
+        ([initial, list, saveView([folderItem], popup: "other")], open),
+        ([initial, list, missing], open), ([initial, missing, list], open),
+        ([initial, list, list, list, list, list], chosen),
+        ([initial, list, list, changed, right], chosen),
+        ([initial, list, list, right, changed], chosen),
+        ([initial, list, list, right, elsewhere], chosen),
+        ([initial, list, list, right, saveView(shown: "test-z", sheet: "other")], chosen),
+        ([initial, list, list, nil, right, right], chosen),
+        ([initial, missing, missing, missing, missing, missing], dismissed),
+        ([initial, missing, missing, right, right], dismissed),
+        ([initial, missing, missing, changedControls, changedControls], dismissed),
+        ([initial, missing, missing, saveView(shown: "changed"), initial], dismissed),
+        ([initial, missing, missing, nil, initial, initial], dismissed),
+        ([initial, missing, missing, initial, missing], dismissed),
+    ]
+    for (reads, expected) in cases {
+        let run = panelRun(reads)
+        #expect(run.result == nil)
+        #expect(run.actions == expected)
+    }
+    #expect(ExportObservation { try elsewhere.observePanel(request) } == .refuse)
+    #expect(ExportObservation { try list.observePanel(request) } == .refuse)
+}
+
+@Test func folderInputNeverRepeatsOrContinuesAfterLostFocusFrontOrAnActionError() {
+    let initial = saveView()
+    let right = saveView(shown: "test-z")
+    for choose in [true, false] {
+        let list = saveView(choose ? [folderItem] : [separator])
+        let final = choose ? right : initial
+        let views = [initial, list, list, final, final]
+        let actions: [PanelAction] = choose
+            ? [.open("popup"), .choose("item"), .save("save")]
+            : [.open("popup"), .dismiss("list", .unavailable), .cancel("Cancel")]
+        for index in views.indices {
+            let run = panelRun(views, lostFocus: index)
+            #expect(run.result == nil)
+            #expect(run.actions == Array(actions.prefix((index + 1) / 2)))
+        }
+        for (index, action) in actions.enumerated() {
+            let lost = panelRun(views, lostFront: action)
+            #expect(lost.result == nil)
+            #expect(lost.actions == Array(actions.prefix(index)))
+            let failed = panelRun(views, failed: action)
+            #expect(failed.result == nil)
+            #expect(failed.actions == Array(actions.prefix(index + 1)))
+        }
+    }
+}
+
+@Test func unreadableFolderMenuCannotBeInterpretedAsAnEmptyList() {
+    for attributes in [
+        ["AXRole": "AXMenu" as NSString],
+        ["AXRole": "AXMenu" as NSString, "AXChildren": "broken" as NSString],
+        ["AXRole": "AXMenuItem" as NSString, "AXTitle": "test-z" as NSString],
+        ["AXRole": "AXMenuItem" as NSString, "AXTitle": "test-z" as NSString, "AXEnabled": 1 as NSNumber],
+    ] as [[String: AnyObject]] {
+        let result = ExportObservation {
+            try readExportView("node", folderName: request.folderName, read: { _, _ in attributes },
+                frameOf: { _ in nil }).element
+        }
+        #expect(result == .notReady)
     }
 }
 

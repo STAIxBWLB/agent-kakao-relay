@@ -9,15 +9,17 @@ private typealias View = ExportNode<AXUIElement>
 private enum ExportStep: String {
     case menu, settings, dialog, pane, document, panel, cancel, save, completion, file, ok, close
     case menuClose = "menu-close"
+    case folderOpen = "folder-open"
+    case folderChoose = "folder-choose"
+    case folderClose = "folder-close"
 
     func error(_ kind: String = "[REFUSED]") -> String { "\(kind) export-step:\(rawValue)" }
 }
 
-private let wrongFolder = "[REFUSED] folder mismatch. Save once by hand in the configured private export folder."
 private let missingFile = "[REFUSED] export missing. Check for another folder with the same name. Nothing was deleted."
 
-private func exportView(_ root: AXUIElement) throws -> View {
-    try readExportView(root, read: strictAttrs, frameOf: { frame($0)?.rect })
+private func exportView(_ root: AXUIElement, folderName: String? = nil) throws -> View {
+    try readExportView(root, folderName: folderName, read: strictAttrs, frameOf: { frame($0)?.rect })
 }
 
 /// Wait only for observations. Every input is outside the wait closures.
@@ -116,7 +118,8 @@ func commandExportText(_ arguments: [String]) -> Never {
                 CFEqual(current, room), isKeyWindow(room, of: app)
             else { refuse(step.error()) }
         }
-        guard let target = try? exportView(element), target.allows(action),
+        guard let target = try? exportView(element, folderName: request.folderName),
+            target.allows(action, folderName: request.folderName),
             action != .menu || target.menuButton(open: false) != nil
         else { refuse(step.error()) }
         front()
@@ -213,7 +216,8 @@ func commandExportText(_ arguments: [String]) -> Never {
         _ = try exportDialog(baseline: baseline, windows: windows(), phase: .settings(dialog))
         guard let sheet = sheetState(of: room) else { throw ExportReadError.incomplete }
         guard !sheet else { throw ExportReadError.mismatch }
-        return try exportView(dialog).focusedTarget(focus: focusedWindow, select: select)
+        return try exportView(dialog, folderName: request.folderName)
+            .focusedTarget(focus: focusedWindow, select: select)
     }
 
     step = .pane
@@ -223,37 +227,57 @@ func commandExportText(_ arguments: [String]) -> Never {
     let document = verifiedTarget(step) { try settings { try $0.observeDocument() } }
     _ = press(.document, document)
 
-    func readPanel() throws -> ExportPanel<AXUIElement> {
-        try settings { try $0.observePanel(request) }
-    }
     step = .panel
-    let panel = awaitExport(step, 3, readPanel)
-    let filename: String
-    let before: Set<String>
-    switch panel {
-    case .cancel(let cancel):
-        step = .cancel
-        guard confirmExportTarget(panel, read: readPanel) else { fail(step.error()) }
-        _ = press(.cancel, cancel)
-        fail(wrongFolder)
-    case .save(let button, let name):
-        step = .save
-        filename = name
-        do { before = try folder.beforeSaving(name) }
-        catch { fail(step.error()) }
-        switch try? readPanel() {
+    let (initialPanel, target) = awaitExport(step, 3) {
+        try settings { ($0, try $0.observePanel(request)) }
+    }
+    if case .cancel = target { step = .folderOpen }
+    var listing: (name: String, files: Set<String>)?
+    func panelAction(_ action: ExportFolderAction<AXUIElement>) -> Bool {
+        switch action {
+        case .open(let popup):
+            step = .folderOpen
+            _ = press(.folderPopup, popup)
+        case .choose(let item):
+            step = .folderChoose
+            _ = press(.folderItem, item)
+        case .dismiss(let menu, let reason):
+            step = .folderClose
+            // AXCancel is confined to the popup's own freshly checked menu.
+            guard let list = try? exportView(menu, folderName: request.folderName),
+                (try? list.folderChoice(named: request.folderName)) == .dismiss(reason)
+            else { return false }
+            front()
+            return AXUIElementPerformAction(menu, "AXCancel" as CFString) == .success
         case .cancel(let cancel):
             step = .cancel
             _ = press(.cancel, cancel)
-            fail(wrongFolder)
-        case .save(let fresh, let sameName):
-            guard CFEqual(fresh, button), sameName == name,
-                (try? folder.beforeSaving(name)) == before
-            else { fail(step.error()) }
-            _ = press(.save, fresh)
-        case nil: fail(step.error())
+        case .save(let save):
+            step = .save
+            guard let listing, (try? folder.beforeSaving(listing.name)) == listing.files else { return false }
+            _ = press(.save, save)
         }
+        return true
     }
+    let outcome: ExportPanelOutcome
+    do {
+        outcome = try selectExportFolder(
+            request: request, initial: initialPanel, read: { try settings { $0 } },
+            prepareSave: { name in
+                step = .save
+                guard let files = try? folder.beforeSaving(name) else { return false }
+                listing = (name, files)
+                return true
+            }, perform: panelAction, until: { done in
+                let deadline = ProcessInfo.processInfo.systemUptime + 3
+                return waitFor(3, done) && ProcessInfo.processInfo.systemUptime <= deadline
+            })
+    } catch ExportReadError.timeout { fail(step.error("[TIMEOUT]")) }
+    catch { fail(step.error()) }
+    if case .cancelled(let reason) = outcome {
+        fail("[REFUSED] export-folder:\(reason.rawValue)")
+    }
+    guard case .saved(let filename) = outcome, let before = listing?.files else { fail(step.error()) }
 
     // No OK or close on an unverified save. The panel cannot tell two
     // equally named folders apart. Never look outside the configured one.

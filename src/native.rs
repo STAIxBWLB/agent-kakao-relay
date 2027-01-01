@@ -265,7 +265,7 @@ mod export {
         Ok(())
     }
 
-    const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
+    const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Choose a distinctive name and save there once by hand to add it to the save panel's list.";
     const CHANGED: &str = "Export not removed. The new file is missing, changed or ambiguous. Check for another folder with the same name.";
 
     #[derive(serde::Deserialize)]
@@ -335,10 +335,11 @@ mod export {
         // Never forward untrusted driver text, which can include a title or path.
         const GENERAL: &str = "[REFUSED] Export stopped. Check the settings window and any existing file. Nothing was removed.";
         let command = format!("{} export-text: ", crate::files::DRIVER_NAME);
-        if let Some((kind, step)) = error
-            .strip_prefix(&command)
-            .and_then(|message| message.split_once(" export-step:"))
-        {
+        let Some(message) = error.strip_prefix(&command) else {
+            return GENERAL.into();
+        };
+        let (kind, detail) = message.split_once(' ').unwrap_or((message, ""));
+        if let Some(step) = detail.strip_prefix("export-step:") {
             let tag = match kind {
                 "[REFUSED]" => "[REFUSED]",
                 "[TIMEOUT]" => "[TIMEOUT]",
@@ -346,33 +347,67 @@ mod export {
                 _ => return GENERAL.into(),
             };
             let label = match step {
-                "menu" => "the room Menu button",
-                "settings" => "Chatroom Settings",
-                "menu-close" => "closing the room menu",
-                "dialog" => "the settings window",
-                "pane" => "the settings pane",
-                "document" => "Save as a text file",
-                "panel" => "the save panel",
-                "cancel" => "Cancel",
-                "save" => "Save",
-                "completion" => "the completion sheet",
-                "file" => "the exported file check",
-                "ok" => "OK",
-                "close" => "the settings window close button",
+                "menu" => "at the room Menu button",
+                "settings" => "at Chatroom Settings",
+                "menu-close" => "at closing the room menu",
+                "dialog" => "at the settings window",
+                "pane" => "at the settings pane",
+                "document" => "at Save as a text file",
+                "panel" => "at the save panel",
+                "folder-open" => "while opening the folder list",
+                "folder-choose" => "while choosing the export folder",
+                "folder-close" => "while closing the folder list",
+                "cancel" => "at Cancel",
+                "save" => "at Save",
+                "completion" => "at the completion sheet",
+                "file" => "at the exported file check",
+                "ok" => "at OK",
+                "close" => "at the settings window close button",
                 _ => return GENERAL.into(),
             };
-            return format!("{tag} Export stopped at {label}. Any export was left in place.");
+            return format!("{tag} Export stopped {label}. Any export was left in place.");
         }
-        if error.contains("folder mismatch") {
-            "[REFUSED] Wrong export folder. Save there once by hand using the configured private folder.".into()
-        } else if error.contains("export missing") {
-            format!("[REFUSED] {CHANGED}")
-        } else if error.contains("[TIMEOUT]") {
-            "[TIMEOUT] Export outcome unknown. Any export was left in place.".into()
-        } else if error.contains("[NOT_FRONTMOST]") {
-            "[NOT_FRONTMOST] Export stopped. Any export was left in place.".into()
-        } else {
-            GENERAL.into()
+        // Recognize the previous driver's full messages, never a substring
+        // of an unknown outcome or a folder title.
+        match message {
+            "[REFUSED] export-folder:unavailable"
+            | "[REFUSED] folder mismatch. Save once by hand in the configured private export folder." =>
+                "[REFUSED] The export folder could not be selected. Save once by hand in the configured private folder to add it to the save panel's list.".into(),
+            "[REFUSED] export-folder:repeated" =>
+                "[REFUSED] The folder name appears more than once in the save panel. Use a folder with a distinctive name.".into(),
+            "[REFUSED] export missing. Check for another folder with the same name. Nothing was deleted." =>
+                format!("[REFUSED] {CHANGED}"),
+            _ if detail.starts_with("export-") => GENERAL.into(),
+            _ if kind == "[TIMEOUT]" =>
+                "[TIMEOUT] Export outcome unknown. Any export was left in place.".into(),
+            _ if kind == "[NOT_FRONTMOST]" =>
+                "[NOT_FRONTMOST] Export stopped. Any export was left in place.".into(),
+            _ => GENERAL.into(),
+        }
+    }
+
+    #[test]
+    fn export_folder_diagnostics_require_exact_codes_and_never_echo_titles() {
+        let diagnose = |message: &str| {
+            driver_error(format!(
+                "{} export-text: {message}",
+                crate::files::DRIVER_NAME
+            ))
+        };
+        let general = diagnose("[REFUSED] unknown");
+        for message in [
+            "[REFUSED] export-folder:unavailable hidden-value-z",
+            "[REFUSED] export-folder:repeated-hidden-value-z",
+            "[REFUSED] export-folder:unknown",
+            "[TIMEOUT] export-folder:repeated",
+            "[NOT_FRONTMOST] export-folder:unavailable",
+            "[REFUSED] export-step:folder-open hidden-value-z",
+            "[REFUSED] export-step:folder-choose-again",
+            "[REFUSED] export-step:folder-CLOSE",
+            "[REFUSED] folder mismatch hidden-value-z",
+            "[REFUSED] export missing hidden-value-z",
+        ] {
+            assert_eq!(diagnose(message), general);
         }
     }
 
@@ -432,7 +467,9 @@ mod export {
         let reply = match crate::files::run_driver(
             driver,
             &["export-text", title, "--folder", path],
-            Duration::from_secs(90),
+            // Ten 3-second waits, up to 60 seconds for completion and
+            // six seconds for the other driver work.
+            Duration::from_secs(96),
         ) {
             Ok(reply) => reply,
             // A driver that does not implement this command cannot have

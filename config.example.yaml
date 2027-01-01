@@ -39,8 +39,10 @@ collect:
   skip_unchanged: false
 
 # Optional text export from the English desktop app. Create a private folder
-# (0700) with a distinctive name and save there once by hand. Set the folder
-# below and kakao.own_name above. Each enabled room also needs export_allowed.
+# (0700) with a distinctive name. Save there once by hand to add the folder to
+# the panel's list. It may drop off the list and the panel may start elsewhere.
+# Set the folder below and kakao.own_name above. Each enabled room also needs
+# export_allowed.
 # After a successful import, wait seven days per room. If interrupted,
 # check akakao status and review the room before allowing another export.
 export:

@@ -6,6 +6,7 @@ public struct TextExportRequest {
     public let room: String
     public let folder: String
     public let window: Int?
+    public var folderName: String { (folder as NSString).lastPathComponent }
 
     public init?(_ arguments: [String]) {
         guard let title = arguments.first, !normalizedTitle(title).isEmpty, title != "KakaoTalk"
@@ -182,6 +183,7 @@ public enum ExportPress: String {
     case settings = "Chatroom Settings"
     case pane
     case document = "Save as a text file"
+    case folderPopup, folderItem
     case save = "Save"
     case cancel = "Cancel"
     case ok = "OK"
@@ -191,6 +193,46 @@ public enum ExportPress: String {
 public enum ExportPanel<Element> {
     case save(Element, filename: String)
     case cancel(Element)
+}
+
+public enum ExportFolderProblem: String {
+    case unavailable, repeated
+}
+
+public enum ExportFolderChoice<Element: Equatable>: Equatable {
+    case choose(Element)
+    case dismiss(ExportFolderProblem)
+}
+
+public enum ExportFolderAction<Element: Equatable>: Equatable {
+    case open(Element), choose(Element), dismiss(Element, ExportFolderProblem)
+    case save(Element), cancel(Element)
+}
+
+public enum ExportPanelOutcome: Equatable {
+    case saved(String), cancelled(ExportFolderProblem)
+}
+
+fileprivate struct ExportPanelState<Element> {
+    let sheet: Element
+    let field: Element
+    let stem: String
+    let popup: ExportNode<Element>
+    let folder: String
+    let menu: ExportNode<Element>?
+    let save: ExportNode<Element>?
+    let target: ExportPanel<Element>?
+
+    func agreesWithClosedPanel(_ other: Self) -> Bool where Element: Equatable {
+        target != nil && target == other.target && folder == other.folder
+            && popup.enabled == other.popup.enabled && save?.element == other.save?.element
+            && save?.enabled == other.save?.enabled
+    }
+
+    func closedTarget() throws -> ExportPanel<Element> {
+        guard let target else { throw ExportReadError.mismatch }
+        return target
+    }
 }
 
 /// One bounded strict read. Tests use plain tokens as element identities.
@@ -230,8 +272,17 @@ public struct ExportNode<Element> {
 
     /// Recheck the actual element immediately before AXPress. An element
     /// can be reused by the application while its neighbours are read.
-    public func allows(_ action: ExportPress) -> Bool {
-        enabled && matches(action)
+    public func allows(_ action: ExportPress, folderName: String? = nil) -> Bool {
+        guard enabled else { return false }
+        switch action {
+        case .folderPopup:
+            guard let folderName, let shown = value ?? title, !shown.isEmpty else { return false }
+            return role == "AXPopUpButton" && identifier == "where popup" && shown != folderName
+                && !all.contains(where: { $0.role == "AXMenu" })
+        case .folderItem:
+            return role == "AXMenuItem" && folderName != nil && title == folderName && children.isEmpty
+        default: return matches(action)
+        }
     }
 
     private func matches(_ action: ExportPress) -> Bool {
@@ -240,7 +291,7 @@ public struct ExportNode<Element> {
         }
         if subrole == "AXCloseButton" { return action == .close && labels.isEmpty }
         switch action {
-        case .close: return false
+        case .close, .folderPopup, .folderItem: return false
         case .pane: return labels.isEmpty
         case .settings: return labels == [action.rawValue] && children.isEmpty
         case .save: return labels == [action.rawValue] && identifier == "OKButton"
@@ -313,7 +364,7 @@ public struct ExportNode<Element> {
 /// Bound the walk, skip transcripts and directory listings, and never treat
 /// a partial read as evidence that a control or sheet is absent.
 public func readExportView<Element>(
-    _ root: Element,
+    _ root: Element, folderName: String? = nil,
     read: (Element, [String]) -> [String: AnyObject]?,
     frameOf: ([String: AnyObject]) -> CGRect?
 ) throws -> ExportNode<Element> {
@@ -339,7 +390,13 @@ public func readExportView<Element>(
         }
         // A missing enabled state on the target is not proof of a
         // disabled item and must never authorize a dismissal.
-        if role == "AXMenuItem", ["AXTitle", "AXDescription", "AXValue"].contains(where: {
+        if role == "AXPopUpButton", attrs["AXIdentifier"] as? String == "where popup",
+            let enabled = attrs["AXEnabled"], CFGetTypeID(enabled) != CFBooleanGetTypeID()
+        {
+            throw ExportReadError.incomplete
+        }
+        let folderItem = folderName != nil && attrs["AXTitle"] as? String == folderName
+        if role == "AXMenuItem", folderItem || ["AXTitle", "AXDescription", "AXValue"].contains(where: {
             attrs[$0] as? String == ExportPress.settings.rawValue
         }) {
             guard let enabled = attrs["AXEnabled"], CFGetTypeID(enabled) == CFBooleanGetTypeID()
@@ -358,7 +415,7 @@ public func readExportView<Element>(
 
 /// An incomplete observation may be retried only inside a bounded wait.
 /// A mismatch is final even if a later observation might look different.
-public enum ExportReadError: Error { case incomplete, mismatch }
+public enum ExportReadError: Error { case incomplete, mismatch, timeout }
 
 public enum ExportObservation<Value> {
     case ready(Value), notReady, refuse
@@ -393,6 +450,98 @@ public func confirmExportTarget<Value: Equatable>(
     _ expected: Value, read: () throws -> Value
 ) -> Bool {
     (try? read()) == expected
+}
+
+extension ExportNode where Element: Equatable {
+    /// The popup exposes titles, never paths. Count direct matches before
+    /// checking eligibility, including disabled items and submenu parents.
+    public func folderChoice(named name: String) throws -> ExportFolderChoice<Element> {
+        guard role == "AXMenu" else { throw ExportReadError.mismatch }
+        let matches = children.filter { $0.role == "AXMenuItem" && $0.title == name }
+        guard matches.count <= 1 else { return .dismiss(.repeated) }
+        guard let item = matches.first, item.allows(.folderItem, folderName: name)
+        else { return .dismiss(.unavailable) }
+        return .choose(item.element)
+    }
+}
+
+/// One save-panel visit. Only a complete observation of a list still
+/// opening or closing can repeat. No input takes place inside a wait.
+public func selectExportFolder<Element: Equatable>(
+    request: TextExportRequest, initial: ExportNode<Element>,
+    read: @escaping () throws -> ExportNode<Element>,
+    prepareSave: (String) -> Bool, perform: (ExportFolderAction<Element>) -> Bool,
+    until poll: (() -> Bool) -> Bool
+) throws -> ExportPanelOutcome {
+    let original = try initial.panelState(request)
+    func snapshot() throws -> ExportPanelState<Element> {
+        let view = try read()
+        let state = try view.panelState(request)
+        guard view.element == initial.element, state.sheet == original.sheet, state.field == original.field,
+            state.stem == original.stem, state.popup.element == original.popup.element
+        else { throw ExportReadError.mismatch }
+        return state
+    }
+    func waitForList(closing menu: Element? = nil) throws -> ExportPanelState<Element> {
+        var result: ExportPanelState<Element>?
+        let finished = poll {
+            guard let state = try? snapshot() else { return true }
+            if let menu {
+                if let visible = state.menu { return visible.element != menu }
+            } else {
+                guard state.folder == original.folder else { return true }
+                if state.menu == nil { return false }
+            }
+            result = state
+            return true
+        }
+        guard finished else { throw ExportReadError.timeout }
+        guard let result else { throw ExportReadError.mismatch }
+        return result
+    }
+    func confirm(_ expected: ExportPanelState<Element>) throws -> ExportPanelState<Element> {
+        let fresh = try snapshot()
+        guard fresh.agreesWithClosedPanel(expected) else { throw ExportReadError.mismatch }
+        return fresh
+    }
+
+    var panel = original
+    var problem = ExportFolderProblem.unavailable
+    if case .cancel = try original.closedTarget() {
+        let fresh = try confirm(original)
+        guard fresh.popup.allows(.folderPopup, folderName: request.folderName),
+            perform(.open(fresh.popup.element))
+        else { throw ExportReadError.mismatch }
+        let shown = try waitForList()
+        guard let menu = shown.menu else { throw ExportReadError.mismatch }
+        let choice = try menu.folderChoice(named: request.folderName)
+        let checked = try snapshot()
+        guard checked.folder == original.folder, let current = checked.menu, current.element == menu.element,
+            try current.folderChoice(named: request.folderName) == choice
+        else { throw ExportReadError.mismatch }
+        switch choice {
+        case .choose(let item):
+            guard perform(.choose(item)) else { throw ExportReadError.mismatch }
+        case .dismiss(let reason):
+            problem = reason
+            guard perform(.dismiss(menu.element, reason)) else { throw ExportReadError.mismatch }
+        }
+        panel = try waitForList(closing: menu.element)
+        if case .dismiss = choice, !panel.agreesWithClosedPanel(original) {
+            throw ExportReadError.mismatch
+        }
+    }
+    switch try panel.closedTarget() {
+    case .cancel(let cancel):
+        _ = try confirm(panel)
+        guard perform(.cancel(cancel)) else { throw ExportReadError.mismatch }
+        return .cancelled(problem)
+    case .save(let save, let filename):
+        guard prepareSave(filename) else { throw ExportReadError.mismatch }
+        _ = try confirm(panel)
+        guard perform(.save(save)) else { throw ExportReadError.mismatch }
+        return .saved(filename)
+    }
 }
 
 public enum ExportMenuTarget<Element: Equatable>: Equatable {
@@ -524,13 +673,16 @@ extension ExportNode {
         guard panes.count == 2, let window = frame,
             let first = panes[0].frame, let second = panes[1].frame
         else { throw ExportReadError.incomplete }
-        guard window.contains(first), window.contains(second),
-            first.maxX <= window.midX, second.maxX <= window.midX,
-            !first.isEmpty, !second.isEmpty, !first.intersects(second),
-            first.minX < second.maxX, second.minX < first.maxX
+        let bounds = window.insetBy(dx: -4, dy: -4)
+        let (upper, lower) = first.minY < second.minY ? (first, second) : (second, first)
+        guard !window.isEmpty, !upper.isEmpty, !lower.isEmpty,
+            bounds.contains(upper), bounds.contains(lower),
+            upper.maxX <= window.midX, lower.maxX <= window.midX,
+            upper.minX < lower.maxX, lower.minX < upper.maxX,
+            upper.maxY - lower.minY <= 4,
+            upper.midY < lower.minY, lower.midY > upper.maxY
         else { throw ExportReadError.mismatch }
-        let lower = panes[first.minY > second.minY ? 0 : 1]
-        return try lower.readyTarget(.pane)
+        return try panes[first.minY < second.minY ? 1 : 0].readyTarget(.pane)
     }
 
     public func observeDocument() throws -> Element {
@@ -548,6 +700,10 @@ extension ExportNode {
     }
 
     public func observePanel(_ request: TextExportRequest) throws -> ExportPanel<Element> {
+        try panelState(request).closedTarget()
+    }
+
+    fileprivate func panelState(_ request: TextExportRequest) throws -> ExportPanelState<Element> {
         try checkSettings()
         guard let sheet = sheets.first, let identifier = sheet.identifier else { throw ExportReadError.incomplete }
         guard identifier == "save-panel" else { throw ExportReadError.mismatch }
@@ -559,16 +715,26 @@ extension ExportNode {
         let saves = sheet.candidates(.save)
         let cancels = sheet.candidates(.cancel)
         guard saves.count <= 1, cancels.count <= 1 else { throw ExportReadError.mismatch }
-        guard let stem = fields.first?.value, !stem.isEmpty else { throw ExportReadError.incomplete }
+        guard let field = fields.first, let stem = field.value, !stem.isEmpty else { throw ExportReadError.incomplete }
         guard let filename = request.filename(stem) else { throw ExportReadError.mismatch }
         guard let popup = folders.first, let folder = popup.value ?? popup.title, !folder.isEmpty
         else { throw ExportReadError.incomplete }
-        if folder != (request.folder as NSString).lastPathComponent {
+        let menus = all.filter { $0.role == "AXMenu" }
+        let direct = popup.children.filter { $0.role == "AXMenu" }
+        guard direct.count <= 1, menus.count == (direct.first?.all.filter { $0.role == "AXMenu" }.count ?? 0)
+        else { throw ExportReadError.mismatch }
+        let target: ExportPanel<Element>?
+        if !menus.isEmpty {
+            target = nil
+        } else if folder != request.folderName {
             guard let cancel = cancels.first else { throw ExportReadError.incomplete }
-            return .cancel(try cancel.readyTarget(.cancel))
+            target = .cancel(try cancel.readyTarget(.cancel))
+        } else {
+            guard let save = saves.first else { throw ExportReadError.incomplete }
+            target = .save(try save.readyTarget(.save), filename: filename)
         }
-        guard let save = saves.first else { throw ExportReadError.incomplete }
-        return .save(try save.readyTarget(.save), filename: filename)
+        return ExportPanelState(sheet: sheet.element, field: field.element, stem: stem,
+            popup: popup, folder: folder, menu: direct.first, save: saves.first, target: target)
     }
 
     public func observeCompletion() throws -> Element {
