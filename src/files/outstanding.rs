@@ -114,7 +114,7 @@ fn clock(sent: Timestamp, zone: &TimeZone) -> String {
 fn add_candidates(
     index: &mut MessageIndex,
     history: &[recover::Record],
-    plan: &Plan,
+    plan: &mut Plan,
     zone: &TimeZone,
 ) {
     let relevant: HashSet<_> = plan
@@ -138,7 +138,17 @@ fn add_candidates(
     for old in history {
         for name in names(old) {
             let name: String = name.nfc().collect();
-            if relevant.contains(name.as_str()) && seen.insert((name.clone(), old.id.clone())) {
+            if !relevant.contains(name.as_str()) {
+                continue;
+            }
+            if old.sent_at_estimated {
+                // The read clock cannot rule out any send clock.
+                plan.uncertain_names.insert(name.clone());
+            } else {
+                plan.sent_minutes
+                    .insert(old.id.clone(), minute(old.sent_at));
+            }
+            if seen.insert((name.clone(), old.id.clone())) {
                 index.add(
                     &name,
                     &old.id,
@@ -157,6 +167,7 @@ fn add_candidates(
         if let Some(name) = &item.name {
             if relevant.contains(name.as_str()) && seen.insert((name.clone(), id.clone())) {
                 let sent = state::parse_rfc3339(&item.sent_at).expect("validated attachment time");
+                plan.sent_minutes.insert(id.clone(), minute(sent));
                 index.add(name, id, &clock(sent, zone), false);
             }
         }
@@ -169,6 +180,8 @@ pub(crate) struct Plan {
     manifest: Vec<u8>,
     links: HashMap<usize, String>,
     active: HashSet<String>,
+    sent_minutes: HashMap<String, i64>,
+    uncertain_names: HashSet<String>,
 }
 
 impl Plan {
@@ -183,6 +196,8 @@ impl Plan {
             manifest: Vec::new(),
             links: HashMap::new(),
             active: HashSet::new(),
+            sent_minutes: HashMap::new(),
+            uncertain_names: HashSet::new(),
         })
     }
 
@@ -201,14 +216,42 @@ impl Plan {
         self.manifest = read(&root.join(MANIFEST))?;
         let entries = read_captures(self.manifest.as_slice(), |entry, line| (entry, line))
             .map_err(|_| READ_ERROR)?;
-        let mut saved = HashMap::<String, HashMap<Option<String>, i64>>::new();
-        for (entry, line) in entries
+        let mut captures: Vec<_> = entries
             .into_iter()
             .filter(|(c, _)| c.room_slug == slug && !c.saved_path.is_empty())
-        {
-            let Some(captured) = state::parse_rfc3339(&entry.captured_at).map(minute) else {
-                continue;
-            };
+            .filter_map(|(entry, line)| {
+                let captured = minute(state::parse_rfc3339(&entry.captured_at)?);
+                Some((captured, entry, line))
+            })
+            .collect();
+        captures.sort_unstable_by_key(|c| c.0);
+
+        // Replay dated candidates once, in capture order. A later message
+        // cannot compete for an earlier save. The live Save index itself
+        // is unchanged because its rows have no capture date.
+        let mut eligible = MessageIndex::default();
+        let mut dated = Vec::new();
+        for (name, clocks) in &index.0 {
+            for (time, rows) in clocks {
+                for (id, filed) in rows {
+                    if let Some(&sent) = self.sent_minutes.get(id) {
+                        dated.push((sent, name, id, time, *filed));
+                    } else if kakao::parse_time_raw(time).is_some() {
+                        // An undated live row can only block a late link.
+                        eligible.add(name, id, time, false);
+                    } else {
+                        self.uncertain_names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        dated.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+        let mut saved = HashMap::<String, HashMap<Option<String>, i64>>::new();
+        for (captured, entry, line) in captures {
+            while dated.last().is_some_and(|row| row.0 <= captured) {
+                let (_, name, id, time, filed) = dated.pop().unwrap();
+                eligible.add(name, id, time, filed);
+            }
             if let Some(id) = &entry.message_id {
                 if let Some(item) = self.items.get_mut(id).filter(|_| self.active.contains(id)) {
                     item.status = Status::Linked;
@@ -216,7 +259,10 @@ impl Plan {
                 continue;
             }
             let name: String = entry.name.nfc().collect();
-            if let Some(id) = index.link(&name, entry.time_raw.as_deref()) {
+            if let Some(id) = eligible
+                .link(&name, entry.time_raw.as_deref())
+                .filter(|_| !self.uncertain_names.contains(&name))
+            {
                 if let Some(item) = self.items.get_mut(&id).filter(|item| {
                     self.active.contains(&id)
                         && item.name.as_ref() == Some(&name)
@@ -433,7 +479,7 @@ pub(crate) fn plan(
         });
     }
     let mut index = MessageIndex::default();
-    add_candidates(&mut index, history, &plan, zone);
+    add_candidates(&mut index, history, &mut plan, zone);
     plan.check_captures(root, slug, &index, counts, false)?;
     for id in &plan.active {
         let item = &plan.items[id];
@@ -471,7 +517,7 @@ pub(crate) fn prepare(
         // Even after settlement a visible file can have an unavailable
         // namesake. Carry that veto into Save without scheduling a retry.
         if !index.0.is_empty() && !plan.items.is_empty() {
-            add_candidates(index, &[], &plan, zone);
+            add_candidates(index, &[], &mut plan, zone);
         }
         return Ok((!plan.active.is_empty()).then_some(plan));
     }
@@ -480,7 +526,7 @@ pub(crate) fn prepare(
     Times::read(&room)
         .map_err(|_| READ_ERROR)?
         .supplement(&mut history);
-    add_candidates(index, &history, &plan, zone);
+    add_candidates(index, &history, &mut plan, zone);
     Ok(Some(plan))
 }
 
@@ -550,6 +596,51 @@ mod tests {
         );
         assert!(load(&room).unwrap().1["new"].status == Status::Unavailable);
         assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    }
+
+    #[test]
+    fn an_undated_live_row_can_block_but_cannot_receive_a_historical_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let room = root.join("messages/room-z");
+        fs::create_dir_all(&room).unwrap();
+        let entry = crate::files::tests::manifest_sample();
+        let item = serde_json::json!({"message_id":"live", "sent_at":"2026-09-01T12:00:00+09:00",
+            "name":entry.name,"count":1,"status":"pending"});
+        fs::write(room.join(LIST), format!("{item}\n")).unwrap();
+        crate::files::append_manifest(root, &entry).unwrap();
+        let before = fs::read(root.join(MANIFEST)).unwrap();
+        let mut index = MessageIndex::default();
+        index.add(&entry.name, "live", "12:00", true);
+        let plan = prepare(root, "room-z", &state::kst(), &mut index, false)
+            .unwrap()
+            .unwrap();
+        let note = plan.finish(root, "room-z", &index, &[]).unwrap();
+        assert!(note.contains("linked=0 unlinked=1"));
+        assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+        // Save continues to use the live list, even after reconciliation.
+        assert_eq!(
+            index.link(&entry.name, Some("12:00")).as_deref(),
+            Some("live")
+        );
+    }
+
+    #[test]
+    fn linked_requests_still_compete_with_live_saves_on_another_day() {
+        let temp = tempfile::tempdir().unwrap();
+        let room = temp.path().join("messages/room-z");
+        fs::create_dir_all(&room).unwrap();
+        let item = serde_json::json!({"message_id":"prior", "sent_at":"2026-09-01T12:00:00Z",
+            "name":"recurring-z.pdf","count":1,"status":"linked"});
+        fs::write(room.join(LIST), format!("{item}\n")).unwrap();
+        let mut live = MessageIndex::default();
+        live.add("recurring-z.pdf", "today", "12:00", true);
+        assert!(
+            prepare(temp.path(), "room-z", &TimeZone::UTC, &mut live, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(live.link("recurring-z.pdf", Some("12:00")), None);
     }
 
     #[test]

@@ -372,7 +372,9 @@ Each saved file adds a line to `media/captured.jsonl` (`kakao-file/v1`) with `ch
 
 A later link appends a line with the original `saved_path`, `captured_at` and all other field values. Only `message_id` changes. Earlier bytes stay intact. For each such pair, **the last valid `kakao-file/v1` line wins**. Count it once at its original position. A new capture time at the same path means a separate file. Legacy entries with an empty room slug remain separate.
 
-A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. A later link also requires the message's send minute to be at or before the file's capture minute, including the date and UTC offset. This check applies even when the row has no readable clock. Other possible messages prevent a link. An unfiled request still counts as a candidate when it is `unavailable`. Only `expired` excludes it.
+A link requires one stored file message in that room with the same NFC filename and, when readable, the same hour and minute. During a live `Save`, the file row has no calendar date. Requests already marked `linked` still count as candidates, as do `unlinked` and `unavailable` requests. A recurring filename at the same clock time can therefore remain unlinked across days. Only confirmed expiry removes an unfiled request from consideration.
+
+When linking a saved file later, the relay first excludes messages sent after the minute of capture. It compares dates and UTC offsets even if the row lacks a readable clock. A message with an estimated send time can still block a link to a file of the same name, since its read time may differ from its send time.
 
 File rows use the [message sender rules](docs/native-reader.md#sender-side). Unknown senders are recorded as `null`. An expiry must occupy a whole label. When a sender is corrected, a previously captured file with an expiry keeps its stable key. A file without an expiry relies on the older sender-based key and may be saved once more.
 

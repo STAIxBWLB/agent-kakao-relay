@@ -1363,13 +1363,17 @@ mod attachments {
     }
 
     fn native_file(rig: &Rig, name: &str, at: &str, occurrence: u32) -> String {
+        native_file_on(rig, name, "2026-09-11", at, occurrence)
+    }
+
+    fn native_file_on(rig: &Rig, name: &str, day: &str, at: &str, occurrence: u32) -> String {
         let raw = RawMessage {
             author: OTHER.into(),
             body: name.into(),
             has_attachment: true,
             attachment_count: 1,
             attachment_names: vec![name.into()],
-            date: Some("2026-09-11".into()),
+            date: Some(day.into()),
             time_raw: at.into(),
             ..Default::default()
         };
@@ -1556,6 +1560,63 @@ mod attachments {
             }
             assert_eq!(rig.preview(&rows).attachments.links, 0);
         }
+    }
+
+    #[test]
+    fn only_messages_already_sent_can_compete_for_a_late_link() {
+        for clock in [Some("00:01"), None] {
+            let rig = room();
+            let name = "recurring-z.pdf";
+            let early = native_file_on(&rig, name, "2026-09-01", "12:01 AM", 1);
+            let late = native_file(&rig, name, "12:01 AM", 1);
+            let rows = [file(name, 1 - 10 * 1440), file(name, 1)];
+            let manifest = saved(&rig, name, "00:01");
+            let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            capture["time_raw"] = clock.into();
+            capture["captured_at"] = "2026-09-01T00:01:00+09:00".into();
+            let before = format!("  {capture}  \n");
+            fs::write(&manifest, &before).unwrap();
+            let dry = rig.preview(&rows);
+            let counts = &dry.attachments;
+            assert_eq!((counts.links, counts.unlinked, counts.files), (1, 0, 1));
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+            rig.apply(&rows, &dry.plan_id).unwrap();
+            let after = fs::read_to_string(&manifest).unwrap();
+            let link: Value = serde_json::from_str(after.strip_prefix(&before).unwrap()).unwrap();
+            capture["message_id"] = early.into();
+            assert_eq!(link, capture);
+            assert!(entries(&rig)
+                .iter()
+                .any(|item| item["message_id"] == late && item["status"] == "pending"));
+            assert_eq!(rig.preview(&rows).attachments.links, 0);
+        }
+    }
+
+    #[test]
+    fn an_estimated_namesake_with_a_different_read_clock_blocks_a_late_link() {
+        let rig = room();
+        let name = "estimated-z.pdf";
+        native_file(&rig, name, "12:01 AM", 1);
+        // Another sender keeps the estimate out of the export row match.
+        // The saved file has no reliable sender or send date.
+        let path = rig.seed_in(ROOM, SLUG, "estimate", true, 1);
+        let mut envelope: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope["message"]["attachments"] = json!([{"type":"file","name":name}]);
+        envelope["message"]["sender"] = "other-z".into();
+        envelope["message"]["text"] = name.into();
+        fs::write(path, envelope.to_string()).unwrap();
+        let rows = [file(name, 1)];
+        let manifest = saved(&rig, name, "00:01");
+        let mut capture: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        capture["sender"] = Value::Null;
+        let before = format!("{capture}\n");
+        fs::write(&manifest, &before).unwrap();
+        let dry = rig.preview(&rows);
+        let counts = &dry.attachments;
+        assert_eq!((counts.links, counts.unlinked, counts.files), (0, 1, 1));
+        rig.apply(&rows, &dry.plan_id).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+        assert_eq!(entries(&rig)[0]["status"], "pending");
     }
 
     #[test]
