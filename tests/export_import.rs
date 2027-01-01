@@ -1058,3 +1058,258 @@ fn large_preview_preserves_all_occurrences_of_the_same_frequent_text() {
     assert_eq!(preview.per_month.values().sum::<usize>(), preview.missing);
     assert_eq!(rig.snapshot().len(), 1);
 }
+
+mod parser {
+    use super::*;
+    use agent_kakao_relay::export_parser::read;
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+    use std::os::unix::fs::symlink;
+
+    const ENGLISH: &[u8] = include_bytes!("fixtures/export/english.csv");
+    const DELETED: &str = ",\"\",\"The message has been deleted.\"\n";
+
+    fn header() -> &'static str {
+        std::str::from_utf8(ENGLISH)
+            .unwrap()
+            .split_inclusive('\n')
+            .next()
+            .unwrap()
+    }
+
+    fn parse(bytes: impl AsRef<[u8]>) -> Result<Vec<ExportRecord>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("private-test-z.csv");
+        fs::write(&file, bytes.as_ref()).unwrap();
+        let parsed =
+            read(&file, &TimeZone::get("Asia/Seoul").unwrap(), false).map(|export| export.records);
+        assert_eq!(fs::read(&file).unwrap(), bytes.as_ref());
+        parsed
+    }
+
+    fn refused(bytes: impl AsRef<[u8]>, line: usize) {
+        let Err(error) = parse(bytes) else {
+            panic!("accepted invalid input at line {line}")
+        };
+        assert!(error.contains(&format!("line {line}")), "{error}");
+        for private in ["private-test-z", "secret-z", "body-z", "2026-09-31"] {
+            assert!(!error.contains(private));
+        }
+    }
+
+    #[test]
+    fn english_export_preserves_seconds_order_and_empty_fields() {
+        let rows = parse(ENGLISH).unwrap();
+        assert_eq!(rows.len(), 15);
+        assert!(rows
+            .iter()
+            .all(|row| matches!(row.precision, Precision::Second)));
+        assert_eq!(
+            rows[0].sent_at,
+            Some("2026-09-10T15:00:07Z".parse().unwrap())
+        );
+        assert_eq!(rows[0].sender.as_deref(), Some(OTHER));
+        assert_eq!(rows[0].text, "Back at the start");
+        assert_eq!(rows[1].sender.as_deref(), Some("sender, \"q\""));
+        assert_eq!(
+            rows[1].text,
+            "Left column\nright column, with a \"quote\" and a\ttab"
+        );
+        assert_eq!(rows[2].sent_at, rows[3].sent_at);
+        assert!(rows[2..4]
+            .iter()
+            .all(|row| matches!(row.kind, Kind::PhotoPlaceholder)));
+        assert!(matches!(rows[4].kind, Kind::GroupedPhotos(3)));
+        assert_eq!(
+            rows.iter()
+                .map(ExportRecord::photo_count)
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(matches!(rows[5].kind, Kind::Unknown));
+        assert!(matches!(rows[6].kind, Kind::Unknown));
+        assert!(matches!(rows[7].kind, Kind::FilePlaceholder));
+        assert_eq!(rows[7].text, "File: test-grid-z.pdf");
+        assert!(matches!(rows[8].kind, Kind::Notice));
+        assert!(rows[8].sender.is_none() && rows[8].sent_at.is_none());
+        assert!(matches!(rows[9].kind, Kind::Text));
+        assert!(rows[9].sender.is_none() && rows[9].sent_at.is_some());
+        assert!(rows[10..]
+            .iter()
+            .all(|row| matches!(row.kind, Kind::Notice)));
+        assert!(rows[12].sender.is_none());
+
+        let groups = parse(include_bytes!("fixtures/export/grouped-photos.csv")).unwrap();
+        assert!(matches!(groups[0].kind, Kind::GroupedPhotos(2)));
+        assert!(matches!(groups[1].kind, Kind::GroupedPhotos(30)));
+        assert!(matches!(groups[2].kind, Kind::Text));
+        assert_eq!(groups[1].photo_count(), 30);
+    }
+
+    fn quoted(user: &str, text: &str) -> String {
+        format!(
+            "{}{DELETED}2026-09-11 00:00:00,\"{}\",\"{}\"\n",
+            header(),
+            user.replace('"', "\"\""),
+            text.replace('"', "\"\"")
+        )
+    }
+
+    #[test]
+    fn quoted_controls_and_line_endings_are_data() {
+        let text = "  lead\rreturn\nline\r\npair\t\"quoted\", tail  ";
+        let rows = parse(quoted("a,\"b\"", text)).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].sender.as_deref(), Some("a,\"b\""));
+        assert_eq!(rows[1].text, text);
+    }
+
+    #[test]
+    fn user_limit_is_bytes_and_message_limit_is_decoded_code_points() {
+        let user = "é".repeat(512);
+        let short = "한".repeat(3997) + "🧩";
+        let cut = short.clone() + "\"";
+        let rows = parse(quoted(&user, &short)).unwrap();
+        assert!(!rows[1].may_be_cut);
+        let rows = parse(quoted(&user, &cut)).unwrap();
+        assert_eq!(rows[1].text, cut);
+        assert!(rows[1].may_be_cut);
+        refused(quoted(&user, &(cut + "x")), 3);
+        refused(quoted(&(user + "x"), "body-z"), 3);
+        refused(quoted("secret-z", &"x".repeat(32 * 1024 + 1)), 3);
+    }
+
+    #[test]
+    fn malformed_or_unordered_input_reports_only_the_physical_line() {
+        let valid = quoted("secret-z", "body-z\nsecond line");
+        refused(
+            valid.replacen("Date,User,Message", "Date,secret-z,Message", 1),
+            1,
+        );
+        refused(&valid[valid.find("Date,").unwrap()..], 1);
+        refused(
+            format!("{valid},\"secret-z\",\"The message has been deleted.\"\n"),
+            5,
+        );
+        refused(format!("{valid},\"\",\"body-z\"\n"), 5);
+        refused(quoted("secret-z\nwrapped", "body-z"), 3);
+        refused(quoted("secret-z", "é"), 3);
+        let mut bad = valid.as_bytes().to_vec();
+        bad.extend_from_slice(b"2026-09-11 00:00:01,\"secret-z\",\"body-z");
+        bad.push(255);
+        bad.extend_from_slice(b"\"\n");
+        refused(bad, 5);
+        for date in [
+            "2026-09-31 12:00:00",
+            "2026-09-11 24:00:00",
+            "2026-09-11 00:00:60",
+            "2026-09-11 0:01:00",
+            "2026-09-11T00:01:00",
+            "2026-09-11 00:01:00Z",
+            "2026-09-10 23:59:59",
+            "\"2026-09-11 00:01:00\"",
+        ] {
+            refused(format!("{valid}{date},\"secret-z\",\"body-z\"\n"), 5);
+        }
+        for fields in [
+            "secret-z,\"body-z\"\n",
+            "\"secret-z\",body-z\n",
+            "\"secret-z\"\n",
+            "\"secret-z\",\"body-z\",\"fourth\"\n",
+            "\"secret-z\",\"body-z\"tail\n",
+            "\"secret-z\",\"body-z",
+            "\"secret-z\",\"body-z\"",
+            "\"secret-z\",\"body-z\"\r\n",
+        ] {
+            refused(format!("{valid}2026-09-11 00:00:01,{fields}"), 5);
+        }
+    }
+
+    #[test]
+    fn local_date_must_resolve_to_one_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("zone.csv");
+        let zone = TimeZone::get("America/New_York").unwrap();
+        for wall in ["2026-03-08 02:30:00", "2026-11-01 01:30:00"] {
+            fs::write(
+                &file,
+                format!("{}{DELETED}{wall},\"secret-z\",\"body-z\"\n", header()),
+            )
+            .unwrap();
+            let Err(error) = read(&file, &zone, false) else {
+                panic!("guessed a local time")
+            };
+            assert!(error.contains("line 3") && !error.contains("secret-z"));
+        }
+    }
+
+    #[test]
+    fn refuses_links_at_any_depth_directories_and_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("sample.csv");
+        fs::write(&file, ENGLISH).unwrap();
+        symlink(&file, root.join("linked.csv")).unwrap();
+        symlink(&root, root.join("alias")).unwrap();
+        for path in [
+            root.join("linked.csv"),
+            root.join("alias/sample.csv"),
+            root.clone(),
+        ] {
+            assert!(read(&path, &TimeZone::UTC, false).is_err());
+        }
+        let fifo = root.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // A blocking open on a FIFO with no writer would hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(read(&fifo, &TimeZone::UTC, false).is_err())
+                .unwrap()
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn file_and_record_limits_are_inclusive() {
+        const BYTES: usize = 64 * 1024 * 1024;
+        const COUNT: usize = 200_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("size.csv");
+        // Both maxima in a single valid file. Distribute the remaining
+        // bytes between two legal row sizes, without a second 64 MiB buffer.
+        let prefix = format!("{}{DELETED}", header());
+        let bytes = BYTES - prefix.len();
+        let count = COUNT - 1;
+        let mut file = BufWriter::new(fs::File::create(&path).unwrap());
+        file.write_all(prefix.as_bytes()).unwrap();
+        let extra = bytes % count;
+        for (size, repeat) in [(bytes / count, count - extra), (bytes / count + 1, extra)] {
+            let mut row = "2026-09-11 00:00:07,\"sender-z\",\"".to_string();
+            row.push_str(&"x".repeat(size - row.len() - 2));
+            row.push_str("\"\n");
+            for _ in 0..repeat {
+                file.write_all(row.as_bytes()).unwrap();
+            }
+        }
+        file.flush().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), BYTES as u64);
+        assert_eq!(
+            read(&path, &TimeZone::UTC, false).unwrap().records.len(),
+            COUNT
+        );
+        file.seek(SeekFrom::End(-2)).unwrap();
+        file.write_all(b"x\"\n").unwrap();
+        file.flush().unwrap();
+        assert!(read(&path, &TimeZone::UTC, false).is_err());
+        drop(file);
+        fs::write(&path, format!("{}{}", header(), DELETED.repeat(COUNT + 1))).unwrap();
+        assert!(read(&path, &TimeZone::UTC, false).is_err());
+    }
+}

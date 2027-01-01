@@ -1,7 +1,7 @@
 //! agent-kakao-relay: single-binary daemon with an embedded local web UI.
 //!
 //! Subcommands: (none) = run daemon, `install`, `pause`, `resume`, `status`,
-//! `doctor`, `rooms`, `repair-messages`, `repair-senders`, `repair-engines`.
+//! `doctor`, `rooms`, `import-export`, `repair-messages`, `repair-senders`, `repair-engines`.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,15 @@ mod rooms_cli;
 fn main() -> ExitCode {
     // Set once, before threads, workers or child processes create any data.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-    let args = match output::arguments(std::env::args().skip(1)) {
+    // A non-UTF-8 argument must not end up in a panic diagnostic.
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return output::usage(None, "Expected UTF-8 arguments");
+    };
+    let args = match output::arguments(args.into_iter()) {
         Ok(args) => args,
         Err(err) => return output::usage(None, &err),
     };
@@ -93,6 +101,7 @@ fn main() -> ExitCode {
             [extra, ..] => output::usage(Some(command), &format!("unexpected argument: {extra}")),
         },
         "rooms" => rooms_cli::run(rest),
+        "import-export" => import_export(rest),
         _ => repair(command, rest),
     }
 }
@@ -613,6 +622,89 @@ fn print_status(json: bool) -> ExitCode {
     };
     output::diagnostic("read heartbeat", &cause, Some(&views::heartbeat_step()));
     ExitCode::FAILURE
+}
+
+fn import_export(args: &[String]) -> ExitCode {
+    use agent_kakao_relay::{export_parser, import_export};
+    const COMMAND: &str = "import-export";
+    let usage = |reason| output::usage(Some(COMMAND), reason);
+    let (mut room, mut file, mut since, mut plan) = (None, None, None, None);
+    let mut apply = false;
+    let mut english = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--room" => &mut room,
+            "--file" => &mut file,
+            "--since" => &mut since,
+            "--plan" => &mut plan,
+            "--english" if !english => {
+                english = true;
+                continue;
+            }
+            "--apply" if !apply => {
+                apply = true;
+                continue;
+            }
+            _ => return usage("Unexpected or repeated import option"),
+        };
+        let Some(value) = args.next().filter(|value| !value.is_empty()) else {
+            return usage("Missing import option value");
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return usage("Use each import option only once");
+        }
+    }
+    let (Some(slug), Some(file)) = (room, file) else {
+        return usage("Supply both --room and --file");
+    };
+    if apply != plan.is_some() {
+        return usage("Use --apply and --plan together after reviewing the dry run");
+    }
+    let since = match since {
+        None => None,
+        Some(raw) => {
+            let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", raw) else {
+                return usage("Expected --since YYYY-MM-DD");
+            };
+            if date.year() < 1 || date.to_string() != raw {
+                return usage("Expected --since YYYY-MM-DD");
+            }
+            Some(date)
+        }
+    };
+    // Neither a config diagnostic nor an argument error may quote names.
+    let Ok(config) = Config::load(&config_path()) else {
+        output::diagnostic(
+            COMMAND,
+            "Cannot load the private configuration",
+            Some("Check config.yaml and its permissions"),
+        );
+        return ExitCode::FAILURE;
+    };
+    let state = state::default_state_dir();
+    let result =
+        export_parser::read(Path::new(file), &config.time_zone(), english).and_then(|export| {
+            let counts = match plan {
+                Some(id) => import_export::apply(&config, &state, slug, &export.records, since, id),
+                None => import_export::plan(&config, &state, slug, &export.records, since),
+            }?;
+            Ok((counts, export.english))
+        });
+    match result {
+        Ok((counts, evidence)) => {
+            output::view(|report| views::import_export(report, &counts, evidence, apply));
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            output::diagnostic(
+                COMMAND,
+                &reason,
+                Some("Check the export and run a new preview"),
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `repair-messages`, `repair-senders` and `repair-engines`. Dry-run by

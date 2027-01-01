@@ -9,7 +9,7 @@ kakao:
   # kmsg.self_chat is migrated here on load.
   self_chat: "Notes to Self"
   # Private display name for offline imports only. No default. Setting it
-  # does not start an import. The command is not available yet.
+  # does not start an import. Run akakao import-export to preview a CSV.
   # own_name: "Example Author"
 
 # The Mac time zone is the default. To pin the schedule and message dates

@@ -63,8 +63,11 @@ const COLOR_USAGE: &str = "expected --color=auto|always|never";
 
 /// A title following `rooms add --` and each option value are literal.
 /// `--kind` or `--priority` in the title position still names a room.
-fn takes_room_value(prefix: &[String], arg: &str) -> bool {
+fn takes_literal_value(prefix: &[String], arg: &str) -> bool {
     match prefix {
+        [cmd, ..] if cmd == "import-export" => {
+            matches!(arg, "--room" | "--file" | "--since" | "--plan")
+        }
         [cmd, action, rest @ ..] if cmd == "rooms" && action == "add" => {
             if rest.is_empty() {
                 arg == "--"
@@ -85,7 +88,7 @@ pub fn wants_help(args: &[String]) -> bool {
             "--root" | "--quarantine" | "--plan" => {
                 iter.next();
             }
-            _ if takes_room_value(&args[..i], arg) => {
+            _ if takes_literal_value(&args[..i], arg) => {
                 iter.next();
             }
             _ => {}
@@ -104,7 +107,7 @@ pub fn arguments(args: impl Iterator<Item = String>) -> Result<Vec<String>, Stri
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            _ if takes_room_value(&remaining, &arg) => {
+            _ if takes_literal_value(&remaining, &arg) => {
                 remaining.push(arg);
                 if let Some(value) = args.next() {
                     remaining.push(value);

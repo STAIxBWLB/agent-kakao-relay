@@ -795,3 +795,190 @@ fn repair_views() {
         end(report, "repair-messages", "/Users/me/bus/messages", false);
     });
 }
+
+mod export_command {
+    use super::*;
+    use std::{fs, process::Command};
+
+    const SLUG: &str = "private-room-z";
+    const FILE: &str = "private-input-z.csv";
+    const CSV: &str = "﻿Date,User,Message\n,\"\",\"The message has been deleted.\"\n2026-09-11 00:00:07,\"self-z\",\"private-message-z\"\n";
+
+    fn run(home: &Path, args: &[&str], code: i32) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-kakao-relay"))
+            .env_clear()
+            .env("HOME", home)
+            .env("AGENT_KAKAO_RELAY_NO_UI", "1")
+            .current_dir(home)
+            .arg("import-export")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout.clone(), out.stderr.clone()].concat()).unwrap();
+        for private in [
+            SLUG,
+            FILE,
+            "private-message-z",
+            "self-z",
+            "Private Room Z",
+            "invalid-z",
+        ] {
+            assert!(!text.contains(private));
+        }
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        assert!(if code == 0 {
+            out.stderr.is_empty()
+        } else {
+            out.stdout.is_empty()
+        });
+        text
+    }
+
+    fn setup() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        fs::create_dir(base.join(".agent-kakao-relay")).unwrap();
+        fs::write(
+            base.join(".agent-kakao-relay/config.yaml"),
+            "sync_root: ~/bus\ntimezone: Asia/Seoul\nkakao:\n  own_name: self-z\n",
+        )
+        .unwrap();
+        fs::create_dir_all(base.join("bus/rooms")).unwrap();
+        fs::write(
+            base.join("bus/rooms/rooms.json"),
+            json!({
+                "updated_at": "2026-09-11", "rooms": [{
+                    "name":"Private Room Z", "slug":SLUG, "managed":true,
+                    "send_allowed":false, "priority":"medium"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let folder = base.join("bus/messages").join(SLUG).join("2026-09-12");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("anchor.json"),
+            json!({"message":{
+                "id":"anchor", "chat":"Private Room Z", "sender":"sender-z", "text":"anchor",
+                "sent_at_estimated":false, "sent_at":"2026-09-12T12:00:00+09:00",
+                "captured_at":"2026-09-12T12:00:00+09:00"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(base.join(FILE), CSV).unwrap();
+        home
+    }
+
+    fn value<'a>(report: &'a str, label: &str) -> &'a str {
+        report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label)?.strip_prefix(':'))
+            .unwrap()
+            .trim()
+    }
+
+    #[test]
+    fn dry_run_then_apply_requires_the_same_whole_export_and_never_echoes_values() {
+        let temp = setup();
+        let home = temp.path();
+        let base = ["--room", SLUG, "--file", FILE];
+        let mut args = base.to_vec();
+        let day = home.join("bus/messages").join(SLUG).join("2026-09-11");
+        assert_eq!(value(&run(home, &args, 0), "Out of range"), "1");
+        args.extend(["--since", "2026-09-11"]);
+        let dry = run(home, &args, 0);
+        assert!(dry.contains("dry run"));
+        assert_eq!(value(&dry, "Export language"), "English (undated deletion)");
+        assert_eq!(value(&dry, "2026-09"), "1");
+        assert_eq!(value(&dry, "Missing messages"), "1");
+        assert_eq!(value(&dry, "Incomplete"), "1");
+        assert!(!home.join(".agent-kakao-relay/state").exists());
+        assert!(!day.exists());
+        assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), CSV);
+
+        let mut write = args.clone();
+        write.extend(["--apply", "--plan", value(&dry, "Plan ID")]);
+        fs::write(home.join(FILE), format!("{CSV}invalid-z\n")).unwrap();
+        assert!(run(home, &write, 1).contains("line 4"));
+        assert!(!home.join(".agent-kakao-relay/state").exists());
+        fs::write(home.join(FILE), CSV.replace("00:00:07", "00:00:08")).unwrap();
+        assert!(run(home, &write, 1).contains("plan has changed"));
+        assert!(!day.exists());
+
+        fs::write(home.join(FILE), CSV).unwrap();
+        let applied = run(home, &write, 0);
+        assert_eq!(value(&applied, "Messages written"), "1");
+        let saved = fs::read_dir(&day).unwrap().next().unwrap().unwrap().path();
+        let envelope: Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+        assert_eq!(envelope["message"]["sender"], "(me)");
+        assert_eq!(envelope["message"]["text"], "private-message-z");
+        assert_eq!(value(&run(home, &args, 0), "Matched"), "1");
+        assert!(run(home, &write, 1).contains("plan has changed"));
+        assert_eq!(fs::read_dir(&day).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), CSV);
+    }
+
+    #[test]
+    fn only_an_unnamed_undated_deletion_can_replace_language_confirmation() {
+        let temp = setup();
+        let home = temp.path();
+        let file = home.join(FILE);
+        let base = ["--file", FILE, "--room", SLUG, "--since", "2026-09-11"];
+        let marker = ",\"\",\"The message has been deleted.\"\n";
+        let short = CSV.replace(marker, "");
+        let text = format!("{short}2026-09-11 00:00:08,\"self-z\",\"Photo\"\n2026-09-11 00:00:09,\"self-z\",\"The message has been deleted.\"\n2026-09-11 00:00:10,\"\",\"Unknown left this chatroom.\"\n");
+        fs::write(&file, &text).unwrap();
+        assert!(run(home, &base, 1).contains("--english"));
+        let mut args = base.to_vec();
+        args.push("--english");
+        let dry = run(home, &args, 0);
+        assert_eq!(value(&dry, "Export language"), "English (--english)");
+        assert_eq!(value(&dry, "Missing messages"), "1");
+        let mut apply = base.to_vec();
+        apply.extend(["--apply", "--plan", value(&dry, "Plan ID")]);
+        assert!(run(home, &apply, 1).contains("--english"));
+        assert!(!home.join(".agent-kakao-relay/state").exists());
+        apply.push("--english");
+        let result = run(home, &apply, 0);
+        assert_eq!(value(&result, "Export language"), "English (--english)");
+        assert_eq!(value(&result, "Messages written"), "1");
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        fs::write(&file, format!("{CSV},\"\",\"invalid-z\"\n")).unwrap();
+        for options in [&base[..], &args, &apply] {
+            assert!(run(home, options, 1).contains("line 4"));
+        }
+    }
+
+    #[test]
+    fn import_flags_are_strict_and_file_values_are_literal() {
+        let temp = setup();
+        let home = temp.path();
+        let base = ["--file", FILE, "--room", SLUG];
+        for extra in [
+            &["--apply"][..],
+            &["--plan", "invalid-z"],
+            &["--room", "invalid-z"],
+            &["--file", "invalid-z"],
+            &["--since", "2026-2-10"],
+            &["--since", "2026-02-30"],
+            &["--since"],
+            &["--apply", "--apply", "--plan", "invalid-z"],
+            &["--english", "--english"],
+            &["invalid-z"],
+        ] {
+            assert!(run(home, &[&base[..], extra].concat(), 2).contains("Usage"));
+        }
+        for opt in ["--file", "--room"] {
+            assert!(run(home, &[opt, "invalid-z"], 2).contains("Usage"));
+        }
+        for name in ["--help", "--ascii", "--color=invalid"] {
+            fs::write(home.join(name), CSV).unwrap();
+            assert!(run(home, &["--room", SLUG, "--file", name], 0).contains("dry run"));
+        }
+        assert!(run(home, &["--help"], 0).contains("--apply --plan"));
+        assert!(!home.join(".agent-kakao-relay/state").exists());
+    }
+}

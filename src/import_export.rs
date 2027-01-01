@@ -27,6 +27,7 @@ pub enum Kind {
     Text,
     FilePlaceholder,
     PhotoPlaceholder,
+    GroupedPhotos(u32),
     Notice,
     Unknown,
 }
@@ -39,6 +40,17 @@ pub struct ExportRecord {
     pub precision: Precision,
     pub kind: Kind,
     pub text: String,
+}
+
+impl ExportRecord {
+    /// A group is one message. Keep its size for attachment matching.
+    pub fn photo_count(&self) -> u32 {
+        match self.kind {
+            Kind::PhotoPlaceholder => 1,
+            Kind::GroupedPhotos(count) => count,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Default, Debug)]

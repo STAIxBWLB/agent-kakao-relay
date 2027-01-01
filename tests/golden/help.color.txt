@@ -17,6 +17,7 @@
   doctor        Check permissions, config and KakaoTalk
 
 <ESC>[1;35m▸ Maintenance<ESC>[0m<ESC>[90m (dry runs unless --apply is given)<ESC>[0m
+  import-export    Fill missing messages and times from an export
   repair-messages  Quarantine duplicate messages
   repair-senders   Quarantine records with a wrong sender
   repair-engines   Quarantine copies left by the old reader

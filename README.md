@@ -312,9 +312,20 @@ If the relay cannot save its duplicate tracking state, the next read checks exis
 
 ### Offline imports and time corrections
 
-The import core currently accepts structured records in tests only. There is no file parser or CLI command yet. It needs a unique room slug and maps the configured `kakao.own_name` to `(me)`. By default it covers the oldest through newest stored minute in the selected folder. An explicit start date in the configured time zone can extend the lower bound. If that folder is empty there is no range.
+Use a CSV saved by the English Mac app. Set `kakao.own_name` in your private configuration to the display name used in that export. The relay maps that name to `(me)`. Check the room slug against `rooms/rooms.json` before you start. The file name does not identify the room.
 
-The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. Existing re-saves are reported and left for `repair-messages`.
+```sh
+akakao import-export --room room-a --file export.csv
+```
+
+Review the counts, then repeat the command with `--apply --plan <id>`, replacing `<id>` with the displayed plan ID. The command leaves the CSV unchanged. It runs offline and prints no room names, file names or message text.
+
+- **Language.** Only a record with no date, no user and exactly `The message has been deleted.` establishes English. If there is no such record, add `--english` to both commands only if the app used English for the export. The report shows how the language was established. Any other undated record stops the import, even with `--english`.
+- **Range.** The default spans the oldest through newest stored minute in the selected folder. Use `--since YYYY-MM-DD` on both commands to include older messages. If the folder is empty there is no range. Dates use the configured time zone, which defaults to the Mac time zone.
+- **Input.** Use a regular file with no symlinks in its path. The limits are 64 MiB, 200,000 records, 32 KiB per physical line, 1,024 bytes per user and 3,999 Unicode code points per message. A message at the last limit may be cut and is never published as complete.
+- **Format.** The parser requires UTF-8 with a BOM, NFC text, the exact `Date,User,Message` header and LF record endings. It preserves quoted line breaks and doubled quotes as message data. Local dates must follow `YYYY-MM-DD HH:MM:SS` in nondecreasing order. Invalid or ambiguous times and malformed records stop the entire import before any writes. The error identifies the line without quoting its contents.
+
+The preview returns a plan ID, counts and a monthly breakdown of missing text messages. If a sender or time is absent, the record is counted as incomplete. Possible cuts, uncertain matches, shortened previews, attachment placeholders and notices are counted as ambiguous. A grouped photo label such as `3 photos` is one record. The CSV contains no attachment data. Existing re-saves are reported and left for `repair-messages`.
 
 The relay checks other folders for stored messages bearing the selected room title. A match in the selected folder takes priority. The relay counts matches found only in other folders separately and writes only in the selected folder. Exact occurrences take priority. Each remaining stored message can account for one conflict with the same text from a different sender or a nearby minute, within two minutes either way. Repeated records, even within one second, keep their occurrence numbers.
 

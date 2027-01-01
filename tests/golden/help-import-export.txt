@@ -1,0 +1,25 @@
+ agent-kakao-relay Help: import-export
+
+▸ Usage
+  agent-kakao-relay import-export --room <slug> --file <path> [--english]
+  [--since YYYY-MM-DD] [--apply --plan <id>]
+
+▸ Description
+  Preview one room using a CSV from the English Mac app. Set kakao.own_name in
+  the private config first. The export stays unchanged. Review the counts before
+  applying the plan.
+
+▸ Flags (9)
+  --room <slug>              Select a registered room by its slug
+  --file <path>              Read a regular UTF-8 CSV with a BOM
+  --english                  Confirm the app used English if the CSV lacks a
+  deletion record
+  --since YYYY-MM-DD         Include older messages from this local date
+  --apply                    Write the reviewed plan
+  --plan <id>                Require the plan ID from the dry run
+  --color=auto|always|never  When to use color
+  --ascii                    Use ASCII markers
+  -h, --help                 Show this help and do nothing else
+
+▸ Example
+  agent-kakao-relay import-export --room room-a --file export.csv

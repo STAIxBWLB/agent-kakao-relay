@@ -245,6 +245,21 @@ const REPAIR_ARGS: &str = "[--apply [--plan <id>]] [--root <dir>] [--quarantine 
 
 const MAINTENANCE: &[Topic] = &[
     Topic {
+        name: "import-export",
+        args: "--room <slug> --file <path> [--english] [--since YYYY-MM-DD] [--apply --plan <id>]",
+        summary: "Fill missing messages and times from an export",
+        description: "Preview one room using a CSV from the English Mac app. Set kakao.own_name in the private config first. The export stays unchanged. Review the counts before applying the plan.",
+        flags: &[
+            ("--room <slug>", "Select a registered room by its slug"),
+            ("--file <path>", "Read a regular UTF-8 CSV with a BOM"),
+            ("--english", "Confirm the app used English if the CSV lacks a deletion record"),
+            ("--since YYYY-MM-DD", "Include older messages from this local date"),
+            ("--apply", "Write the reviewed plan"),
+            ("--plan <id>", "Require the plan ID from the dry run"),
+        ],
+        example: "import-export --room room-a --file export.csv",
+    },
+    Topic {
         name: "repair-messages",
         args: REPAIR_ARGS,
         summary: "Quarantine duplicate messages",
@@ -1008,6 +1023,64 @@ pub fn paused(report: &mut Report, paused: bool, changed: bool) {
         (false, false) => "Not paused. Nothing changed.",
     };
     bullet(report, MarkerName::Ok, text, false);
+}
+
+// ---------------------------------------------------------------------------
+// import-export
+
+pub fn import_export(
+    report: &mut Report,
+    counts: &crate::import_export::Report,
+    evidence: crate::export_parser::EnglishEvidence,
+    apply: bool,
+) {
+    use crate::export_parser::EnglishEvidence;
+    let language = match evidence {
+        EnglishEvidence::UnnamedDeletion => "English (undated deletion)",
+        EnglishEvidence::Confirmed => "English (--english)",
+    };
+    report.header(
+        TOOL,
+        "Import messages",
+        Some(if apply { "applied" } else { "dry run" }),
+    );
+    let rows = [
+        ("Export language", language.into()),
+        ("Missing messages", counts.missing.to_string()),
+        ("Messages written", counts.written.to_string()),
+        ("Time corrections", counts.times.to_string()),
+        ("Matched", counts.matched.to_string()),
+        ("Other folders", counts.other_folder.to_string()),
+        ("Stored only", counts.stored_only.to_string()),
+        ("Existing re-saves", counts.resaves.to_string()),
+        ("Conflicts", counts.conflicts.to_string()),
+        ("Incomplete", counts.incomplete.to_string()),
+        ("Ambiguous", counts.ambiguous.to_string()),
+        ("Out of range", counts.out_of_range.to_string()),
+        ("Plan ID", counts.plan_id.clone()),
+    ];
+    report
+        .section("Summary", None)
+        .kv(&rows, 2, &KvOptions::default());
+    if !counts.per_month.is_empty() {
+        let months: Vec<_> = counts
+            .per_month
+            .iter()
+            .map(|(month, total)| (month.as_str(), total.to_string()))
+            .collect();
+        report
+            .section("Missing messages by month", None)
+            .kv(&months, 2, &KvOptions::default());
+    }
+    if !apply && (counts.missing > 0 || counts.times > 0) {
+        report.note(
+            &format!(
+                "After review, repeat with --apply --plan {}",
+                counts.plan_id
+            ),
+            Some(Role::Accent),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
