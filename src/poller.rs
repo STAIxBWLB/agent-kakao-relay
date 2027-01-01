@@ -2281,12 +2281,14 @@ impl BlockBackoff {
 
 fn idle_probe(config: &Config, config_path: &Path, dir: &Path, driver: &Path) -> bool {
     config.send.enabled
-        && crate::native::check_export_ui(driver, dir).is_ok()
-        && kakao::idle_ready(driver, || {
-            crate::send_queue::has_pending_send(config, dir)
-                && config.check_disk(config_path).is_ok()
-                && !crate::send_queue::dispatch_held(dir)
+        && crate::native::check_export_ui_with(driver, dir, |_| {
+            kakao::idle_ready(driver, || {
+                crate::send_queue::has_pending_send(config, dir)
+                    && config.check_disk(config_path).is_ok()
+                    && !crate::send_queue::dispatch_held(dir)
+            })
         })
+        .is_ok()
 }
 
 /// A blocked manual attempt or yesterday's daily run can otherwise hold
@@ -3963,7 +3965,9 @@ case "$1" in
     fi
     cat "$0.photo"; exit 1 ;;
   export-check)
-    if [ -f "$0.export-check" ]; then cat "$0.export-check"; else echo '{{"clear":true}}'; fi ;;
+    if [ -f "$0.export-check.once" ]; then cat "$0.export-check.once"; rm "$0.export-check.once"
+    elif [ -f "$0.export-check" ]; then cat "$0.export-check"
+    else echo '{{"clear":true}}'; fi ;;
   export-text)
     exec python3 -I "$0.export" "$@" ;;
   expand)
@@ -4495,6 +4499,12 @@ from pathlib import Path
 script, command, title, flag, folder, pin, number = sys.argv
 assert (command, flag, pin, number) == ("export-text", "--folder", "--window", "72")
 mode = Path(script).with_suffix(".mode").read_text()
+if mode in ("outdated", "uncertain"):
+    reason = 'unknown command "export-text"; expected rows or check'
+    if mode == "uncertain":
+        reason = "[TIMEOUT] " + reason
+    print(json.dumps({"error": reason}))
+    sys.exit(1)
 if mode == "array":
     print(json.dumps([False, "[REFUSED] hidden-value-z"]))
     sys.exit(0)
@@ -4663,6 +4673,8 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             "[true]",
             "bad",
             r#"{"clear":true,"error":"unclear"}"#,
+            r#"{"background_empty":true,"clear":true}"#,
+            r#"{"background_empty":false}"#,
         ] {
             std::fs::write(&check, reply).unwrap();
             let start = driver_args(client.driver()).len();
@@ -4781,8 +4793,8 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
         std::fs::create_dir(other.parent().unwrap()).unwrap();
         std::fs::write(&other, "Another").unwrap();
         let (report, closed) = export_pass(dir, &config, &client);
-        assert!(report.rooms[0].error.is_none() && closed.is_empty());
-        assert!(report.collection_blocked);
+        assert!(report.rooms[0].error.is_none() && !closed.is_empty());
+        assert!(!report.collection_blocked);
         assert!(state::LastRead::load(dir)
             .date_of(&report.rooms[0].slug, BUDDY)
             .is_some());
@@ -4797,6 +4809,118 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn text_export_refusal_does_not_starve_later_rooms_but_an_open_or_unreadable_ui_stops_input() {
+        for (mode, reply, diagnostic, proceed) in [
+            ("before", r#"{"clear":true}"#, "[REFUSED]", true),
+            ("before", r#"{"clear":false}"#, "menu is open", false),
+            ("before", "unreadable", "check was incomplete", false),
+            (
+                "before",
+                r#"{"background_empty":true}"#,
+                "check was incomplete",
+                false,
+            ),
+            ("outdated", "unavailable", "Update the driver", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (mut config, client, _) = export_rig(dir, mode);
+            let driver = client.driver();
+            let second = "Sample Pal";
+            config.chats.push(ChatConfig {
+                name: second.into(),
+                enabled: true,
+                ..Default::default()
+            });
+            set_chats(driver, &[(BUDDY, "Sep 15"), (second, "Sep 15")]);
+            std::fs::write(driver.with_extension("export-check"), reply).unwrap();
+            for cycle in 1..=2 {
+                let start = driver_args(driver).len();
+                let (report, closed) = export_pass(dir, &config, &client);
+                assert_eq!(report.collection_blocked, !proceed, "{mode} {reply}");
+                assert_eq!(report.rooms.len(), if proceed { 2 } else { 1 });
+                assert!(report
+                    .rooms
+                    .iter()
+                    .all(|room| room.read > 0 && room.error.is_none()));
+                assert!(crate::native::export_reviews(dir).is_empty());
+                assert_eq!(log_count(dir, diagnostic), cycle);
+                let calls = &driver_args(driver)[start..];
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|s| s.starts_with("export-text "))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    calls.iter().filter(|s| *s == "export-check").count(),
+                    usize::from(mode == "before")
+                );
+                assert_eq!(
+                    calls.iter().any(|s| s.starts_with("open Sample Pal")),
+                    proceed
+                );
+                assert_eq!(
+                    calls.iter().any(|s| s.starts_with("read Sample Pal")),
+                    proceed
+                );
+                assert_eq!(!closed.is_empty(), proceed);
+                if !proceed {
+                    assert_eq!(calls.last().unwrap(), "export-check");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_background_activation_requires_a_second_clear_read_before_collection() {
+        for (after, diagnostic) in [
+            (r#"{"clear":true}"#, None),
+            (r#"{"clear":false}"#, Some("menu is open")),
+            (r#"{"background_empty":true}"#, Some("check was incomplete")),
+            ("unreadable", Some("check was incomplete")),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client, driver) = native_rig(dir, &[BUDDY]);
+            std::fs::create_dir(dir.join("exports")).unwrap();
+            std::fs::write(dir.join("exports/example.pending"), "Example Room").unwrap();
+            std::fs::write(
+                driver.with_extension("export-check.once"),
+                r#"{"background_empty":true}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                driver.with_extension("probe"),
+                r#"{"ok":true,"ready":false,"background_empty":true}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                driver.with_extension("activate"),
+                r#"{"ok":true,"ready":true,"background_empty":false}"#,
+            )
+            .unwrap();
+            std::fs::write(driver.with_extension("export-check"), after).unwrap();
+            let report = export_pass(dir, &config, &client).0;
+            let calls = driver_args(&driver);
+            assert_eq!(
+                &calls[..4],
+                ["export-check", "probe", "probe --activate", "export-check"]
+            );
+            if let Some(reason) = diagnostic {
+                assert!(report.collection_blocked && report.rooms.is_empty());
+                assert_eq!(log_count(dir, reason), 1);
+                assert_eq!(log_count(dir, "Example Room"), 1);
+                assert_eq!(calls.len(), 4);
+            } else {
+                assert!(!report.collection_blocked && report.rooms[0].read > 0);
+                assert!(calls[4].starts_with("status "));
+            }
+        }
     }
 
     #[test]
@@ -4868,6 +4992,7 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             ("attempted", "ambiguous"),
             ("malformed", "ambiguous"),
             ("array", "ambiguous"),
+            ("uncertain", "[TIMEOUT]"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
@@ -6836,6 +6961,9 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             "rename-on-probe",
             "pause-on-activation",
             "rename-on-activation",
+            "export-clear",
+            "export-open",
+            "export-no-send",
             "invalid",
             "not-allowed",
             "done",
@@ -6872,7 +7000,26 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
                 std::fs::create_dir(dir.join("send-inflight")).unwrap();
                 std::fs::write(dir.join("send-inflight/example.json"), request).unwrap();
             }
-            if case != "empty" {
+            let have_request = !matches!(case, "empty" | "export-no-send");
+            if case.starts_with("export-") {
+                std::fs::create_dir(dir.join("exports")).unwrap();
+                std::fs::write(dir.join("exports/example.pending"), "Example Room").unwrap();
+                std::fs::write(
+                    driver.with_extension("export-check.once"),
+                    r#"{"background_empty":true}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    driver.with_extension("export-check"),
+                    if case == "export-open" {
+                        r#"{"clear":false}"#
+                    } else {
+                        r#"{"clear":true}"#
+                    },
+                )
+                .unwrap();
+            }
+            if have_request {
                 std::fs::write(&pending, request).unwrap();
                 std::fs::File::open(&pending)
                     .unwrap()
@@ -6929,6 +7076,11 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             let calls = driver_args(&driver);
             match case {
                 "off" | "paused" | "rename" => assert!(calls.is_empty(), "{case}"),
+                "export-clear" | "export-open" => assert_eq!(
+                    calls,
+                    ["export-check", "probe", "probe --activate", "export-check"]
+                ),
+                "export-no-send" => assert_eq!(calls, ["export-check", "probe", "export-check"]),
                 "ready" | "still-empty" | "pause-on-activation" | "rename-on-activation" => {
                     assert_eq!(calls, ["probe", "probe --activate"], "{case}")
                 }
@@ -6936,10 +7088,10 @@ print(json.dumps(dict(file=name, device=s.st_dev, inode=s.st_ino + int(mode == "
             }
             assert_eq!(
                 rt.read().unwrap().block_logged.is_none(),
-                case == "ready",
+                matches!(case, "ready" | "export-clear"),
                 "{case}"
             );
-            if case != "empty" {
+            if have_request {
                 assert_eq!(std::fs::read_to_string(&pending).unwrap(), request);
             }
         }

@@ -23,7 +23,7 @@ mod export {
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::fs::{self, File, Metadata};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::time::Duration;
 
@@ -75,22 +75,23 @@ mod export {
             Ok(now.duration_since(last) >= jiff::SignedDuration::from_hours(7 * 24))
         }
 
-        fn begin(&self, title: &str) -> Result<(), String> {
+        fn begin(
+            &self,
+            write: impl FnOnce(&mut File) -> std::io::Result<()>,
+        ) -> Result<(), String> {
             let parent = self.pending.parent().ok_or(STATE_ERROR)?;
             if parent.is_symlink() {
                 return Err(STATE_ERROR.into());
             }
             crate::atomic_file::create_private_dir_all(parent).map_err(|_| STATE_ERROR)?;
-            let mut marker = File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&self.pending)
-                .map_err(|_| STATE_ERROR)?;
+            // A failed write or sync must never publish an empty hold.
+            let mut marker = tempfile::NamedTempFile::new_in(parent).map_err(|_| STATE_ERROR)?;
+            write(marker.as_file_mut()).map_err(|_| STATE_ERROR)?;
+            marker.as_file().sync_all().map_err(|_| STATE_ERROR)?;
             marker
-                .write_all(title.as_bytes())
-                .and_then(|_| marker.sync_all())
-                .map_err(|_| STATE_ERROR.into())
+                .persist_noclobber(&self.pending)
+                .map_err(|_| STATE_ERROR)?;
+            Ok(())
         }
 
         pub(crate) fn completed(&self, now: jiff::Timestamp) -> Result<(), String> {
@@ -99,6 +100,24 @@ mod export {
                     "Export kept. Cannot record the completion time in state/exports.".into()
                 })
         }
+    }
+
+    #[test]
+    fn export_marker_is_only_visible_after_a_complete_write_and_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = ExportState::new(tmp.path(), "sample");
+        assert!(state
+            .begin(|file| {
+                file.write_all(b"partial")?;
+                assert!(!state.pending());
+                Err(std::io::Error::other("injected write failure"))
+            })
+            .is_err());
+        assert!(!state.pending());
+        state.begin(|file| file.write_all(b"Sample")).unwrap();
+        assert!(state.begin(|file| file.write_all(b"Other")).is_err());
+        assert_eq!(fs::read(&state.pending).unwrap(), b"Sample");
+        assert_eq!(fs::metadata(&state.pending).unwrap().mode() & 0o777, 0o600);
     }
 
     /// An unreadable marker still identifies a held slug, even with no
@@ -144,31 +163,93 @@ mod export {
         rooms
     }
 
-    /// Before entering automation, require a read-only all-clear whenever
-    /// an earlier export could have left a sheet, settings or menu open.
+    const OPEN: &str = "A settings window, sheet or menu is open. Close it in KakaoTalk. The relay will check again.";
+    const INCOMPLETE: &str = "The export window check was incomplete. Check Accessibility access and bring KakaoTalk to the front. The relay will check again.";
+    const UPDATE: &str = "[OUTDATED_DRIVER] Update the driver and relay together for text export.";
+
+    fn unknown_command(error: &str, command: &str) -> bool {
+        let expected = format!(
+            r#"{} {command}: unknown command "{command}""#,
+            crate::files::DRIVER_NAME
+        );
+        error
+            .strip_prefix(&expected)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("; expected "))
+    }
+
+    enum Screen {
+        Clear,
+        Background,
+    }
+
+    /// Only a positively identified open control calls for manual closure.
+    /// Timeouts, truncated walks and malformed replies are incomplete reads.
+    fn export_screen(driver: &Path) -> Result<Screen, &'static str> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Reply {
+            Clear(bool),
+            BackgroundEmpty(bool),
+        }
+        let raw = crate::files::run_driver(driver, &["export-check"], Duration::from_secs(10))
+            .map_err(|error| {
+                if unknown_command(&error, "export-check") {
+                    UPDATE
+                } else {
+                    INCOMPLETE
+                }
+            })?;
+        match serde_json::from_str(&raw) {
+            Ok(Reply::Clear(true)) => Ok(Screen::Clear),
+            Ok(Reply::Clear(false)) => Err(OPEN),
+            Ok(Reply::BackgroundEmpty(true)) => Ok(Screen::Background),
+            _ => Err(INCOMPLETE),
+        }
+    }
+
+    fn require_clear(driver: &Path) -> Result<(), &'static str> {
+        match export_screen(driver)? {
+            Screen::Clear => Ok(()),
+            Screen::Background => Err(INCOMPLETE),
+        }
+    }
+
     pub(crate) fn check_export_ui(driver: &Path, state_dir: &Path) -> Result<(), String> {
+        check_export_ui_with(driver, state_dir, |background| {
+            !background
+                || crate::kakao::idle_ready(driver, || !crate::send_queue::dispatch_held(state_dir))
+        })
+    }
+
+    /// Only an explicitly empty background window list permits the existing
+    /// readiness probe to activate the app. Recheck before any input. During
+    /// idle recovery the probe keeps its stricter pending-send conditions.
+    pub(crate) fn check_export_ui_with(
+        driver: &Path,
+        state_dir: &Path,
+        probe: impl FnOnce(bool) -> bool,
+    ) -> Result<(), String> {
         let rooms = export_reviews(state_dir);
         if rooms.is_empty() {
-            return Ok(());
+            return if probe(false) {
+                Ok(())
+            } else {
+                Err(INCOMPLETE.into())
+            };
         }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Check {
-            clear: bool,
+        if rooms.iter().any(|room| room == STATE_ERROR) {
+            return Err(STATE_ERROR.into());
         }
-        if !rooms.iter().any(|room| room == STATE_ERROR)
-            && crate::files::run_driver(driver, &["export-check"], Duration::from_secs(10))
-                .is_ok_and(|raw| {
-                    raw.starts_with('{')
-                        && matches!(serde_json::from_str(&raw), Ok(Check { clear: true }))
-                })
-        {
-            return Ok(());
+        let reason = |detail: &str| format!("Export review for {}. {detail}", rooms.join(", "));
+        let background = matches!(export_screen(driver).map_err(reason)?, Screen::Background);
+        let ready = probe(background);
+        if background {
+            require_clear(driver).map_err(reason)?;
         }
-        Err(format!(
-            "Cannot confirm that settings, sheets and menus are closed. Check the export for {} and close any open controls. The relay will check again.",
-            rooms.join(", ")
-        ))
+        if !ready {
+            return Err(reason(INCOMPLETE));
+        }
+        Ok(())
     }
 
     const FOLDER: &str = "Use an absolute export.folder owned by this account, with mode 0700 and no symlinks. Save there once by hand.";
@@ -256,7 +337,7 @@ mod export {
     pub(crate) enum ExportError {
         /// The UI could still be open. No more input in this cycle.
         Window(String),
-        /// Local checks before the call or import after verified closure.
+        /// Local errors or a refusal known to leave the screen clear.
         Local(String),
     }
 
@@ -301,13 +382,21 @@ mod export {
             return Err(FOLDER.into());
         }
         let before = contents(folder)?;
-        state.begin(title)?;
-        let reply = crate::files::run_driver(
+        state.begin(|marker| marker.write_all(title.as_bytes()))?;
+        let reply = match crate::files::run_driver(
             driver,
             &["export-text", title, "--folder", path],
             Duration::from_secs(90),
-        )
-        .map_err(|error| ExportError::Window(driver_error(error)))?;
+        ) {
+            Ok(reply) => reply,
+            // A driver that does not implement this command cannot have
+            // opened anything, and does not support export-check either.
+            Err(error) if unknown_command(&error, "export-text") => {
+                fs::remove_file(&state.pending).map_err(|_| STATE_ERROR)?;
+                return Err(UPDATE.into());
+            }
+            Err(error) => return Err(ExportError::Window(driver_error(error))),
+        };
 
         // Serde also accepts arrays for structs. Only object receipts
         // can release a pending export.
@@ -330,7 +419,18 @@ mod export {
             if error.starts_with("[REFUSED] ") || error.starts_with("[NOT_FRONTMOST] ") {
                 fs::remove_file(&state.pending)
                     .map_err(|_| ExportError::Window(STATE_ERROR.into()))?;
-                return Err(ExportError::Window(driver_error(error)));
+                // A persistent refusal (for example an absent Menu button)
+                // must not starve every later room. A pre-existing dialog
+                // is still possible. Inspect once without activating.
+                return Err(match require_clear(driver) {
+                    Ok(()) if error.starts_with("[NOT_FRONTMOST] ") => {
+                        ExportError::Local("[NOT_FRONTMOST] Export skipped before the first press. Check that KakaoTalk is in front.".into())
+                    }
+                    Ok(()) => ExportError::Local(
+                        "[REFUSED] Export skipped before the first press. Check the selected room and English controls.".into(),
+                    ),
+                    Err(reason) => ExportError::Window(format!("[REFUSED] {reason}")),
+                });
             }
         }
         verify_receipt(folder, directory, title, &reply, before).map_err(ExportError::Window)
@@ -388,7 +488,9 @@ mod export {
 }
 
 pub use export::export_reviews;
-pub(crate) use export::{check_export_ui, export_text, ExportError, ExportState, Saved};
+pub(crate) use export::{
+    check_export_ui, check_export_ui_with, export_text, ExportError, ExportState, Saved,
+};
 
 // ---------------------------------------------------------------------------
 // Dump shapes

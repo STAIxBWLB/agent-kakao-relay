@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// The room is positional even if its title looks like a flag.
@@ -51,55 +52,82 @@ public struct TextExportRequest {
     }
 }
 
+public enum ExportCheck: Equatable {
+    case clear, open, incomplete, backgroundEmpty
+}
+
 /// Inspect roles and child links only. In particular, a Menu button can own
 /// an AXMenu without adding a window or changing the focused element.
-public func exportIsClear<Element: Equatable>(
-    app: Element, read: (Element, [String]) -> [String: AnyObject]?,
+public func exportCheck<Element: Equatable>(
+    app: Element?, read: (Element, [String]) -> [String: AnyObject]?,
     decode: (AnyObject) -> Element?
-) -> Bool {
+) -> ExportCheck {
+    // nil means the app is not running. A failed AX read is never passed as nil here.
+    guard let app else { return .clear }
     typealias Attributes = [String: AnyObject]
+    var foundOpen = false
+    func flag(_ value: AnyObject?) -> Bool? {
+        guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value as? Bool
+    }
     func elements(_ attrs: Attributes, _ key: String) -> [Element]? {
         guard let raw = attrs[key] as? [AnyObject] else { return nil }
         let items = raw.compactMap(decode)
         return items.count == raw.count ? items : nil
     }
-    func clearRole(_ attrs: Attributes) -> String? {
-        guard let role = attrs["AXRole"] as? String, role.hasPrefix("AX"),
-            !["AXUnknown", "AXMenu", "AXMenuItem", "AXSheet", "AXDialog", "AXSystemDialog"].contains(role),
-            attrs["AXShownMenuUIElement"] == nil
+    let dialogs = ["AXSheet", "AXDialog", "AXSystemDialog"]
+    func checkedRole(_ attrs: Attributes) -> String? {
+        guard let role = attrs["AXRole"] as? String, role.hasPrefix("AX"), role != "AXUnknown"
         else { return nil }
+        var open = dialogs.contains(role) || role == "AXMenu" || role == "AXMenuItem"
         if let raw = attrs["AXSubrole"] {
-            guard let kind = raw as? String, !kind.isEmpty,
-                !["AXSheet", "AXDialog", "AXSystemDialog"].contains(kind)
-            else { return nil }
+            guard let kind = raw as? String, !kind.isEmpty else { return nil }
+            if dialogs.contains(kind) { open = true }
         }
+        if let shown = attrs["AXShownMenuUIElement"] {
+            guard decode(shown) != nil else { return nil }
+            open = true
+        }
+        if open { foundOpen = true }
         return role
     }
 
     let keys = ["AXRole", "AXSubrole", "AXShownMenuUIElement"]
     func roots() -> (windows: [Element], children: [Element])? {
-        guard let root = read(app, keys + ["AXWindows", "AXChildren", "AXFocusedUIElement"]),
-            clearRole(root) == "AXApplication",
-            let windows = elements(root, "AXWindows"), !windows.isEmpty,
-            let children = elements(root, "AXChildren"), windows.allSatisfy(children.contains),
-            let focus = root["AXFocusedUIElement"].flatMap(decode),
-            let focused = read(focus, keys), let role = clearRole(focused), role != "AXMenuBarItem"
+        guard let root = read(app, keys + ["AXWindows", "AXChildren", "AXFocusedUIElement", "AXFrontmost"]),
+            checkedRole(root) == "AXApplication",
+            let windows = elements(root, "AXWindows"),
+            let children = elements(root, "AXChildren"), windows.allSatisfy(children.contains)
         else { return nil }
+        if windows.isEmpty && flag(root["AXFrontmost"]) != false { return nil }
+        // A strict read can omit focus. A present link must be readable.
+        if let raw = root["AXFocusedUIElement"] {
+            guard let focus = decode(raw), let focused = read(focus, keys),
+                let role = checkedRole(focused)
+            else { return nil }
+            if role == "AXMenuBarItem" { foundOpen = true }
+        }
         return (windows, children)
     }
-    guard let (windows, children) = roots() else { return false }
+    guard let (windows, children) = roots() else { return .incomplete }
+    if foundOpen { return .open }
 
     // Never skip a subtree, even a transcript. Exhausting either bound is
     // an incomplete observation and cannot release the input guard.
     var remaining = 12_000
     func inspect(_ element: Element, parent: String, depth: Int) -> Bool {
         guard depth <= 32, remaining > 0,
-            let attrs = read(element, keys + ["AXChildren"]), let role = clearRole(attrs)
+            let attrs = read(element, keys + ["AXChildren"]), let role = checkedRole(attrs)
         else { return false }
         remaining -= 1
+        if foundOpen { return false }
         if parent == "AXMenuBar" {
             // A closed menu bar heading can own a dormant menu definition.
-            return role == "AXMenuBarItem" && read(element, ["AXSelected"])?["AXSelected"] as? Bool == false
+            guard role == "AXMenuBarItem",
+                let selected = flag(read(element, ["AXSelected"])?["AXSelected"])
+            else { return false }
+            if selected { foundOpen = true }
+            return !selected
         }
         if role == "AXMenuBarItem" { return false }
         if role == "AXWindow" || (parent == "AXApplication" && windows.contains(element)) {
@@ -115,10 +143,15 @@ public func exportIsClear<Element: Equatable>(
         if items.isEmpty && (role == "AXWindow" || role == "AXMenuBar") { return false }
         return items.allSatisfy { inspect($0, parent: role, depth: depth + 1) }
     }
-    guard children.allSatisfy({ inspect($0, parent: "AXApplication", depth: 1) }),
-        let after = roots()
-    else { return false }
-    return windows == after.windows && children == after.children
+    guard children.allSatisfy({ inspect($0, parent: "AXApplication", depth: 1) }) else {
+        return foundOpen ? .open : .incomplete
+    }
+    guard let after = roots(), windows == after.windows, children == after.children
+    else { return .incomplete }
+    if foundOpen { return .open }
+    // A background app can hide its windows. Only the caller can request
+    // activation and a fresh check. This observation never permits input.
+    return windows.isEmpty ? .backgroundEmpty : .clear
 }
 
 public enum ExportPress: String {

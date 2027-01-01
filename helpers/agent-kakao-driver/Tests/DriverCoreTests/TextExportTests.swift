@@ -67,8 +67,15 @@ private func settings(_ content: [Node]) -> Node {
     #expect(pane.paneButton(room: "One:Two:Three") == nil)
 }
 
+private typealias Tree = [String: [String: AnyObject]]
+
+private func check(_ tree: Tree) -> ExportCheck {
+    exportCheck(app: "app", read: { node, keys in
+        tree[node]?.filter { keys.contains($0.key) }
+    }, decode: { $0 as? String })
+}
+
 @Test func exportCheckRequiresACompleteUnobstructedReadOfEveryWindow() {
-    typealias Tree = [String: [String: AnyObject]]
     let standard: [String: AnyObject] = [
         "AXRole": "AXWindow" as NSString, "AXSubrole": "AXStandardWindow" as NSString,
         "AXChildren": ["button"] as NSArray,
@@ -85,36 +92,96 @@ private func settings(_ content: [Node]) -> Node {
         "menu": ["AXRole": "AXMenu" as NSString],
         "sheet": ["AXRole": "AXSheet" as NSString],
     ]
-    func allowed(_ tree: Tree) -> Bool {
-        exportIsClear(app: "app", read: { node, keys in
-            tree[node]?.filter { keys.contains($0.key) }
-        }, decode: { $0 as? String })
-    }
-    #expect(allowed(clear))
+    #expect(check(clear) == .clear)
+    var unfocused = clear
+    unfocused["app"]?["AXFocusedUIElement"] = nil
+    #expect(check(unfocused) == .clear)
     var changed = clear
-    let stable = exportIsClear(app: "app", read: { node, keys in
+    let unstable = exportCheck(app: "app", read: { node, keys in
         let result = changed[node]?.filter { keys.contains($0.key) }
         if node == "room" { changed["app"]?["AXWindows"] = ["main"] as NSArray }
         return result
     }, decode: { $0 as? String })
-    #expect(!stable)
+    #expect(unstable == .incomplete)
+    var interrupted = unfocused
+    let opened = exportCheck(app: "app", read: { node, keys in
+        let result = interrupted[node]?.filter { keys.contains($0.key) }
+        if node == "room" { interrupted["app"]?["AXFocusedUIElement"] = "menu" as NSString }
+        return result
+    }, decode: { $0 as? String })
+    #expect(opened == .open)
     for node in ["app", "main", "room", "button", "bar", "heading"] {
         var broken = clear
         broken[node] = nil
-        #expect(!allowed(broken))
+        #expect(check(broken) == .incomplete)
     }
     for (node, key, value) in [
-        ("app", "AXWindows", [] as NSArray), ("app", "AXWindows", ["room", 1] as NSArray),
-        ("app", "AXChildren", ["main"] as NSArray), ("app", "AXFocusedUIElement", "menu" as NSString),
+        ("app", "AXFocusedUIElement", "sheet" as NSString), ("app", "AXFocusedUIElement", "menu" as NSString),
         ("app", "AXShownMenuUIElement", "menu" as NSString), ("heading", "AXSelected", true as NSNumber),
         ("room", "AXSubrole", "AXDialog" as NSString), ("main", "AXChildren", ["sheet"] as NSArray),
         ("button", "AXChildren", ["menu"] as NSArray), ("button", "AXChildren", ["sheet"] as NSArray),
-        ("button", "AXChildren", ["unreadable"] as NSArray), ("room", "AXChildren", [] as NSArray),
-        ("button", "AXChildren", "malformed" as NSString), ("button", "AXRole", "AXUnknown" as NSString),
     ] as [(String, String, AnyObject)] {
         var blocked = clear
         blocked[node]?[key] = value
-        #expect(!allowed(blocked))
+        #expect(check(blocked) == .open)
+    }
+    for (node, key, value) in [
+        ("app", "AXWindows", [] as NSArray), ("app", "AXWindows", ["room", 1] as NSArray),
+        ("app", "AXChildren", ["main"] as NSArray), ("app", "AXShownMenuUIElement", NSNull()),
+        ("app", "AXFocusedUIElement", "unreadable" as NSString), ("app", "AXFocusedUIElement", NSNull()),
+        ("room", "AXSubrole", "AXUnknown" as NSString), ("heading", "AXSelected", NSNull()),
+        ("button", "AXChildren", ["unreadable"] as NSArray), ("room", "AXChildren", [] as NSArray),
+        ("button", "AXChildren", "malformed" as NSString), ("button", "AXRole", "AXUnknown" as NSString),
+    ] as [(String, String, AnyObject)] {
+        var broken = clear
+        broken[node]?[key] = value
+        #expect(check(broken) == .incomplete)
+    }
+    var tooDeep = clear
+    tooDeep["button"]?["AXChildren"] = ["button"] as NSArray
+    #expect(check(tooDeep) == .incomplete)
+    var tooMany = clear
+    tooMany["room"]?["AXChildren"] = Array(repeating: "button", count: 12_000) as NSArray
+    #expect(check(tooMany) == .incomplete)
+}
+
+@Test func anEmptyBackgroundWindowListRequestsAnotherCheckOnlyAfterStrictReads() {
+    let absent = exportCheck(app: nil as String?, read: { _, _ in
+        Issue.record("An absent app must not receive an AX read")
+        return nil
+    }, decode: { $0 as? String })
+    #expect(absent == .clear)
+    let background: Tree = [
+        "app": [
+            "AXRole": "AXApplication" as NSString, "AXWindows": [] as NSArray,
+            "AXChildren": [] as NSArray, "AXFrontmost": false as NSNumber,
+        ],
+        "menu": ["AXRole": "AXMenu" as NSString],
+        "sheet": ["AXRole": "AXSheet" as NSString],
+    ]
+    #expect(check(background) == .backgroundEmpty)
+    for key in ["AXWindows", "AXChildren", "AXFrontmost"] {
+        var missing = background
+        missing["app"]?[key] = nil
+        #expect(check(missing) == .incomplete)
+    }
+    for (key, value) in [
+        ("AXFrontmost", true as NSNumber), ("AXFrontmost", "false" as NSString), ("AXFrontmost", 0 as NSNumber),
+        ("AXWindows", [1] as NSArray), ("AXWindows", "invalid" as NSString),
+        ("AXChildren", ["unreadable"] as NSArray), ("AXFocusedUIElement", NSNull()),
+        ("AXFocusedUIElement", "unreadable" as NSString),
+    ] as [(String, AnyObject)] {
+        var broken = background
+        broken["app"]?[key] = value
+        #expect(check(broken) == .incomplete)
+    }
+    for (key, value) in [
+        ("AXShownMenuUIElement", "menu" as NSString), ("AXFocusedUIElement", "sheet" as NSString),
+        ("AXChildren", ["menu"] as NSArray), ("AXChildren", ["sheet"] as NSArray),
+    ] as [(String, AnyObject)] {
+        var blocked = background
+        blocked["app"]?[key] = value
+        #expect(check(blocked) == .open)
     }
 }
 

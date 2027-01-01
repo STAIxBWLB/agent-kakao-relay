@@ -23,7 +23,10 @@
 //   agent-kakao-driver download-photo <window title> INDEX PHOTO_SHA256 --limit N
 //   agent-kakao-driver export-text <window title> --folder DIR [--window N]
 //   agent-kakao-driver export-check
-//     Read only. Prints {"clear":true} only if all windows are unobstructed.
+//     Read only. Prints {"clear":true} for unobstructed windows or an absent app,
+//     {"clear":false} for a confirmed open dialog, sheet or menu, or
+//     {"background_empty":true} for an empty window list in the background.
+//     Incomplete reads fail.
 //     An export-text refusal proven to precede the first AXPress exits 0
 //     with {"error":..,"pressed":false}. All other failures exit nonzero.
 //   agent-kakao-driver chats [--limit N]

@@ -58,12 +58,15 @@ private func awaitExport<T>(_ seconds: Double, _ read: () -> T?) -> T {
 /// A pending export can leave controls open. Never activate or launch the
 /// app, post input, or try to dismiss anything on this path.
 func commandExportCheck(_ arguments: [String]) -> Never {
-    guard arguments.isEmpty, AXIsProcessTrusted(), let running = runningKakao(),
-        exportIsClear(
-            app: appElement(running, timeout: nativeMessagingTimeout),
-            read: strictAttrs, decode: { axElement($0) })
-    else { fail("[REFUSED] Cannot confirm that settings, sheets and menus are closed.") }
-    emit(["clear": true])
+    let refusal = "[REFUSED] Cannot confirm that settings, sheets and menus are closed."
+    guard arguments.isEmpty, AXIsProcessTrusted() else { fail(refusal) }
+    let app = runningKakao().map { appElement($0, timeout: nativeMessagingTimeout) }
+    switch exportCheck(app: app, read: strictAttrs, decode: { axElement($0) }) {
+    case .clear: emit(["clear": true])
+    case .open: emit(["clear": false])
+    case .backgroundEmpty: emit(["background_empty": true])
+    case .incomplete: fail(refusal)
+    }
     exit(0)
 }
 
