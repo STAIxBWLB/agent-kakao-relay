@@ -1743,13 +1743,75 @@ func popupNumbers(_ windows: [[String: Any]]?, pid: Int, forPhoto: Bool) -> Set<
     return forPhoto && !seenApp ? nil : popups
 }
 
+/// Only these fixed names can appear in a diagnostic. Never include AX values.
+public enum PhotoCheck: String, Error, CaseIterable {
+    case arguments = "photo arguments"
+    case foreground = "foreground app"
+    case room = "room window"
+    case focus = "focused room"
+    case dialog = "dialog guard"
+    case scroll = "transcript area"
+    case viewport = "transcript viewport"
+    case table = "transcript table"
+    case row = "photo row"
+    case singlePhoto = "single photo"
+    case ready = "transcript ready"
+    case fingerprint = "transcript fingerprint"
+    case rowsRead = "transcript rows read"
+    case rowsChanged = "transcript rows changed"
+    case title = "room title"
+    case actions = "image actions"
+    case cell = "photo cell"
+    case target = "menu action"
+    case focusRead = "focused element read"
+    case focusedParent = "focused item parent"
+    case rowRead = "row menu read"
+    case image = "photo in row"
+    case ownership = "cell ownership"
+    case popupRead = "popup list read"
+    case clear = "initial menu state"
+    case initialPopup = "initial popup check"
+    case show = "show menu"
+    case opening = "menu opening"
+    case ambiguous = "ambiguous menu or popup"
+    case menuChanged = "menu changed"
+    case popupChanged = "popup changed"
+    case itemsRead = "menu items read"
+    case empty = "empty menu"
+    case missing = "Download missing"
+    case duplicate = "multiple Download items"
+    case disabled = "Download disabled"
+    case submenu = "Download submenu"
+    case itemsReread = "menu items reread"
+    case itemsChanged = "menu items changed"
+    case elementsChanged = "menu elements changed"
+    case mainRoom = "menu room proof"
+    case pressPopup = "popup before press"
+    case press = "Download press"
+    case closure = "menu closure proof"
+    case menuRemains = "menu still in tree"
+    case popupRemains = "popup still on screen"
+    case escapeEvent = "Escape event"
+    case escapePopup = "popup before Escape"
+    case warning = "download warning"
+
+    public func appending(to sentence: String) -> String {
+        let separator = sentence.hasSuffix(".") ? " " : ". "
+        return sentence + separator + "Failed check: " + rawValue + "."
+    }
+}
+
 /// Inspect the selected row, including the cell and image subtrees. A
-/// focused menu may also be the one already found under the row.
+/// focused item's parent can be a different AX handle for the same menu.
+/// Use the direct children already read during the walk to resolve it.
 public func photoMenus<Element: Equatable>(
-    row: Element, focusedMenu: Element?, requiredImage: Element? = nil, parentCell: Element? = nil,
+    row: Element, focusedMenu: Element?, focusedItem: Element? = nil,
+    requiredImage: Element? = nil, parentCell: Element? = nil,
     read: (Element) -> (role: String, children: [Element])?
-) -> [Element]? {
+) -> Result<[Element], PhotoCheck> {
+    guard focusedItem == nil || focusedMenu != nil else { return .failure(.focusedParent) }
     var found: [Element] = []
+    var containsFocus = false
     // Verify ownership before input. Download can redraw the bubble, so
     // closure needs only a complete menu search, even if the image is gone.
     var imageInRow = requiredImage == nil
@@ -1761,6 +1823,7 @@ public func photoMenus<Element: Equatable>(
         if depth == 0 && node.role != "AXRow" { return false }
         if node.role == "AXMenu" {
             found.append(element)
+            if let focusedItem, node.children.contains(focusedItem) { containsFocus = true }
             return true  // Direct items are checked separately. Do not enter submenus.
         }
         if let requiredImage {
@@ -1771,9 +1834,13 @@ public func photoMenus<Element: Equatable>(
         }
         return node.children.allSatisfy { visit($0, depth + 1) }
     }
-    guard visit(row, 0), imageInRow, cellOwnsImage else { return nil }
-    if let focusedMenu, !found.contains(focusedMenu) { found.append(focusedMenu) }
-    return found
+    guard visit(row, 0) else { return .failure(.rowRead) }
+    guard imageInRow else { return .failure(.image) }
+    guard cellOwnsImage else { return .failure(.ownership) }
+    if let focusedMenu, focusedItem != nil ? !containsFocus : !found.contains(focusedMenu) {
+        found.append(focusedMenu)
+    }
+    return .success(found)
 }
 
 /// More than one menu or popup makes ownership ambiguous. Never choose by position.
@@ -1796,21 +1863,28 @@ public struct PhotoMenuState<Element: Equatable>: Equatable {
 /// The AX tree and WindowServer may update in either order. Once an identity
 /// appears it must stay the same until the matching pair has been observed.
 public func openedPhotoMenu<Element: Equatable>(
-    read: @escaping () -> PhotoMenuState<Element>?, until poll: (() -> Bool) -> Bool
-) -> PhotoMenuState<Element>? {
+    read: @escaping () -> Result<PhotoMenuState<Element>, PhotoCheck>, until poll: (() -> Bool) -> Bool
+) -> Result<PhotoMenuState<Element>, PhotoCheck> {
     var previous: PhotoMenuState<Element>?
-    var opened: PhotoMenuState<Element>?
-    let finished = poll {
-        guard let state = read() else { return false }
-        guard !state.ambiguous, previous?.menu == nil || previous?.menu == state.menu,
-            previous?.popup == nil || previous?.popup == state.popup
-        else { return true }
-        previous = state
-        guard state.open else { return false }
-        opened = state
-        return true
+    var result: Result<PhotoMenuState<Element>, PhotoCheck> = .failure(.opening)
+    _ = poll {
+        switch read() {
+        case .failure(let check):
+            result = .failure(check)
+            return false  // A transient read failure is not a refusal.
+        case .success(let state):
+            if state.ambiguous { result = .failure(.ambiguous) }
+            else if let menu = previous?.menu, state.menu != menu { result = .failure(.menuChanged) }
+            else if let popup = previous?.popup, state.popup != popup { result = .failure(.popupChanged) }
+            else {
+                previous = state
+                result = state.open ? .success(state) : .failure(.opening)
+                return state.open
+            }
+            return true
+        }
     }
-    return finished ? opened : nil
+    return result
 }
 
 /// Opening the menu still requires keyboard focus. While it is open
@@ -1827,44 +1901,57 @@ public func photoMenuRoomMatches<Element: Equatable>(
     return decode(focused) == room
 }
 
-public func photoInputSafe(sameRoom: Bool, dialogFree: Bool, focused: Bool, front: Bool) -> Bool {
-    sameRoom && dialogFree && focused && front
+public func photoInputFailure(
+    sameRoom: Bool, dialogFree: Bool, focused: Bool, front: Bool, menuOpen: Bool
+) -> PhotoCheck? {
+    if !sameRoom { return .title }
+    if !dialogFree { return .dialog }
+    if !focused { return menuOpen ? .mainRoom : .focus }
+    return front ? nil : .foreground
 }
 
 /// Wait for both observations to clear. A disappearing AX menu can leave
 /// its popup on screen. A disappearing popup must disarm Escape, even if
 /// the AX menu lingers. Never post a key from inside a polling loop.
 public func closePhotoMenu<Element: Equatable>(
-    opened: PhotoMenuState<Element>, read: @escaping () -> PhotoMenuState<Element>?,
-    safe: () -> Bool, escape: () -> Void, until poll: (Double, () -> Bool) -> Bool
-) -> Bool {
-    guard opened.open else { return false }
+    opened: PhotoMenuState<Element>, read: @escaping () -> Result<PhotoMenuState<Element>, PhotoCheck>,
+    escapeFailure: () -> PhotoCheck?, escape: () -> Void, until poll: (Double, () -> Bool) -> Bool
+) -> PhotoCheck? {
+    guard opened.open else { return .closure }
     var last = opened
-    var closed = false
+    var failure: PhotoCheck? = .closure
     var popupVerified = false
     func observe() -> Bool {
         popupVerified = false
-        guard let state = read() else { return false }
-        guard !state.ambiguous, state.menu == nil || state.menu == last.menu,
-            state.popup == nil || state.popup == last.popup
-        else { return true }
-        last = state
-        closed = state.clear
-        popupVerified = state.popup == opened.popup
-        return closed
+        switch read() {
+        case .failure(let check):
+            failure = check
+            return false
+        case .success(let state):
+            if state.ambiguous { failure = .ambiguous }
+            else if let menu = state.menu, menu != last.menu { failure = .menuChanged }
+            else if let popup = state.popup, popup != last.popup { failure = .popupChanged }
+            else {
+                last = state
+                popupVerified = state.popup == opened.popup
+                failure = state.clear ? nil : (state.popup == nil ? .menuRemains : .popupRemains)
+                return state.clear
+            }
+            return true
+        }
     }
-    if poll(0.3, observe) { return closed }
-    // Never carry a previous proof across an incomplete read at the deadline
-    // or during the separate, one-shot check immediately before Escape.
-    guard popupVerified else { return false }
-    if observe() { return closed }
-    guard popupVerified, safe() else { return false }
+    if poll(0.3, observe) { return failure }
+    // Both the last poll and the fresh one-shot read must prove the same
+    // popup. An unreadable state never carries over an earlier proof.
+    guard popupVerified, !observe(), popupVerified else { return failure }
+    if let check = escapeFailure() { return check }
     escape()
-    return poll(1, observe) && closed
+    _ = poll(1, observe)
+    return failure
 }
 
 public enum PhotoPress: Equatable {
-    case notPressed, failed, succeeded
+    case notPressed(PhotoCheck), failed, succeeded
 }
 
 /// An empty snapshot alone cannot rule out a late menu after a timeout.
@@ -1896,16 +1983,60 @@ public struct PhotoMenuItem: Equatable {
     }
 }
 
-public enum PhotoMenuResult: Equatable {
-    case downloaded, refused, noDownload, uncertain, stuck
+public typealias PhotoEntries<Element> = (buttons: [Element], items: [PhotoMenuItem])
 
-    public var error: String? {
+/// The selected index comes from usePhotoMenu. Only a direct child from
+/// the verified menu's fresh, unchanged list can be pressed. Never use the
+/// item's reverse AXParent link as proof. Later checks stay short-circuited.
+public func photoPressTarget<Element: Equatable>(
+    index: Int, opened: PhotoMenuState<Element>, current: Result<PhotoMenuState<Element>, PhotoCheck>,
+    listed: PhotoEntries<Element>, reread: (Element) -> PhotoEntries<Element>?,
+    inputFailure: @autoclosure () -> PhotoCheck?, popups: @autoclosure () -> Set<Int>?
+) -> Result<Element, PhotoCheck> {
+    let state: PhotoMenuState<Element>
+    switch current {
+    case .failure(let check): return .failure(check)
+    case .success(let value): state = value
+    }
+    guard let menu = opened.menu, state.menu == menu else { return .failure(.menuChanged) }
+    guard let popup = opened.popup, state.popup == popup else { return .failure(.popupChanged) }
+    guard let fresh = reread(menu) else { return .failure(.itemsReread) }
+    guard fresh.items == listed.items else { return .failure(.itemsChanged) }
+    guard fresh.buttons == listed.buttons, fresh.buttons.count == fresh.items.count,
+        fresh.buttons.indices.contains(index)
+    else { return .failure(.elementsChanged) }
+    if let check = inputFailure() { return .failure(check) }
+    guard popups() == [popup] else { return .failure(.pressPopup) }
+    return .success(fresh.buttons[index])
+}
+
+public enum PhotoMenuResult: Equatable {
+    case downloaded, refused(PhotoCheck), noDownload, uncertain
+    case stuck(first: PhotoCheck?, closure: PhotoCheck)
+
+    var failedCheck: PhotoCheck? {
         switch self {
         case .downloaded: return nil
-        case .noDownload: return "[REFUSED] photo menu has no Download item. Menu closed without pressing."
-        case .refused: return "[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing."
-        case .uncertain: return "[PHOTO_UNKNOWN] verify the download before collecting again"
-        case .stuck: return "[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing."
+        case .noDownload: return .missing
+        case .refused(let reason): return reason
+        case .uncertain: return .press
+        case .stuck(let first, let closure): return first ?? closure
+        }
+    }
+
+    public var error: String? {
+        guard let check = failedCheck else { return nil }
+        switch self {
+        case .downloaded: return nil
+        case .noDownload:
+            return check.appending(to: "[REFUSED] photo menu has no Download item. Menu closed without pressing.")
+        case .refused:
+            return check.appending(to: "[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing.")
+        case .uncertain:
+            return check.appending(to: "[PHOTO_UNKNOWN] verify the download before collecting again")
+        case .stuck(let first, let closure):
+            let message = check.appending(to: "[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing.")
+            return first == nil ? message : message + " Closure check: " + closure.rawValue + "."
         }
     }
 }
@@ -1913,23 +2044,27 @@ public enum PhotoMenuResult: Equatable {
 /// All paths after ShowMenu run cleanup, including a failed show or press.
 /// Destructive siblings are never selected by position or partial title.
 public func usePhotoMenu(
-    show: () -> Bool, items: () -> [PhotoMenuItem]?,
-    press: (Int) -> PhotoPress, closeAndVerify: () -> Bool
+    show: () -> PhotoCheck?, items: () -> [PhotoMenuItem]?,
+    press: (Int) -> PhotoPress, closeAndVerify: () -> PhotoCheck?
 ) -> PhotoMenuResult {
-    var result = PhotoMenuResult.refused
-    if show(), let entries = items(), !entries.isEmpty {
+    func attempt() -> PhotoMenuResult {
+        if let check = show() { return .refused(check) }
+        guard let entries = items() else { return .refused(.itemsRead) }
+        guard !entries.isEmpty else { return .refused(.empty) }
         let matches = entries.indices.filter { entries[$0].title == "Download" }
-        if matches.isEmpty {
-            result = .noDownload
-        } else if matches.count == 1, let index = matches.first, entries[index].enabled, entries[index].leaf {
-            switch press(index) {
-            case .notPressed: result = .refused
-            case .failed: result = .uncertain
-            case .succeeded: result = .downloaded
-            }
+        guard let index = matches.first else { return .noDownload }
+        guard matches.count == 1 else { return .refused(.duplicate) }
+        guard entries[index].enabled else { return .refused(.disabled) }
+        guard entries[index].leaf else { return .refused(.submenu) }
+        switch press(index) {
+        case .notPressed(let check): return .refused(check)
+        case .failed: return .uncertain
+        case .succeeded: return .downloaded
         }
     }
-    return closeAndVerify() ? result : .stuck
+    let result = attempt()
+    if let closure = closeAndVerify() { return .stuck(first: result.failedCheck, closure: closure) }
+    return result
 }
 
 /// The fingerprint of a transcript's dumped rows: `read` prints it as

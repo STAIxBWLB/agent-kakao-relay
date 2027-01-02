@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify `Download` and focused photo menu items by direct membership in the menu. KakaoTalk can report a different parent for the same item. Photo menu refusals and unconfirmed closures now name the first failed check. The driver closed a received photo's menu in a live diagnostic run. Saving a photo remains unverified.
+
 - While a photo menu is open, allow Download or one Escape when KakaoTalk reports no focused window but the verified room remains its main window. Opening the menu still requires the focused room. The standalone `export-check` now detects on-screen KakaoTalk popups even when the menu is below a transcript row. Saving a received photo still needs verification.
 
 - Experimental photo downloads can open the menu from the photo's cell. The driver distinguishes a missing `Download` item from an unreadable menu and checks both the accessibility tree and the on-screen popup before reporting closure. Photo saving stays off by default.
