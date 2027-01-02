@@ -14,11 +14,17 @@
 
 - Allow text export to close the verified Chatroom Settings window while another app is in front, only after this export's `OK` press succeeds. KakaoTalk must still report that window as focused.
 
-- Accept the observed positions of the two Chatroom Settings buttons. During optional text export, select a single matching folder from the save panel's list when needed. Report missing and repeated folder names separately without logging the names. A real export and import still need verification.
+- Accept the observed positions of the two Chatroom Settings buttons. During optional text export, select a single matching folder from the save panel's list when needed. Report missing and repeated folder names separately without logging the names.
+
+- On KakaoTalk 26.11.0 in English, `v0.4.1-rc.3` completed one automatic export in a self-chat and one in a large group. Both CSVs reached the configured folder. After each import the relay wrote `.completed` and removed the CSV. Finder came forward and the settings window closed both times. The file locations suggest selection from the list, and the timing suggests Finder came forward first.
+
+- Automatic export remains experimental and off by default. Try the first export yourself. Both runs followed a manual save to the folder. A first run without that step, a folder missing from the list and recovery of a genuinely missing message remain unverified. The group import wrote two duplicates due to a sender parsing error later corrected in #119. In the group, the CSV appeared about 46 seconds after file listing ended, including the settings steps. Larger rooms may exceed the 60-second completion limit.
+
+- File saving during regular collection worked on one Mac with KakaoTalk 26.11.0 in English. Saving a received photo (#125), sending on that version and the Korean interface remain unverified.
 
 ## 0.4.1
 
-- Accept room menus with submenus during optional text export. Report the step where an export stopped. If Chatroom Settings is unavailable and the driver verifies that it dismissed its own menu, a clear screen check lets reads and file collection continue. Further exports wait until the next cycle. The dismissal path has synthetic tests only. A real export and import still need verification.
+- Accept room menus with submenus during optional text export. Report the step where an export stopped. If Chatroom Settings is unavailable and the driver verifies that it dismissed its own menu, a clear screen check lets reads and file collection continue. Further exports wait until the next cycle. Closing the room menu with Escape when Chatroom Settings is unavailable has only synthetic coverage.
 
 ## 0.4.0
 
