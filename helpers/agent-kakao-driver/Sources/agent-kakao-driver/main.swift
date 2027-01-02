@@ -349,6 +349,16 @@ func readAttrs(
     _ element: AXUIElement, _ names: [String], timeoutFails: Bool = true, strict: Bool = false
 ) -> Result<[String: AnyObject], AXReadFailure>
 {
+    readAttributeBatch(element, names, timeoutFails: timeoutFails, strict: strict, collectFailures: false)
+        .map(\.values)
+}
+
+/// Only the file row walk needs the successful values alongside any failed
+/// attributes. All other reads still stop at the first error.
+private func readAttributeBatch(
+    _ element: AXUIElement, _ names: [String], timeoutFails: Bool = true,
+    strict: Bool, collectFailures: Bool
+) -> Result<AXAttributeBatch, AXReadFailure> {
     var raw: CFArray?
     let status = AXUIElementCopyMultipleAttributeValues(
         element, names as CFArray, AXCopyMultipleAttributeOptions(), &raw)
@@ -357,6 +367,7 @@ func readAttrs(
         return .failure(AXReadFailure(kind: "malformed reply"))
     }
     var out: [String: AnyObject] = [:]
+    var failures: [AXReadFailure] = []
     for (index, name) in names.enumerated() {
         let value = values[index]
         if CFGetTypeID(value) == AXValueGetTypeID() {
@@ -367,16 +378,17 @@ func readAttrs(
                 if (strict && !decoded) || (timeoutFails && error == .cannotComplete)
                     || (strict && error != .attributeUnsupported && error != .noValue)
                 {
-                    // AXRole comes first in the row walk. Reuse it without another AX call.
                     let kind = strict && !decoded ? "malformed AX error" : axErrorName(error)
-                    return .failure(AXReadFailure(kind: kind, attribute: name, role: out["AXRole"] as? String))
+                    let failure = AXReadFailure(kind: kind, attribute: name)
+                    guard collectFailures else { return .failure(failure) }
+                    failures.append(failure)
                 }
                 continue
             }
         }
         out[name] = value
     }
-    return .success(out)
+    return .success(AXAttributeBatch(values: out, failures: failures))
 }
 
 /// A short name for an AX error, for refusals and logs.
@@ -640,7 +652,7 @@ func flattenRows(_ element: AXUIElement, depth: Int = 0) -> [AXUIElement] {
 }
 
 func rowInfo(_ row: AXUIElement) -> RowInfo<AXUIElement> {
-    readFileRow(row) { readAttrs($0, $1, strict: true) }
+    readFileRow(row) { readAttributeBatch($0, $1, strict: true, collectFailures: true) }
 }
 
 // MARK: - Subcommands

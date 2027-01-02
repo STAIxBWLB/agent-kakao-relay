@@ -15,14 +15,18 @@ let title = "Garden Club"
     #expect(rowChildren(["AXChildren": ["leaf"] as NSArray], as: String.self) == ["leaf"])
 }
 
-private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
+private typealias FileRowRead = Result<AXAttributeBatch, AXReadFailure>
+
+private func rowReply(_ values: [String: AnyObject], _ failures: [AXReadFailure] = []) -> FileRowRead {
+    .success(AXAttributeBatch(values: values, failures: failures))
+}
 
 @Test func rowChildrenFailuresIdentifyTheRootRead() {
     let failures: [(FileRowRead, String, String?)] = [
         (.failure(AXReadFailure(kind: "invalid element")), "row_children_request_failed", "invalid element"),
-        (.failure(AXReadFailure(kind: "malformed AX error", attribute: "AXChildren")),
+        (rowReply([:], [AXReadFailure(kind: "malformed AX error", attribute: "AXChildren")]),
          "row_children_attribute_failed", "malformed AX error"),
-        (.success(["AXChildren": "wrong" as NSString]), "row_children_invalid", nil),
+        (rowReply(["AXChildren": "wrong" as NSString]), "row_children_invalid", nil),
     ]
     for (result, reason, error) in failures {
         let info = readFileRow("root") { _, names in
@@ -34,7 +38,7 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
         #expect(!info.complete)
         #expect(info.incomplete == expected)
     }
-    let empty = readFileRow("root") { _, _ in .success([:]) }
+    let empty = readFileRow("root") { _, _ in rowReply([:]) }
     #expect(empty.complete)
     #expect(empty.incomplete == nil)
 }
@@ -43,18 +47,18 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
     let cases: [(FileRowRead, [String: String])] = [
         (.failure(AXReadFailure(kind: "malformed reply")),
          ["reason": "request_failed", "error": "malformed reply"]),
-        (.failure(AXReadFailure(kind: "cannot complete", attribute: "AXRole")),
+        (rowReply([:], [AXReadFailure(kind: "cannot complete", attribute: "AXRole")]),
          ["reason": "attribute_failed", "attribute": "AXRole", "error": "cannot complete"]),
-        (.success(["AXValue": "sample-z" as NSString]),
+        (rowReply(["AXValue": "sample-z" as NSString]),
          ["reason": "missing_role", "attribute": "AXRole"]),
-        (.success(["AXRole": "AXGroup" as NSString, "AXChildren": NSNull()]),
+        (rowReply(["AXRole": "AXGroup" as NSString, "AXChildren": NSNull()]),
          ["reason": "invalid_children", "role": "AXGroup", "attribute": "AXChildren"]),
-        (.failure(AXReadFailure(kind: "other code 1234", attribute: "sample-a", role: "sample-b")),
+        (rowReply(["AXRole": "sample-b" as NSString], [AXReadFailure(kind: "other code 1234", attribute: "sample-a")]),
          ["reason": "attribute_failed", "error": "other"]),
     ]
     for (result, expected) in cases {
         let info = readFileRow("root") { node, _ in
-            node == "root" ? .success(["AXChildren": ["child"] as NSArray]) : result
+            node == "root" ? rowReply(["AXChildren": ["child"] as NSArray]) : result
         }
         #expect(!info.complete)
         #expect(info.incomplete == expected)
@@ -66,16 +70,18 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
     let info = readFileRow("root") { node, names -> FileRowRead in
         visits.append(node)
         if node == "root" {
-            return .success(["AXChildren": ["text", "failed", "button", "group", "image"] as NSArray])
+            return rowReply(["AXChildren": ["text", "failed", "button", "group", "image"] as NSArray])
         }
         #expect(names == ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"])
         switch node {
-        case "text": return .success(["AXRole": "AXStaticText" as NSString, "AXValue": "sample-a" as NSString])
+        case "text": return rowReply(["AXRole": "AXStaticText" as NSString, "AXValue": "sample-a" as NSString])
         case "failed":
-            return .failure(AXReadFailure(kind: "cannot complete", attribute: "AXValue", role: "AXTextArea"))
-        case "button": return .success(["AXRole": "AXButton" as NSString, "AXTitle": "Save" as NSString])
-        case "group": return .success(["AXRole": "AXGroup" as NSString, "AXChildren": NSNull()])
-        default: return .success(["AXRole": "AXImage" as NSString])
+            return rowReply(["AXRole": "AXTextArea" as NSString], [
+                AXReadFailure(kind: "cannot complete", attribute: "AXValue"),
+            ])
+        case "button": return rowReply(["AXRole": "AXButton" as NSString, "AXTitle": "Save" as NSString])
+        case "group": return rowReply(["AXRole": "AXGroup" as NSString, "AXChildren": NSNull()])
+        default: return rowReply(["AXRole": "AXImage" as NSString])
         }
     }
     #expect(visits == ["root", "text", "failed", "button", "group", "image"])
@@ -97,7 +103,7 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
             visits.append(index)
             var attrs: [String: AnyObject] = ["AXRole": "AXGroup" as NSString]
             if index < last { attrs["AXChildren"] = [index + 1] as NSArray }
-            return .success(attrs)
+            return rowReply(attrs)
         }
         #expect(visits == Array(-1...6))
         #expect(info.complete == (last == 6))
@@ -108,10 +114,10 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
 @Test func completeRowSkipsNestedRowsAndAcceptsBlankLabels() {
     let info = readFileRow("root") { node, _ -> FileRowRead in
         switch node {
-        case "root": return .success(["AXChildren": ["blank", "nested", "button"] as NSArray])
-        case "blank": return .success(["AXRole": "AXStaticText" as NSString, "AXValue": "" as NSString])
-        case "nested": return .success(["AXRole": "AXRow" as NSString, "AXChildren": ["ignored"] as NSArray])
-        case "button": return .success(["AXRole": "AXButton" as NSString, "AXDescription": "Save" as NSString])
+        case "root": return rowReply(["AXChildren": ["blank", "nested", "button"] as NSArray])
+        case "blank": return rowReply(["AXRole": "AXStaticText" as NSString, "AXValue": "" as NSString])
+        case "nested": return rowReply(["AXRole": "AXRow" as NSString, "AXChildren": ["ignored"] as NSArray])
+        case "button": return rowReply(["AXRole": "AXButton" as NSString, "AXDescription": "Save" as NSString])
         default: return .failure(AXReadFailure(kind: "failure"))
         }
     }
@@ -119,6 +125,126 @@ private typealias FileRowRead = Result<[String: AnyObject], AXReadFailure>
     #expect(info.incomplete == nil)
     #expect(info.texts.isEmpty)
     #expect(info.saveButton == "button")
+}
+
+private let rowLabels = ["AXValue", "AXTitle", "AXDescription"]
+
+@Test func rowVisitsChildrenOnceAfterUnusedLabelFailure() {
+    for role in ["AXTextArea", "AXGroup"] {
+        for label in rowLabels {
+            var visits: [String] = []
+            let info = readFileRow("root") { node, names -> FileRowRead in
+                visits.append(node)
+                if node == "root" {
+                    #expect(names == ["AXChildren"])
+                    return rowReply(["AXChildren": ["area"] as NSArray])
+                }
+                #expect(names == ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"])
+                switch node {
+                case "area":
+                    return rowReply([
+                        "AXRole": role as NSString, "AXChildren": ["text", "nested"] as NSArray,
+                    ], [AXReadFailure(kind: "failure", attribute: label)])
+                case "text":
+                    return rowReply(["AXRole": "AXStaticText" as NSString, "AXValue": "sample" as NSString])
+                case "nested":
+                    return rowReply(["AXRole": "AXRow" as NSString, "AXChildren": ["ignored"] as NSArray])
+                default: return .failure(AXReadFailure(kind: "failure"))
+                }
+            }
+            #expect(visits == ["root", "area", "text", "nested"])
+            #expect(info.complete)
+            #expect(info.texts == ["sample"])
+        }
+    }
+}
+
+@Test func rowKeepsStrictLabelsAndOtherErrors() {
+    for label in rowLabels {
+        for (role, error) in [
+            ("AXStaticText", "failure"), ("AXButton", "failure"), (nil, "failure"),
+            ("AXTextArea", "cannot complete"), ("AXTextArea", "invalid element"),
+            ("AXGroup", "malformed AX error"), ("AXGroup", "other code 1234"),
+        ] as [(String?, String)] {
+            let info = readFileRow("root") { node, _ -> FileRowRead in
+                if node == "root" { return rowReply(["AXChildren": ["child"] as NSArray]) }
+                var values: [String: AnyObject] = [:]
+                values["AXRole"] = role as NSString?
+                return rowReply(values, [AXReadFailure(kind: error, attribute: label)])
+            }
+            var expected = [
+                "reason": "attribute_failed", "attribute": label,
+                "error": error == "other code 1234" ? "other" : error,
+            ]
+            expected["role"] = role
+            #expect(info.incomplete == expected)
+        }
+    }
+}
+
+@Test func rowReportsFirstRemainingFailureInRequestOrder() {
+    let area = ["AXRole": "AXTextArea" as NSString]
+    let unused = rowLabels.map { AXReadFailure(kind: "failure", attribute: $0) }
+    let children = AXReadFailure(kind: "failure", attribute: "AXChildren")
+    let timeout = AXReadFailure(kind: "cannot complete", attribute: "AXTitle")
+    let cases: [(FileRowRead, [String: String])] = [
+        (.failure(AXReadFailure(kind: "failure")), ["reason": "request_failed", "error": "failure"]),
+        (rowReply([:], [AXReadFailure(kind: "failure", attribute: "AXRole")] + unused),
+         ["reason": "attribute_failed", "attribute": "AXRole", "error": "failure"]),
+        (rowReply(area, unused + [children]),
+         ["reason": "attribute_failed", "role": "AXTextArea", "attribute": "AXChildren", "error": "failure"]),
+        (rowReply(area, [unused[0], timeout, children]),
+         ["reason": "attribute_failed", "role": "AXTextArea", "attribute": "AXTitle", "error": "cannot complete"]),
+        (rowReply(["AXRole": "AXTextArea" as NSString, "AXChildren": NSNull()], unused),
+         ["reason": "invalid_children", "role": "AXTextArea", "attribute": "AXChildren"]),
+    ]
+    for (reply, expected) in cases {
+        let info = readFileRow("root") { node, _ -> FileRowRead in
+            switch node {
+            case "root": return rowReply(["AXChildren": ["area", "button"] as NSArray])
+            case "button": return rowReply(["AXRole": "AXButton" as NSString, "AXTitle": "Save" as NSString])
+            default: return reply
+            }
+        }
+        #expect(info.incomplete == expected)
+        #expect(info.saveButtons == ["button"])
+        #expect(info.saveButton == nil)
+    }
+}
+
+@Test func rowChecksFileLabelsAndSaveButtonsAcrossTextArea() {
+    for (inside, beside) in [(true, false), (false, true), (true, true)] {
+        let info = readFileRow("root") { node, _ -> FileRowRead in
+            switch node {
+            case "root":
+                let kids = ["sender", "area", "size"] + (beside ? ["outside"] : [])
+                return rowReply(["AXChildren": kids as NSArray])
+            case "area":
+                let kids = ["sample.pdf", "open"] + (inside ? ["inside"] : [])
+                return rowReply([
+                    "AXRole": "AXTextArea" as NSString, "AXChildren": kids as NSArray,
+                ], [AXReadFailure(kind: "failure", attribute: "AXDescription")])
+            case "open", "inside", "outside":
+                let title = node == "open" ? "Open" : "Save"
+                return rowReply(["AXRole": "AXButton" as NSString, "AXTitle": title as NSString])
+            default:
+                let text = node == "size" ? "Size: 4 KB" : node
+                return rowReply(["AXRole": "AXStaticText" as NSString, "AXValue": text as NSString])
+            }
+        }
+        #expect(info.complete)
+        #expect(info.texts == ["sender", "sample.pdf", "Size: 4 KB"])
+        #expect(matchesSaveTarget(texts: info.texts, name: "sample.pdf", size: "4 KB"))
+        #expect(!matchesSaveTarget(texts: info.texts, name: "other.pdf", size: "4 KB"))
+        #expect(!matchesSaveTarget(texts: info.texts, name: "sample.pdf", size: "5 KB"))
+        if inside && beside {
+            #expect(info.buttons == ["Open", "Save", "Save"])
+            #expect(info.saveButton == nil)
+        } else {
+            #expect(info.buttons == ["Open", "Save"])
+            #expect(info.saveButton == (inside ? "inside" : "outside"))
+        }
+    }
 }
 
 @Test func saveChecksBothFileLabelsAndRejectsLegacyArguments() {

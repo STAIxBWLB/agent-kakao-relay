@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- File collection now continues through a text area when only an unused label returns `failure`. Unreadable children still block Save for that row. Check pending attachments before upgrading. A newly completed pass can advance the last-read date and mark requests outside the loaded range `unavailable`.
+
 - Skip a duplicate when a text row has a date separator but no clock and matches a stored message with a known time that day. Unmatched rows still use the read time.
 
 - Treat `3:55 PM, Unread 7` as the message time and `Unread 7` as a count. Both stay out of sender names. Preview older records with `repair-senders`. Messages with a count alone stay in place.

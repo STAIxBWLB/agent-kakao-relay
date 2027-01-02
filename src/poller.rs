@@ -3941,7 +3941,8 @@ pub(crate) mod tests {
     /// `<driver>.status`, else `READY_STATUS`; its `read` prints
     /// `<driver>.read.<room>.once` once (then removes it), else
     /// `<driver>.read.<room>` when that file exists, else the one-to-one
-    /// fixture retitled to the room; its `chats` prints
+    /// fixture retitled to the room; its `rows` prints `<driver>.rows`
+    /// when present; its `chats` prints
     /// `<driver>.chats.<n>` on its n-th call when that file exists, else
     /// `<driver>.chats` (exit 1 when it is an error), seeded with each room
     /// once; its `expand` prints the next line of `<driver>.expand.seq`
@@ -3991,6 +3992,8 @@ case "$1" in
     if [ -f "$reply.once" ]; then cat "$reply.once"; rm "$reply.once"
     elif [ -f "$reply" ]; then cat "$reply"
     else sed "s/Sample Buddy/$2/g" '{}'; fi ;;
+  rows)
+    if [ -f "$0.rows" ]; then cat "$0.rows"; fi ;;
   chats)
     n=$(( $(cat "$0.chats.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.chats.n"
     reply="$0.chats.$n"; [ -f "$reply" ] || reply="$0.chats"
@@ -11884,7 +11887,7 @@ esac
         dir: &Path,
         config: &Config,
         client: &KakaoClient,
-        ui: ClockFileUi,
+        ui: impl RoomFileUi + 'static,
         honor_pause: bool,
     ) -> RoomCycleCount {
         TEST_TODAY.with(|today| today.set(Some(day(MONDAY.0, MONDAY.1))));
@@ -11993,6 +11996,72 @@ esac
         assert_eq!(lines.lines().count(), 1);
         let saved: serde_json::Value = serde_json::from_str(&lines).unwrap();
         assert!(saved["message_id"].is_string());
+    }
+
+    #[test]
+    fn text_and_handled_files_advance_last_read_only_when_every_row_is_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client, _) = dialog_rig(dir, &["Quiet"]);
+        let driver = client.driver();
+        let dump = include_str!("../fixtures/native/file-and-link.json")
+            .replace("샘플 자료방", "Quiet")
+            .replace("회의자료_초안.pdf", "sample-a.pdf")
+            .replace("박마루", "Sample A")
+            .replace("9/25/2026", "9/25/2099");
+        std::fs::write(format!("{}.read.Quiet", driver.display()), dump).unwrap();
+        seed_last_read(dir);
+        let mut ring = files::FileRing::load(dir);
+        let key = files::file_key(
+            "Quiet",
+            Some("Sample A"),
+            Some("오후 3:13"),
+            "sample-a.pdf",
+            "1.2MB",
+        );
+        ring.record("Quiet", &key);
+        ring.save(dir).unwrap();
+
+        // Even with no visible Save, unread children could hide a file.
+        // The next pass reads the same text row completely.
+        let file = serde_json::json!({
+            "index": 0, "buttons": ["Save"], "has_save": true, "complete": true,
+            "texts": ["Sample A", "sample-a.pdf", "Expiry : ~9/25/2099", "Size: 1.2MB", "오후 3:13"]
+        });
+        let tail = r#"{"index":2,"texts":["오후 3:22"],"has_save":false,"complete":true}"#;
+        for (complete, expected) in [(false, day(11, 20)), (true, day(MONDAY.0, MONDAY.1))] {
+            let mut text = serde_json::json!({
+                "index": 1, "texts": ["오후 3:20"], "has_save": false, "complete": complete
+            });
+            if !complete {
+                text["incomplete"] = serde_json::json!({
+                    "reason": "attribute_failed", "role": "AXTextArea",
+                    "attribute": "AXChildren", "error": "failure"
+                });
+            }
+            std::fs::write(
+                format!("{}.rows", driver.display()),
+                format!("{file}\n{text}\n{tail}\n"),
+            )
+            .unwrap();
+            let ui = files::AxHelperUi {
+                binary: driver.to_path_buf(),
+                snapshot_dir: None,
+                accept_nonfriend_warning: false,
+            };
+            let room = files_shadow_cycle(dir, &config, &client, ui, false);
+            assert!(room.error.is_none(), "{room:?}");
+            assert_eq!((room.read, room.files, room.files_failed), (3, 0, 0));
+            assert_eq!(
+                state::LastRead::load(dir).date_of("quiet", "Quiet"),
+                Some(expected)
+            );
+        }
+        assert_eq!(log_count(dir, "listed=1 already=1"), 2);
+        assert_eq!(log_count(dir, "row 1 skipped (incomplete row)"), 1);
+        assert!(!driver_args(driver)
+            .iter()
+            .any(|line| line.starts_with("press-save ")));
     }
 
     /// A read that starts before midnight and whose files pass ends after it
