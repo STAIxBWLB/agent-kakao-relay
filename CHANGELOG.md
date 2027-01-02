@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- If Finder is in front when a photo download starts, the driver activates KakaoTalk once and waits up to two seconds. A timeout reports `[REFUSED]` with `Failed check: return from Finder.` The room, transcript fingerprint and later foreground checks still apply.
+- If Finder is in front when a photo download starts, the driver activates KakaoTalk once and waits up to two seconds. If the system-wide focus read fails, the driver checks KakaoTalk directly and checks Finder only when KakaoTalk reports it is in the background. A timeout reports `[REFUSED]` with `Failed check: return from Finder.` The room, transcript fingerprint and later foreground checks still apply.
 - On KakaoTalk 26.11.0 in English, one `download-photo` call with `v0.4.1-rc.8` saved one received photo. Finder came to the front afterwards (#130). Message linking, several photo downloads in one read and the photo warning for non-friends remain unverified in live use.
 
 - Verify `Download` and focused photo menu items by direct membership in the menu. KakaoTalk can report a different parent for the same item. Photo menu refusals and unconfirmed closures now name the first failed check. The driver closed a received photo's menu in a live diagnostic run.

@@ -1936,6 +1936,73 @@ private func photoStateRead(_ state: MenuState?) -> Result<MenuState, PhotoCheck
     }
 }
 
+@Test func photoSystemFocusIsFinalEvenWhenTheBundleIsMissing() {
+    let cases: [(pid_t, String?, PhotoStart)] = [
+        (1, nil, .proceed),
+        (2, "com.apple.finder", .activate),
+        (3, "org.example.editor", .refuse),
+        (3, nil, .refuse),
+    ]
+    for (pid, bundle, expected) in cases {
+        var reads: [String] = []
+        let focus = PhotoFocus.identify(
+            kakaoPID: 1,
+            focusedPID: { reads.append("focus"); return pid },
+            bundleID: { app in
+                #expect(app == pid)
+                reads.append("bundle")
+                return bundle
+            },
+            finderPID: { _ in reads.append("lookup"); return 2 },
+            frontmost: { _ in reads.append("front"); return true as NSNumber })
+        #expect(photoStart(focus) == expected)
+        #expect(reads == (pid == 1 ? ["focus"] : ["focus", "bundle"]))
+    }
+}
+
+@Test func photoFallbackRequiresStrictFrontmostValuesInOrder() {
+    let yes = true as NSNumber
+    let no = false as NSNumber
+    func check(
+        _ kakao: AnyObject?, _ finder: AnyObject?, running: Bool = true,
+        expected: PhotoStart, reads: [String]
+    ) {
+        var trace: [String] = []
+        let focus = PhotoFocus.identify(
+            kakaoPID: 1,
+            focusedPID: { trace.append("focus"); return nil },
+            bundleID: { _ in trace.append("bundle"); return nil },
+            finderPID: { identifier in
+                #expect(identifier == "com.apple.finder")
+                trace.append("lookup")
+                return running ? 2 : nil
+            },
+            frontmost: { pid in
+                #expect(pid == 1 || pid == 2)
+                trace.append(pid == 1 ? "kakao" : "finder")
+                return pid == 1 ? kakao : finder
+            })
+        #expect(trace == reads)
+        var actions: [String] = []
+        let failure = photoForegroundFailure(
+            focus, activate: { actions.append("activate") },
+            wait: { _ in actions.append("wait"); return true })
+        #expect(failure == (expected == .refuse ? PhotoCheck.foreground : nil))
+        #expect(actions == (expected == .activate ? ["activate", "wait"] : []))
+    }
+    let kakaoOnly = ["focus", "kakao"]
+    let both = kakaoOnly + ["lookup", "finder"]
+    check(yes, yes, expected: .proceed, reads: kakaoOnly)
+    check(no, yes, expected: .activate, reads: both)
+    check(no, no, expected: .refuse, reads: both)
+    check(no, yes, running: false, expected: .refuse, reads: kakaoOnly + ["lookup"])
+    // NSNumber 0 and 1 can bridge to Bool, but neither is a CFBoolean.
+    for invalid: AnyObject? in [nil, 0 as NSNumber, 1 as NSNumber, "true" as NSString] {
+        check(invalid, yes, expected: .refuse, reads: kakaoOnly)
+        check(no, invalid, expected: .refuse, reads: both)
+    }
+}
+
 @Test func photoReturnFromFinderTimesOutWithoutTryingAgain() {
     var activations = 0
     var waits: [Double] = []

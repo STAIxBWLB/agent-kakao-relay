@@ -1804,6 +1804,30 @@ public enum PhotoCheck: String, Error, CaseIterable {
 
 public enum PhotoFocus {
     case kakao, other(String), unreadable
+
+    fileprivate static let finderID = "com.apple.finder"
+
+    /// A readable focused PID is decisive. Only a missing PID permits
+    /// app-specific reads, and only an explicit false permits checking Finder.
+    public static func identify(
+        kakaoPID: pid_t, focusedPID: () -> pid_t?, bundleID: (pid_t) -> String?,
+        finderPID: (String) -> pid_t?, frontmost: (pid_t) -> AnyObject?
+    ) -> PhotoFocus {
+        if let pid = focusedPID() {
+            if pid == kakaoPID { return .kakao }
+            guard let bundle = bundleID(pid) else { return .unreadable }
+            return .other(bundle)
+        }
+
+        func flag(_ pid: pid_t) -> Bool? {
+            guard let value = frontmost(pid), CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+            return value as? Bool
+        }
+        guard let kakao = flag(kakaoPID) else { return .unreadable }
+        if kakao { return .kakao }
+        guard let pid = finderPID(finderID), flag(pid) == true else { return .unreadable }
+        return .other(finderID)
+    }
 }
 
 enum PhotoStart {
@@ -1813,7 +1837,7 @@ enum PhotoStart {
 func photoStart(_ focus: PhotoFocus) -> PhotoStart {
     switch focus {
     case .kakao: return .proceed
-    case .other("com.apple.finder"): return .activate
+    case .other(PhotoFocus.finderID): return .activate
     case .other, .unreadable: return .refuse
     }
 }

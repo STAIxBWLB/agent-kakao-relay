@@ -2142,16 +2142,24 @@ private func photoEscape(_ pid: pid_t) -> (() -> Void)? {
     }
 }
 
-/// Classify one live focus read. A missing AXFocusedApplication cannot
-/// authorize a photo command, even if AXFrontmost would be available.
+/// The system-wide focus read can fail while Finder is in front.
+/// Fall back to live AX flags only when no focused PID was readable.
 private func initialPhotoFocus(_ running: NSRunningApplication) -> PhotoFocus {
-    var pid: pid_t = 0
-    guard let focused = axElement(attribute(AXUIElementCreateSystemWide(), "AXFocusedApplication")),
-        AXUIElementGetPid(focused, &pid) == .success
-    else { return .unreadable }
-    if pid == running.processIdentifier { return .kakao }
-    guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return .unreadable }
-    return .other(bundle)
+    PhotoFocus.identify(
+        kakaoPID: running.processIdentifier,
+        focusedPID: {
+            var pid: pid_t = 0
+            guard let focused = axElement(attribute(AXUIElementCreateSystemWide(), "AXFocusedApplication")),
+                AXUIElementGetPid(focused, &pid) == .success
+            else { return nil }
+            return pid
+        },
+        bundleID: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+        finderPID: { identifier in
+            NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                .first { $0.bundleIdentifier == identifier }?.processIdentifier
+        },
+        frontmost: { attribute(AXUIElementCreateApplication($0), "AXFrontmost") })
 }
 
 /// Menu input is scoped to a single, reverified image. No coordinate click,

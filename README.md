@@ -427,7 +427,9 @@ A photo is eligible for download only if it is the sole content of a newly recor
 
 The room budget limits when a new download may start. After the driver replies, the relay waits up to 60 seconds for one new file to stay unchanged for 3 seconds. Only the last photo in a room can extend the pass beyond the budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including unavailable or deferred file capture, an incomplete transcript, photos outside the read window, the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
 
-At the start of each photo download, including the first, the driver checks which app is in front. If KakaoTalk is already in front, it continues. If Finder is in front (bundle ID exactly `com.apple.finder`), the driver activates KakaoTalk once and waits up to two seconds without input. A timeout returns `[REFUSED]` with `Failed check: return from Finder.` Any other app or an unreadable result causes a refusal without activation.
+At the start of each photo download, including the first, the driver checks which app is in front. If macOS reports a focused process, only that result counts. If the process cannot be read, the driver asks KakaoTalk whether it is in front. Only a definite "no" lets it check Finder directly.
+
+If KakaoTalk is already in front, the driver continues. If it confirms Finder (bundle ID exactly `com.apple.finder`), it activates KakaoTalk once and waits up to two seconds without input. A timeout returns `[REFUSED]` with `Failed check: return from Finder.` The driver refuses without activation if another app is in front or it cannot identify the foreground app.
 
 Before opening the menu, the driver requires the same room to have focus and the fingerprint of all rows to match the original read. The driver never raises or switches room windows to pass these checks. If Finder comes forward later in the same command, the next foreground check blocks input.
 
