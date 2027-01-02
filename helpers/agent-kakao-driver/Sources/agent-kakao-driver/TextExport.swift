@@ -37,8 +37,13 @@ private func verifiedTarget<T: Equatable>(_ step: ExportStep, _ read: @escaping 
 func commandExportCheck(_ arguments: [String]) -> Never {
     let refusal = "[REFUSED] Cannot confirm that settings, sheets and menus are closed."
     guard arguments.isEmpty, AXIsProcessTrusted() else { fail(refusal) }
-    let app = runningKakao().map { appElement($0, timeout: nativeMessagingTimeout) }
-    switch exportCheck(app: app, read: strictAttrs, decode: { axElement($0) }) {
+    let running = runningKakao()
+    let app = running.map { appElement($0, timeout: nativeMessagingTimeout) }
+    let walk = exportCheck(app: app, read: strictAttrs, decode: { axElement($0) })
+    let result = exportCheckWithPopups(walk, pid: running.map { Int($0.processIdentifier) }) {
+        CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+    }
+    switch result {
     case .clear: emit(["clear": true])
     case .open: emit(["clear": false])
     case .backgroundEmpty: emit(["background_empty": true])

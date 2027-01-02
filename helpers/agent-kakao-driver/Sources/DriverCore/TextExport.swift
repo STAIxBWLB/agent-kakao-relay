@@ -57,6 +57,15 @@ public enum ExportCheck: Equatable {
     case clear, open, incomplete, backgroundEmpty
 }
 
+/// The standalone check skips transcript rows, where a photo menu can remain open.
+public func exportCheckWithPopups(
+    _ walk: ExportCheck, pid: Int?, windows: () -> [[String: Any]]?
+) -> ExportCheck {
+    guard walk == .clear, let pid else { return walk }
+    guard let popups = popupNumbers(windows(), pid: pid, forPhoto: false) else { return .incomplete }
+    return popups.isEmpty ? .clear : .open
+}
+
 /// Inspect roles and child links only. In particular, a Menu button can own
 /// an AXMenu without adding a window or changing the focused element.
 public func exportCheck<Element: Equatable>(
