@@ -728,12 +728,36 @@ private func elementList<Element>(_ attributes: [String: AnyObject]?, key: Strin
 public struct AXReadFailure: Error {
     public let kind: String
     let attribute: String?
-    let role: String?
 
-    public init(kind: String, attribute: String? = nil, role: String? = nil) {
+    public init(kind: String, attribute: String? = nil) {
         self.kind = kind
         self.attribute = attribute
-        self.role = role
+    }
+}
+
+/// Values and per-attribute errors in request order from one successful AX call.
+public struct AXAttributeBatch {
+    public let values: [String: AnyObject]
+    private let failures: [AXReadFailure]
+
+    public init(values: [String: AnyObject], failures: [AXReadFailure]) {
+        self.values = values
+        self.failures = failures
+    }
+
+    // Only static text and buttons supply labels. Keep looking for a later
+    // error in the same reply, especially a failed child list.
+    fileprivate var firstRowFailure: AXReadFailure? {
+        guard let role = values["AXRole"] as? String, !role.isEmpty,
+            role != "AXStaticText", role != "AXButton"
+        else { return failures.first }
+        return failures.first { failure in
+            guard failure.kind == "failure" else { return true }
+            switch failure.attribute {
+            case "AXValue", "AXTitle", "AXDescription": return false
+            default: return true
+            }
+        }
     }
 }
 
@@ -776,19 +800,23 @@ public struct RowInfo<Element> {
 /// own entry in the flattened list and owns its texts and its Save button, so
 /// crediting them to the parent too would double-count the attachment.
 public func readFileRow<Element>(
-    _ row: Element, read: (Element, [String]) -> Result<[String: AnyObject], AXReadFailure>
+    _ row: Element, read: (Element, [String]) -> Result<AXAttributeBatch, AXReadFailure>
 ) -> RowInfo<Element> {
     var info = RowInfo<Element>()
     func attributes(_ element: Element, root: Bool = false) -> [String: AnyObject]? {
         switch read(element, root ? ["AXChildren"] : rowAttributes) {
-        case .success(let attrs): return attrs
-        case .failure(let failure):
-            let reason = failure.attribute == nil ? "request_failed" : "attribute_failed"
+        case .success(let batch):
+            guard let failure = batch.firstRowFailure else { return batch.values }
             info.fail(
-                root ? "row_children_" + reason : reason, role: root ? "AXRow" : failure.role,
+                root ? "row_children_attribute_failed" : "attribute_failed",
+                role: root ? "AXRow" : batch.values["AXRole"] as? String,
                 attribute: root ? "AXChildren" : failure.attribute, error: failure.kind)
-            return nil
+        case .failure(let failure):
+            info.fail(
+                root ? "row_children_request_failed" : "request_failed", role: root ? "AXRow" : nil,
+                attribute: root ? "AXChildren" : nil, error: failure.kind)
         }
+        return nil
     }
     func walk(_ elements: [Element], depth: Int) {
         if depth > 6 {
