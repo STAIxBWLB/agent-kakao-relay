@@ -2116,6 +2116,32 @@ func rowItems(
     }
 }
 
+private func photoPopups(_ pid: pid_t) -> Set<Int>? {
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+    return photoPopupNumbers(windows as? [[String: Any]], pid: Int(pid))
+}
+
+private func photoActions(_ element: AXUIElement) -> [String]? {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(element, &names) == .success else { return nil }
+    return names as? [String]
+}
+
+/// Build both events before the last checks. Escape can hide a room when
+/// its popup has already closed. Never post to the global event stream.
+private func photoEscape(_ pid: pid_t) -> (() -> Void)? {
+    guard let source = CGEventSource(stateID: .combinedSessionState),
+        let down = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true),
+        let up = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)
+    else { return nil }
+    down.flags = []
+    up.flags = []
+    return {
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
+}
+
 /// Menu input is scoped to a single, reverified image. No coordinate click,
 /// global shortcut, warning acceptance, retry, or search for another image.
 func commandDownloadPhoto(_ args: Args) {
@@ -2148,108 +2174,118 @@ func commandDownloadPhoto(_ args: Args) {
     else { fail("[REFUSED] photo transcript changed since the read") }
 
     guard let shownTitle = readWindowTitle(window) else { fail("[REFUSED] the room window's title cannot be read") }
-    func safe() -> Bool {
-        kakaoFrontmost(running) && isKeyWindow(window, of: app)
-            && readWindowTitle(window) == shownTitle && dialogGuard(window, in: app) == nil
+    let pid = running.processIdentifier
+    let actions = photoActions(image)
+    // Cross-check the reverse link here and direct child membership in
+    // each subsequent row read. Never walk up to a more distant ancestor.
+    let parent = actions?.contains("AXShowMenu") == false ? axElement(attribute(image, "AXParent")) : nil
+    let cell = parent.flatMap { parent in items.first { CFEqual($0.element, parent) && $0.item.role == "AXCell" } }
+    let target: AXUIElement
+    switch photoMenuTarget(
+        items: items.map(\.item), imageActions: actions, parentRole: cell?.item.role,
+        parentActions: cell.flatMap { photoActions($0.element) })
+    {
+    case .image: target = image
+    case .cell:
+        guard let cell else { fail("[REFUSED] cannot verify the photo cell") }
+        target = cell.element
+    case nil: fail("[REFUSED] no verified photo menu action")
     }
-    // Limit menu discovery to this bubble and the app's focused menu.
-    func menus() -> [AXUIElement]? {
-        // A failed lookup must never masquerade as a verified empty menu list.
-        guard let row = try? readAttrs(rows[index], ["AXChildren"], strict: true).get(),
-            let roots = row["AXChildren"] as? [AXUIElement],
-            let imageAttrs = try? readAttrs(image, ["AXChildren"], strict: true).get(),
-            let imageChildren = rowChildren(imageAttrs, as: AXUIElement.self),
-            let focus = try? readAttrs(app, ["AXFocusedUIElement"], strict: true).get()
-        else { return nil }
-        var found: [AXUIElement] = []
-        for element in roots + imageChildren {
-            guard let kind = text(element, "AXRole"), !kind.isEmpty else { return nil }
-            if kind == "AXMenu" { found.append(element) }
-        }
+
+    func safe() -> Bool {
+        photoInputSafe(
+            sameRoom: readWindowTitle(window) == shownTitle, dialogFree: dialogGuard(window, in: app) == nil,
+            focused: isKeyWindow(window, of: app), front: kakaoFrontmost(running))
+    }
+    typealias State = PhotoMenuState<AXUIElement>
+    func menuState(requireImage: Bool = false) -> State? {
+        guard let focus = strictAttrs(app, ["AXFocusedUIElement"]) else { return nil }
+        var focusedMenu: AXUIElement?
         if let value = focus["AXFocusedUIElement"] {
-            guard let focused = axElement(value), let kind = text(focused, "AXRole"), !kind.isEmpty
-            else { return nil }
-            let menu: AXUIElement
+            guard let focused = axElement(value), let kind = text(focused, "AXRole") else { return nil }
             switch kind {
-            case "AXMenu": menu = focused
+            case "AXMenu": focusedMenu = focused
             case "AXMenuItem":
                 guard let parent = axElement(attribute(focused, "AXParent")), role(parent) == "AXMenu"
                 else { return nil }
-                menu = parent
-            default: return found
+                focusedMenu = parent
+            default: break
             }
-            if !found.contains(where: { CFEqual($0, menu) }) { found.append(menu) }
         }
-        return found
+        let menus = photoMenus(
+            row: rows[index], focusedMenu: focusedMenu, requiredImage: requireImage ? image : nil,
+            parentCell: requireImage ? cell?.element : nil
+        ) { element in
+            guard let attrs = strictAttrs(element, ["AXRole", "AXChildren"]),
+                let kind = attrs["AXRole"] as? String,
+                !CFEqual(element, rows[index]) || attrs["AXChildren"] != nil,
+                let kids = rowChildren(attrs, as: AXUIElement.self)
+            else { return nil }
+            return (kind, kids)
+        }
+        return State(menus: menus, popups: photoPopups(pid))
     }
-    guard safe(), menus()?.isEmpty == true else { fail("[REFUSED] a menu or dialog may be open") }
-    var shown: [AXUIElement] = []
+
+    // Read direct entries, including separators and non-leaf headings.
+    // A failed read or wrong type cannot establish that Download is absent.
+    func entries(_ menu: AXUIElement) -> (buttons: [AXUIElement], items: [PhotoMenuItem])? {
+        guard let buttons = strictAttrs(menu, ["AXChildren"])?["AXChildren"] as? [AXUIElement]
+        else { return nil }
+        var items: [PhotoMenuItem] = []
+        for button in buttons {
+            guard let attrs = strictAttrs(button, ["AXRole", "AXTitle", "AXEnabled", "AXChildren"]),
+                let kids = rowChildren(attrs, as: AXUIElement.self),
+                let item = PhotoMenuItem(attributes: attrs, leaf: kids.isEmpty)
+            else { return nil }
+            items.append(item)
+        }
+        return (buttons, items)
+    }
+
+    guard menuState(requireImage: true)?.clear == true, safe(), photoPopups(pid)?.isEmpty == true else {
+        fail("[REFUSED] a menu or dialog may be open")
+    }
+    var opened: State?
     var verifiedAbsent = false
-    var buttons: [AXUIElement] = []
+    var listed: (buttons: [AXUIElement], items: [PhotoMenuItem])?
     let result = usePhotoMenu(
         show: {
-            let status = AXUIElementPerformAction(image, "AXShowMenu" as CFString)
-            _ = waitFor(1) {
-                let visible = menus()
-                verifiedAbsent = photoMenuDefinitelyAbsent(
-                    actionUnsupported: status == .actionUnsupported, menuCount: visible?.count)
-                shown = visible ?? []
-                return status == .actionUnsupported || !shown.isEmpty
+            let status = AXUIElementPerformAction(target, "AXShowMenu" as CFString)
+            if status == .actionUnsupported {
+                verifiedAbsent = photoMenuDefinitelyAbsent(actionUnsupported: true, state: menuState())
+                return false
             }
-            return status == .success && shown.count == 1
+            opened = openedPhotoMenu(read: { menuState() }, until: { waitFor(1, $0) })
+            return status == .success && opened != nil
         },
         items: {
-            guard let list = checkedAttrs(shown[0], ["AXChildren"])?["AXChildren"] as? [AXUIElement]
-            else { return nil }
-            buttons = list
-            var entries: [(String, Bool)] = []
-            for element in list {
-                guard let attrs = checkedAttrs(element, ["AXRole", "AXTitle", "AXEnabled"]),
-                    attrs["AXRole"] as? String == "AXMenuItem"
-                else { return nil }
-                entries.append((attrs["AXTitle"] as? String ?? "", attrs["AXEnabled"] as? Bool == true))
-            }
-            return entries
+            guard let menu = opened?.menu else { return nil }
+            listed = entries(menu)
+            return listed?.items
         },
-        press: { target in
-            let button = buttons[target]
-            guard safe(), let current = menus(), current.count == 1, CFEqual(shown[0], current[0]),
-                let parent = axElement(attribute(button, "AXParent")), CFEqual(parent, shown[0]),
-                role(button) == "AXMenuItem", text(button, "AXTitle") == "Download",
-                attribute(button, "AXEnabled") as? Bool == true,
-                let attrs = try? readAttrs(button, ["AXChildren"], strict: true).get(),
-                rowChildren(attrs, as: AXUIElement.self)?.isEmpty == true
+        press: { index in
+            guard let opened, let menu = opened.menu, let popup = opened.popup,
+                menuState(requireImage: true) == opened, let listed, let fresh = entries(menu),
+                fresh.items == listed.items, fresh.buttons == listed.buttons,
+                let parent = axElement(attribute(fresh.buttons[index], "AXParent")), CFEqual(parent, menu),
+                safe(), photoPopups(pid) == [popup]
             else { return .notPressed }
-            return AXUIElementPerformAction(button, "AXPress" as CFString) == .success
+            return AXUIElementPerformAction(fresh.buttons[index], "AXPress" as CFString) == .success
                 ? .succeeded : .failed
         },
         closeAndVerify: {
-            // AXCancel only the menu opened by this action, never its window.
-            guard !shown.isEmpty else { return verifiedAbsent }
-            func gone() -> Bool {
-                guard menus()?.isEmpty == true else { return false }
-                return shown.allSatisfy { menu in
-                    var value: CFTypeRef?
-                    return AXUIElementCopyAttributeValue(menu, "AXRole" as CFString, &value) == .invalidUIElement
-                        || attribute(menu, "AXVisible") as? Bool == false
-                }
-            }
-            if waitFor(0.3, gone) { return true }
-            for menu in shown where role(menu) == "AXMenu" {
-                _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
-            }
-            return waitFor(1, gone)
+            guard let opened, let popup = opened.popup else { return verifiedAbsent }
+            let send = photoEscape(pid)
+            return closePhotoMenu(
+                opened: opened, read: { menuState() },
+                safe: { send != nil && safe() && photoPopups(pid) == [popup] },
+                escape: { send?() }, until: waitFor)
         })
-    switch result {
-    case .downloaded:
-        guard dialogGuard(window, in: app) == nil else {
-            fail("[PHOTO_UNKNOWN] check the download warning. No dialog was answered.")
-        }
-        emit(["ok": true, "menu_closed": true])
-    case .refused: fail("[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing.")
-    case .uncertain: fail("[PHOTO_UNKNOWN] verify the download before collecting again")
-    case .stuck: fail("[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing.")
+    if let error = result.error { fail(error) }
+    guard dialogGuard(window, in: app) == nil else {
+        fail("[PHOTO_UNKNOWN] check the download warning. No dialog was answered.")
     }
+    emit(["ok": true, "menu_closed": true])
 }
 
 /// `expand`: the contract is in the header comment above.

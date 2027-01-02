@@ -1899,6 +1899,229 @@ let longHash = sha256Hex(longPreview)
     #expect(original != photoFingerprint([["index": 8, "role": "AXImage", "y": 20]]))
 }
 
+private func photoEntries(_ items: [(String, Bool)]) -> [PhotoMenuItem] {
+    items.map { PhotoMenuItem($0.0, enabled: $0.1, leaf: true) }
+}
+
+private typealias MenuState = PhotoMenuState<String>
+
+@Test func photoMenuTargetsOnlyTheVerifiedPhotoOrItsDirectCell() {
+    let image = RowItem(role: "AXImage", frame: (30, 20, 150, 100))
+    let show = ["AXShowMenu"]
+    func target(_ imageActions: [String]?, _ parent: String?, _ cellActions: [String]?,
+        extra: [RowItem] = []) -> PhotoMenuTarget?
+    {
+        photoMenuTarget(
+            items: [image] + extra, imageActions: imageActions,
+            parentRole: parent, parentActions: cellActions)
+    }
+    #expect(target(show, nil, nil) == .image)
+    #expect(target(show, "AXCell", show) == .image)
+    #expect(target([], "AXCell", show, extra: [RowItem(role: "AXStaticText")]) == .cell)
+    #expect(target(nil, "AXCell", show) == nil)
+    #expect(target([], "AXCell", []) == nil)
+    #expect(target([], "AXGroup", show) == nil)
+    #expect(target([], "AXCell", show, extra: [image]) == nil)
+    #expect(target([], "AXCell", show, extra: [RowItem(role: "AXTextArea")]) == nil)
+}
+
+@Test func photoMenuUsesOnlyOnScreenPopupIdentifiersForThisProcess() {
+    func window(_ owner: Int, _ layer: Int, _ number: Int) -> [String: Any] {
+        [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: layer,
+         kCGWindowNumber as String: number]
+    }
+    let room = window(7, 0, 1)
+    let popup = window(7, 101, 2)
+    let other = window(8, 101, 3)
+    #expect(photoPopupNumbers([room, other], pid: 7) == [])
+    #expect(photoPopupNumbers([room, other, popup], pid: 7) == [2])
+    #expect(photoPopupNumbers(nil, pid: 7) == nil)
+    #expect(photoPopupNumbers([], pid: 7) == nil)
+    #expect(photoPopupNumbers([room, [:]], pid: 7) == nil)
+    var incomplete = popup
+    incomplete.removeValue(forKey: kCGWindowNumber as String)
+    #expect(photoPopupNumbers([room, incomplete], pid: 7) == nil)
+    let existing = MenuState(menus: [], popups: photoPopupNumbers([room, popup], pid: 7))
+    #expect(existing?.clear == false)
+    #expect(!photoMenuDefinitelyAbsent(actionUnsupported: true, state: existing))
+    #expect(MenuState(menus: ["menu"], popups: [2, 3])?.ambiguous == true)
+    #expect(MenuState(menus: ["menu", "other"], popups: [2])?.ambiguous == true)
+    #expect(MenuState(menus: ["menu"], popups: nil) == nil)
+    #expect(MenuState(menus: nil, popups: []) == nil)
+}
+
+@Test func photoMenuFindsTheMenuBelowTheCellEvenWithApplicationFocus() {
+    let tree: [String: (String, [String])] = [
+        "row": ("AXRow", ["cell"]), "cell": ("AXCell", ["image", "time", "menu"]),
+        "image": ("AXImage", []), "time": ("AXStaticText", []), "menu": ("AXMenu", []),
+    ]
+    for focus in [nil, "menu"] as [String?] {
+        #expect(photoMenus(row: "row", focusedMenu: focus, read: { tree[$0] }) == ["menu"])
+    }
+    let two = photoMenus(row: "row", focusedMenu: "other", read: { tree[$0] })
+    #expect(MenuState(menus: two, popups: [1])?.ambiguous == true)
+    #expect(photoMenus(row: "row", focusedMenu: "menu", read: { $0 == "time" ? nil : tree[$0] }) == nil)
+    var plain = tree
+    plain["cell"] = ("AXCell", ["image", "time"])
+    #expect(photoMenus(row: "row", focusedMenu: "menu", read: { plain[$0] }) == ["menu"])
+}
+
+@Test func photoMenuSearchStopsAtTheMenuAndDoesNotRequireAnImageAfterDownload() {
+    for child in ["unreadable", "submenu"] {
+        var tree: [String: (String, [String])] = [
+            "row": ("AXRow", ["cell"]), "cell": ("AXCell", ["image", "menu"]),
+            "image": ("AXImage", []), "menu": ("AXMenu", ["heading"]),
+            "heading": ("AXMenuItem", [child]), "submenu": ("AXMenu", []),
+        ]
+        var seen: [String] = []
+        func search(_ requireImage: Bool) -> [String]? {
+            photoMenus(
+                row: "row", focusedMenu: nil, requiredImage: requireImage ? "image" : nil,
+                parentCell: requireImage ? "cell" : nil
+            ) { node in
+                seen.append(node)
+                return tree[node]
+            }
+        }
+        #expect(search(true) == ["menu"])
+        #expect(seen == ["row", "cell", "image", "menu"])
+        tree["cell"] = ("AXCell", [])
+        #expect(search(true) == nil)
+        #expect(search(false) == [])
+        tree.removeValue(forKey: "cell")
+        #expect(search(false) == nil)
+    }
+}
+
+@Test func photoMenuAllowsUntitledHeadingsAndSeparatorsButRefusesMalformedFields() {
+    let role = "AXMenuItem" as NSString
+    let separator = PhotoMenuItem(attributes: ["AXRole": role], leaf: true)
+    let heading = PhotoMenuItem(attributes: ["AXRole": role, "AXEnabled": true as NSNumber], leaf: false)
+    #expect(separator == PhotoMenuItem("", enabled: false, leaf: true))
+    #expect(heading == PhotoMenuItem("", enabled: true, leaf: false))
+    let missing = PhotoMenuItem(attributes: ["AXRole": role, "AXTitle": "Download" as NSString], leaf: true)
+    #expect(missing?.enabled == false)
+    #expect(PhotoMenuItem(attributes: ["AXRole": role, "AXTitle": NSNull()], leaf: true) == nil)
+    #expect(PhotoMenuItem(attributes: ["AXRole": role, "AXEnabled": "yes" as NSString], leaf: true) == nil)
+}
+
+@Test func photoMenuWaitsThroughARefreshButNeverUsesStaleProofForEscape() throws {
+    let both = try #require(MenuState(menus: ["menu"], popups: [1]))
+    let clear = try #require(MenuState(menus: [], popups: []))
+    let changed = try #require(MenuState(menus: ["menu"], popups: [2]))
+    let extra = try #require(MenuState(menus: ["menu", "extra"], popups: [1]))
+    func check(_ states: [MenuState?], keys: Int, closed: Bool) {
+        var reads = states.makeIterator()
+        var sent = 0
+        let result = closePhotoMenu(
+            opened: both, read: { reads.next() ?? nil }, safe: { true },
+            escape: { sent += 1 }, until: { _, done in done() || done() })
+        #expect(result == closed)
+        #expect(sent == keys)
+    }
+    check([nil, clear], keys: 0, closed: true)
+    check([both, both, both, nil, clear], keys: 1, closed: true)
+    check([both, nil, both], keys: 0, closed: false)
+    check([nil, nil, both], keys: 0, closed: false)
+    check([both, both, nil, clear], keys: 0, closed: false)
+    check([changed, clear], keys: 0, closed: false)
+    check([extra, clear], keys: 0, closed: false)
+    check([both, both, both, changed, clear], keys: 1, closed: false)
+}
+
+@Test func photoMenuOpenNeedsOneStablePair() throws {
+    let clear = try #require(MenuState(menus: [], popups: []))
+    let tree = try #require(MenuState(menus: ["menu"], popups: []))
+    let popup = try #require(MenuState(menus: [], popups: [1]))
+    let both = try #require(MenuState(menus: ["menu"], popups: [1]))
+    func open(_ states: [MenuState?]) -> MenuState? {
+        var reads = states.makeIterator()
+        return openedPhotoMenu(read: { reads.next() ?? nil }, until: { done in
+            states.contains { _ in done() }
+        })
+    }
+    #expect(open([clear, tree, both]) == both)
+    #expect(open([clear, popup, both]) == both)
+    #expect(open([popup, MenuState(menus: ["menu"], popups: [2])]) == nil)
+    #expect(open([tree, MenuState(menus: ["other"], popups: [1])]) == nil)
+    #expect(open([tree, nil, both]) == both)
+    #expect(open([nil, both]) == both)
+    #expect(open([nil, nil]) == nil)
+    #expect(open([MenuState(menus: ["one", "two"], popups: [1]), both]) == nil)
+    #expect(open([popup, nil, MenuState(menus: ["menu"], popups: [2]), both]) == nil)
+    #expect(open([tree]) == nil)
+    #expect(open([popup]) == nil)
+}
+
+@Test func photoMenuClosureNeedsBothViewsAndGuardsTheOnlyEscape() throws {
+    let clear = try #require(MenuState(menus: [], popups: []))
+    let tree = try #require(MenuState(menus: ["menu"], popups: []))
+    let popup = try #require(MenuState(menus: [], popups: [1]))
+    let both = try #require(MenuState(menus: ["menu"], popups: [1]))
+    // One poll per wait, with a separate fresh observation before Escape.
+    func check(_ states: [MenuState?], allowed: Bool = true, keys: Int, closed: Bool) {
+        var reads = states.makeIterator()
+        var sent = 0
+        let result = closePhotoMenu(
+            opened: both, read: { reads.next() ?? nil }, safe: { allowed },
+            escape: { sent += 1 }, until: { _, done in done() })
+        #expect(result == closed)
+        #expect(sent == keys)
+    }
+    check([clear], keys: 0, closed: true)
+    check([both, clear], keys: 0, closed: true)
+    check([both, both, clear], keys: 1, closed: true)
+    check([both, popup, clear], keys: 1, closed: true)
+    check([tree, tree], keys: 0, closed: false)
+    check([both, tree], keys: 0, closed: false)
+    check([both, nil], keys: 0, closed: false)
+    check([both, MenuState(menus: ["other"], popups: [1])], keys: 0, closed: false)
+    check([both, MenuState(menus: ["menu"], popups: [2])], keys: 0, closed: false)
+    for stale in [nil, both, tree, popup] as [MenuState?] {
+        check([both, both, stale], keys: 1, closed: false)
+    }
+    for missing in 0..<4 {
+        let allowed = photoInputSafe(
+            sameRoom: missing != 0, dialogFree: missing != 1, focused: missing != 2, front: missing != 3)
+        check([both, both], allowed: allowed, keys: 0, closed: false)
+    }
+}
+
+@Test func photoMenuSeparatorsAndHeadingsAreHarmlessAndMissingDownloadIsDistinct() throws {
+    let heading = PhotoMenuItem("", enabled: true, leaf: false)
+    let separator = PhotoMenuItem("", enabled: false, leaf: true)
+    let download = PhotoMenuItem("Download", enabled: true, leaf: true)
+    let submenu = PhotoMenuItem("Download", enabled: true, leaf: false)
+    let cases: [([PhotoMenuItem]?, PhotoMenuResult)] = [
+        ([heading, separator, download], .downloaded), ([heading, separator], .noDownload),
+        ([heading, separator, submenu], .refused), ([submenu, download], .refused), (nil, .refused),
+    ]
+    let opened = try #require(MenuState(menus: ["menu"], popups: [1]))
+    for (entries, expected) in cases {
+        for closes in [false, true] {
+            var shows = 0
+            var presses: [Int] = []
+            var keys = 0
+            let result = usePhotoMenu(
+                show: { shows += 1; return true }, items: { entries },
+                press: { presses.append($0); return .succeeded },
+                closeAndVerify: {
+                    closePhotoMenu(
+                        opened: opened,
+                        read: { keys == 1 && closes ? MenuState(menus: [], popups: []) : opened },
+                        safe: { true }, escape: { keys += 1 }, until: { _, done in done() })
+                })
+            #expect(shows == 1)
+            #expect(presses == (expected == .downloaded ? [2] : []))
+            #expect(keys == 1)
+            #expect(result == (closes ? expected : .stuck))
+        }
+    }
+    #expect(PhotoMenuResult.noDownload.error == "[REFUSED] photo menu has no Download item. Menu closed without pressing.")
+    #expect(PhotoMenuResult.refused.error?.hasPrefix("[REFUSED] could not verify") == true)
+    #expect(PhotoMenuResult.stuck.error?.hasPrefix("[PHOTO_UNKNOWN]") == true)
+}
+
 @Test func photoMenuRefusesAnyAmbiguousDownloadAndAlwaysRunsCleanup() {
     let menus: [[(String, Bool)]?] = [
         nil, [], [("Delete", true)], [("Download", false)], [("Download…", true)],
@@ -1908,10 +2131,15 @@ let longHash = sha256Hex(longPreview)
         var open = false
         var presses = 0
         let result = usePhotoMenu(
-            show: { open = true; return true }, items: { menu },
+            show: { open = true; return true }, items: { menu.map(photoEntries) },
             press: { _ in presses += 1; return .succeeded },
             closeAndVerify: { open = false; return true })
-        #expect(result == .refused)
+        #expect(result.error?.hasPrefix("[REFUSED]") == true)
+        if let menu, !menu.isEmpty, !menu.contains(where: { $0.0 == "Download" }) {
+            #expect(result == .noDownload)
+        } else {
+            #expect(result == .refused)
+        }
         #expect(!open)
         #expect(presses == 0)
     }
@@ -1922,10 +2150,11 @@ let longHash = sha256Hex(longPreview)
         for count in [nil, 0, 1] as [Int?] {
             var presses = 0
             let result = usePhotoMenu(
-                show: { false }, items: { [("Download", true)] },
+                show: { false }, items: { photoEntries([("Download", true)]) },
                 press: { _ in presses += 1; return .succeeded },
                 closeAndVerify: {
-                    photoMenuDefinitelyAbsent(actionUnsupported: unsupported, menuCount: count)
+                    let state = MenuState(menus: count.map { Array(repeating: "menu", count: $0) }, popups: [])
+                    return photoMenuDefinitelyAbsent(actionUnsupported: unsupported, state: state)
                 })
             #expect(presses == 0)
             if unsupported && count == 0 {
@@ -1946,7 +2175,7 @@ let longHash = sha256Hex(longPreview)
                 var cleanups = 0
                 let result = usePhotoMenu(
                     show: { open = true; return showOK },
-                    items: { [("Delete", true), ("Download", true), ("Forward", true)] },
+                    items: { photoEntries([("Delete", true), ("Download", true), ("Forward", true)]) },
                     press: { index in
                         if action != .notPressed { attempts.append(index) }
                         return action
