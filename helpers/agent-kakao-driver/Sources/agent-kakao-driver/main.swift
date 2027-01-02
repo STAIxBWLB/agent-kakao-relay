@@ -2145,35 +2145,44 @@ private func photoEscape(_ pid: pid_t) -> (() -> Void)? {
 /// Menu input is scoped to a single, reverified image. No coordinate click,
 /// global shortcut, warning acceptance, retry, or search for another image.
 func commandDownloadPhoto(_ args: Args) {
+    func refuse(_ check: PhotoCheck, _ sentence: String) -> Never {
+        fail(check.appending(to: "[REFUSED] " + sentence))
+    }
     guard args.positional.count == 3, let index = Int(args.positional[1]), index >= 0,
         let limit = args.limit, (1...100).contains(limit), args.positional[2].utf8.count == 64
-    else { fail("[REFUSED] download-photo needs TITLE INDEX PHOTO_SHA256 --limit N") }
+    else { refuse(.arguments, "download-photo needs TITLE INDEX PHOTO_SHA256 --limit N") }
     let title = nfc(args.title())
     guard let running = runningKakao(), kakaoFrontmost(running) else {
-        fail("[REFUSED] KakaoTalk must be frontmost")
+        refuse(.foreground, "KakaoTalk must be frontmost")
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
     let titled = roomWindows(title, number: args.window, in: app)
-    guard roomWindowRefusal(titled.map(windowSummary)) == nil, let window = titled.first,
-        isKeyWindow(window, of: app), dialogGuard(window, in: app) == nil,
-        let area = firstDescendant(of: window, role: "AXScrollArea"),
-        let viewport = frame(area), let table = firstDescendant(of: area, role: "AXTable")
-    else { fail("[REFUSED] check the active room window and dismiss any dialog") }
+    let roomProblem = "check the active room window and dismiss any dialog"
+    guard roomWindowRefusal(titled.map(windowSummary)) == nil, let window = titled.first
+    else { refuse(.room, roomProblem) }
+    guard isKeyWindow(window, of: app) else { refuse(.focus, roomProblem) }
+    guard dialogGuard(window, in: app) == nil else { refuse(.dialog, roomProblem) }
+    guard let area = firstDescendant(of: window, role: "AXScrollArea") else { refuse(.scroll, roomProblem) }
+    guard let viewport = frame(area) else { refuse(.viewport, roomProblem) }
+    guard let table = firstDescendant(of: area, role: "AXTable") else { refuse(.table, roomProblem) }
     let rows = Array(children(table).suffix(readRowCount(limit: limit)))
-    guard index < rows.count else { fail("[REFUSED] photo row disappeared") }
+    guard index < rows.count else { refuse(.row, "photo row disappeared") }
     var items: [(element: AXUIElement, item: RowItem)] = []
     rowItems(children(rows[index]), depth: 1, into: &items)
     guard let found = singlePhotoIndex(items.map(\.item)) else {
-        fail("[REFUSED] expected one photo-only bubble")
+        refuse(.singlePhoto, "expected one photo-only bubble")
     }
     let image = items[found].element
     let fresh = dumpTranscript(rows, viewport: viewport)
-    guard fresh.ready, photoFingerprint(fresh.rows) == args.positional[2],
-        let current = checkedAttrs(table, ["AXChildren"])?["AXChildren"] as? [AXUIElement],
-        Array(current.suffix(readRowCount(limit: limit))).elementsEqual(rows, by: { CFEqual($0, $1) })
-    else { fail("[REFUSED] photo transcript changed since the read") }
+    let changed = "photo transcript changed since the read"
+    guard fresh.ready else { refuse(.ready, changed) }
+    guard photoFingerprint(fresh.rows) == args.positional[2] else { refuse(.fingerprint, changed) }
+    guard let current = checkedAttrs(table, ["AXChildren"])?["AXChildren"] as? [AXUIElement]
+    else { refuse(.rowsRead, changed) }
+    guard Array(current.suffix(readRowCount(limit: limit))).elementsEqual(rows, by: { CFEqual($0, $1) })
+    else { refuse(.rowsChanged, changed) }
 
-    guard let shownTitle = readWindowTitle(window) else { fail("[REFUSED] the room window's title cannot be read") }
+    guard let shownTitle = readWindowTitle(window) else { refuse(.title, "the room window's title cannot be read") }
     let pid = running.processIdentifier
     let actions = photoActions(image)
     // Cross-check the reverse link here and direct child membership in
@@ -2187,12 +2196,12 @@ func commandDownloadPhoto(_ args: Args) {
     {
     case .image: target = image
     case .cell:
-        guard let cell else { fail("[REFUSED] cannot verify the photo cell") }
+        guard let cell else { refuse(.cell, "cannot verify the photo cell") }
         target = cell.element
-    case nil: fail("[REFUSED] no verified photo menu action")
+    case nil: refuse(actions == nil ? .actions : (cell == nil ? .cell : .target), "no verified photo menu action")
     }
 
-    func safe(menuOpen: Bool) -> Bool {
+    func inputFailure(menuOpen: Bool) -> PhotoCheck? {
         let sameRoom = readWindowTitle(window) == shownTitle
         let dialogFree = dialogGuard(window, in: app) == nil
         let verified = photoMenuRoomMatches(
@@ -2205,27 +2214,30 @@ func commandDownloadPhoto(_ args: Args) {
                     collectFailures: false, allowUnsupported: false
                 ).get().values
             }, decode: { axElement($0) })
-        return photoInputSafe(
-            sameRoom: sameRoom, dialogFree: dialogFree, focused: verified, front: kakaoFrontmost(running))
+        return photoInputFailure(
+            sameRoom: sameRoom, dialogFree: dialogFree, focused: verified, front: kakaoFrontmost(running),
+            menuOpen: menuOpen)
     }
     typealias State = PhotoMenuState<AXUIElement>
-    func menuState(requireImage: Bool = false) -> State? {
-        guard let focus = strictAttrs(app, ["AXFocusedUIElement"]) else { return nil }
+    func menuState(requireImage: Bool = false) -> Result<State, PhotoCheck> {
+        guard let focus = strictAttrs(app, ["AXFocusedUIElement"]) else { return .failure(.focusRead) }
         var focusedMenu: AXUIElement?
+        var focusedItem: AXUIElement?
         if let value = focus["AXFocusedUIElement"] {
-            guard let focused = axElement(value), let kind = text(focused, "AXRole") else { return nil }
+            guard let focused = axElement(value), let kind = text(focused, "AXRole") else { return .failure(.focusRead) }
             switch kind {
             case "AXMenu": focusedMenu = focused
             case "AXMenuItem":
                 guard let parent = axElement(attribute(focused, "AXParent")), role(parent) == "AXMenu"
-                else { return nil }
+                else { return .failure(.focusedParent) }
                 focusedMenu = parent
+                focusedItem = focused
             default: break
             }
         }
         let menus = photoMenus(
-            row: rows[index], focusedMenu: focusedMenu, requiredImage: requireImage ? image : nil,
-            parentCell: requireImage ? cell?.element : nil
+            row: rows[index], focusedMenu: focusedMenu, focusedItem: focusedItem,
+            requiredImage: requireImage ? image : nil, parentCell: requireImage ? cell?.element : nil
         ) { element in
             guard let attrs = strictAttrs(element, ["AXRole", "AXChildren"]),
                 let kind = attrs["AXRole"] as? String,
@@ -2234,12 +2246,15 @@ func commandDownloadPhoto(_ args: Args) {
             else { return nil }
             return (kind, kids)
         }
-        return State(menus: menus, popups: photoPopups(pid))
+        return menus.flatMap { found in
+            guard let state = State(menus: found, popups: photoPopups(pid)) else { return .failure(.popupRead) }
+            return .success(state)
+        }
     }
 
     // Read direct entries, including separators and non-leaf headings.
     // A failed read or wrong type cannot establish that Download is absent.
-    func entries(_ menu: AXUIElement) -> (buttons: [AXUIElement], items: [PhotoMenuItem])? {
+    func entries(_ menu: AXUIElement) -> PhotoEntries<AXUIElement>? {
         guard let buttons = strictAttrs(menu, ["AXChildren"])?["AXChildren"] as? [AXUIElement]
         else { return nil }
         var items: [PhotoMenuItem] = []
@@ -2253,21 +2268,30 @@ func commandDownloadPhoto(_ args: Args) {
         return (buttons, items)
     }
 
-    guard menuState(requireImage: true)?.clear == true, safe(menuOpen: false), photoPopups(pid)?.isEmpty == true else {
-        fail("[REFUSED] a menu or dialog may be open")
+    let menuProblem = "a menu or dialog may be open"
+    switch menuState(requireImage: true) {
+    case .failure(let check): refuse(check, menuProblem)
+    case .success(let state):
+        guard state.clear else { refuse(.clear, menuProblem) }
     }
+    if let check = inputFailure(menuOpen: false) { refuse(check, menuProblem) }
+    guard photoPopups(pid)?.isEmpty == true else { refuse(.initialPopup, menuProblem) }
     var opened: State?
     var verifiedAbsent = false
-    var listed: (buttons: [AXUIElement], items: [PhotoMenuItem])?
+    var listed: PhotoEntries<AXUIElement>?
     let result = usePhotoMenu(
         show: {
             let status = AXUIElementPerformAction(target, "AXShowMenu" as CFString)
             if status == .actionUnsupported {
-                verifiedAbsent = photoMenuDefinitelyAbsent(actionUnsupported: true, state: menuState())
-                return false
+                verifiedAbsent = photoMenuDefinitelyAbsent(actionUnsupported: true, state: try? menuState().get())
+                return .show
             }
-            opened = openedPhotoMenu(read: { menuState() }, until: { waitFor(1, $0) })
-            return status == .success && opened != nil
+            // Even a failed request can leave a menu to clean up.
+            switch openedPhotoMenu(read: { menuState() }, until: { waitFor(1, $0) }) {
+            case .failure(let check): return status == .success ? check : .show
+            case .success(let state): opened = state
+            }
+            return status == .success ? nil : .show
         },
         items: {
             guard let menu = opened?.menu else { return nil }
@@ -2275,26 +2299,32 @@ func commandDownloadPhoto(_ args: Args) {
             return listed?.items
         },
         press: { index in
-            guard let opened, let menu = opened.menu, let popup = opened.popup,
-                menuState(requireImage: true) == opened, let listed, let fresh = entries(menu),
-                fresh.items == listed.items, fresh.buttons == listed.buttons,
-                let parent = axElement(attribute(fresh.buttons[index], "AXParent")), CFEqual(parent, menu),
-                safe(menuOpen: true), photoPopups(pid) == [popup]
-            else { return .notPressed }
-            return AXUIElementPerformAction(fresh.buttons[index], "AXPress" as CFString) == .success
-                ? .succeeded : .failed
+            guard let opened, let listed else { return .notPressed(.itemsRead) }
+            switch photoPressTarget(
+                index: index, opened: opened, current: menuState(requireImage: true), listed: listed,
+                reread: entries, inputFailure: inputFailure(menuOpen: true), popups: photoPopups(pid))
+            {
+            case .failure(let check): return .notPressed(check)
+            case .success(let button):
+                return AXUIElementPerformAction(button, "AXPress" as CFString) == .success
+                    ? .succeeded : .failed
+            }
         },
         closeAndVerify: {
-            guard let opened, let popup = opened.popup else { return verifiedAbsent }
+            guard let opened, let popup = opened.popup else { return verifiedAbsent ? nil : .closure }
             let send = photoEscape(pid)
             return closePhotoMenu(
                 opened: opened, read: { menuState() },
-                safe: { send != nil && safe(menuOpen: true) && photoPopups(pid) == [popup] },
+                escapeFailure: {
+                    guard send != nil else { return .escapeEvent }
+                    if let check = inputFailure(menuOpen: true) { return check }
+                    return photoPopups(pid) == [popup] ? nil : .escapePopup
+                },
                 escape: { send?() }, until: waitFor)
         })
     if let error = result.error { fail(error) }
     guard dialogGuard(window, in: app) == nil else {
-        fail("[PHOTO_UNKNOWN] check the download warning. No dialog was answered.")
+        fail(PhotoCheck.warning.appending(to: "[PHOTO_UNKNOWN] check the download warning. No dialog was answered."))
     }
     emit(["ok": true, "menu_closed": true])
 }

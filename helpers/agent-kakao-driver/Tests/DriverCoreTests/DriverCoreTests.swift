@@ -1905,6 +1905,11 @@ private func photoEntries(_ items: [(String, Bool)]) -> [PhotoMenuItem] {
 
 private typealias MenuState = PhotoMenuState<String>
 
+private func photoStateRead(_ state: MenuState?) -> Result<MenuState, PhotoCheck> {
+    guard let state else { return .failure(.rowRead) }
+    return .success(state)
+}
+
 @Test func photoMenuTargetsOnlyTheVerifiedPhotoOrItsDirectCell() {
     let image = RowItem(role: "AXImage", frame: (30, 20, 150, 100))
     let show = ["AXShowMenu"]
@@ -1973,7 +1978,8 @@ private typealias MenuState = PhotoMenuState<String>
                     proofs += 1
                     return ["AXMainWindow": "room" as NSString]
                 }, decode: { $0 as? String })
-            return photoInputSafe(sameRoom: true, dialogFree: true, focused: verified, front: true)
+            return photoInputFailure(
+                sameRoom: true, dialogFree: true, focused: verified, front: true, menuOpen: menuOpen) == nil
         }
         try #require(safe(menuOpen: false))
         var opened: MenuState?
@@ -1981,20 +1987,20 @@ private typealias MenuState = PhotoMenuState<String>
             show: {
                 inputs.append("AXShowMenu")
                 state = open
-                opened = openedPhotoMenu(read: { state }, until: { $0() })
-                return opened == open
+                opened = try? openedPhotoMenu(read: { .success(state) }, until: { $0() }).get()
+                return opened == open ? nil : .opening
             },
             items: { photoEntries([("Download", true)]) },
             press: { index in
-                guard index == 0, state == opened, safe(menuOpen: true) else { return .notPressed }
+                guard index == 0, state == opened, safe(menuOpen: true) else { return .notPressed(.mainRoom) }
                 inputs.append("Download")
                 if !staysOpen { state = clear }
                 return .succeeded
             },
             closeAndVerify: {
-                guard let opened else { return false }
+                guard let opened else { return .closure }
                 return closePhotoMenu(
-                    opened: opened, read: { state }, safe: { safe(menuOpen: true) },
+                    opened: opened, read: { .success(state) }, escapeFailure: { safe(menuOpen: true) ? nil : .mainRoom },
                     escape: { inputs.append("Escape"); state = clear }, until: { _, done in done() })
             })
         #expect(result == .downloaded)
@@ -2035,14 +2041,148 @@ private typealias MenuState = PhotoMenuState<String>
         "image": ("AXImage", []), "time": ("AXStaticText", []), "menu": ("AXMenu", []),
     ]
     for focus in [nil, "menu"] as [String?] {
-        #expect(photoMenus(row: "row", focusedMenu: focus, read: { tree[$0] }) == ["menu"])
+        #expect(photoMenus(row: "row", focusedMenu: focus, read: { tree[$0] }) == .success(["menu"]))
     }
-    let two = photoMenus(row: "row", focusedMenu: "other", read: { tree[$0] })
+    let two = try? photoMenus(row: "row", focusedMenu: "other", read: { tree[$0] }).get()
     #expect(MenuState(menus: two, popups: [1])?.ambiguous == true)
-    #expect(photoMenus(row: "row", focusedMenu: "menu", read: { $0 == "time" ? nil : tree[$0] }) == nil)
+    let missing = photoMenus(row: "row", focusedMenu: "menu", read: { $0 == "time" ? nil : tree[$0] })
+    #expect(missing == .failure(.rowRead))
     var plain = tree
     plain["cell"] = ("AXCell", ["image", "time"])
-    #expect(photoMenus(row: "row", focusedMenu: "menu", read: { plain[$0] }) == ["menu"])
+    #expect(photoMenus(row: "row", focusedMenu: "menu", read: { plain[$0] }) == .success(["menu"]))
+}
+
+@Test func photoMenuFocusRequiresReadableParentAndDirectMembership() {
+    let tree: [String: (String, [String])] = [
+        "row": ("AXRow", ["cell"]), "cell": ("AXCell", ["image", "menu"]),
+        "image": ("AXImage", []), "menu": ("AXMenu", ["entry"]),
+        "entry": ("AXMenuItem", ["nested"]),
+    ]
+    func menus(_ item: String?, _ parent: String?) -> Result<[String], PhotoCheck> {
+        photoMenus(row: "row", focusedMenu: parent, focusedItem: item) { tree[$0] }
+    }
+    #expect(menus("entry", "parent") == .success(["menu"]))
+    #expect(menus("unrelated", "other") == .success(["menu", "other"]))
+    #expect(menus("nested", "parent") == .success(["menu", "parent"]))
+    #expect(menus("entry", nil) == .failure(.focusedParent))
+    #expect(menus(nil, nil) == .success(["menu"]))
+    // A reverse link to the same handle cannot compensate for a missing child.
+    let missing = try? menus("unrelated", "menu").get()
+    #expect(MenuState(menus: missing, popups: [1])?.ambiguous == true)
+}
+
+@Test func photoPressUsesOnlyTheFreshDirectChildEvenWithADifferentParent() throws {
+    // The two representations of an item compare equal but are distinct objects.
+    final class Item: Equatable {
+        let id: Int
+        init(_ id: Int) { self.id = id }
+        static func == (lhs: Item, rhs: Item) -> Bool { lhs.id == rhs.id }
+    }
+    let row = Item(1), menu = Item(2), parent = Item(3), entry = Item(4), fresh = Item(4)
+    let menus = try photoMenus(row: row, focusedMenu: parent, focusedItem: entry) { node in
+        if node == row { return ("AXRow", [menu]) }
+        if node == menu { return ("AXMenu", [entry]) }
+        return nil
+    }.get()
+    let opened = try #require(PhotoMenuState(menus: menus, popups: [1]))
+    let list = photoEntries([("Download", true)])
+    var pressed: [Item] = []
+    let result = usePhotoMenu(
+        show: { nil }, items: { list },
+        press: { index in
+            let target = photoPressTarget(
+                index: index, opened: opened, current: .success(opened), listed: ([entry], list),
+                reread: { $0 == menu ? ([fresh], list) : nil }, inputFailure: nil, popups: [1])
+            switch target {
+            case .failure(let check): return .notPressed(check)
+            case .success(let button): pressed.append(button); return .succeeded
+            }
+        }, closeAndVerify: { nil })
+    #expect(result == .downloaded)
+    #expect(pressed.count == 1)
+    #expect(pressed.first === fresh)
+}
+
+@Test func photoPressRejectsAnyChangeAndStopsAtTheFirstFailedCheck() throws {
+    let open = try #require(MenuState(menus: ["menu"], popups: [1]))
+    let other = try #require(MenuState(menus: ["other"], popups: [1]))
+    let moved = try #require(MenuState(menus: ["menu"], popups: [2]))
+    let entries = photoEntries([("Download", true), ("Other", true)])
+    let buttons = ["target", "sibling"]
+    let listed: PhotoEntries<String> = (buttons, entries)
+    func check(
+        _ expected: PhotoCheck, state: Result<MenuState, PhotoCheck>, fresh: PhotoEntries<String>?,
+        room: PhotoCheck? = nil, popup: Set<Int>? = [1], reads: [String]
+    ) {
+        var attempts: [String] = []
+        var observations: [String] = []
+        func proof() -> PhotoCheck? { observations.append("room"); return room }
+        func popups() -> Set<Int>? { observations.append("popup"); return popup }
+        let result = usePhotoMenu(
+            show: { attempts.append("show"); return nil }, items: { entries },
+            press: { index in
+                let target = photoPressTarget(
+                    index: index, opened: open, current: state, listed: listed,
+                    reread: { observations.append($0); return fresh }, inputFailure: proof(), popups: popups())
+                switch target {
+                case .failure(let check): return .notPressed(check)
+                case .success(let button): attempts.append(button); return .succeeded
+                }
+            }, closeAndVerify: { attempts.append("cleanup"); return nil })
+        #expect(result == .refused(expected))
+        #expect(attempts == ["show", "cleanup"])
+        #expect(observations == reads)
+    }
+    check(.rowRead, state: .failure(.rowRead), fresh: nil, reads: [])
+    check(.menuChanged, state: .success(other), fresh: nil, reads: [])
+    check(.popupChanged, state: .success(moved), fresh: nil, reads: [])
+    check(.itemsReread, state: .success(open), fresh: nil, reads: ["menu"])
+    let altered = [
+        photoEntries([("Changed", true), ("Other", true)]),
+        photoEntries([("Download", false), ("Other", true)]),
+        [PhotoMenuItem("Download", enabled: true, leaf: false), entries[1]],
+        [entries[0]],
+    ]
+    for items in altered {
+        check(.itemsChanged, state: .success(open), fresh: (Array(buttons.prefix(items.count)), items),
+            room: .dialog, popup: nil, reads: ["menu"])
+    }
+    for changed in [["replacement", "sibling"], ["target", "different"], ["sibling", "target"]] {
+        check(.elementsChanged, state: .success(open), fresh: (changed, entries), reads: ["menu"])
+    }
+    check(.mainRoom, state: .success(open), fresh: listed, room: .mainRoom, popup: nil, reads: ["menu", "room"])
+    for popup: Set<Int>? in [nil, [], [2], [1, 2]] {
+        check(.pressPopup, state: .success(open), fresh: listed, popup: popup, reads: ["menu", "room", "popup"])
+    }
+}
+
+@Test func photoFailureNamesStayFixedAndPreserveTheFirstFailureDuringCleanup() throws {
+    let prefix = "[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing."
+    let names = PhotoCheck.allCases.map(\.rawValue)
+    #expect(Set(names).count == names.count)
+    for check in PhotoCheck.allCases {
+        #expect(PhotoMenuResult.refused(check).error == prefix + " Failed check: " + check.rawValue + ".")
+    }
+    var calls: [String] = []
+    let refused = usePhotoMenu(
+        show: { calls.append("show"); return .show },
+        items: { calls.append("items"); return nil },
+        press: { _ in calls.append("press"); return .failed },
+        closeAndVerify: { calls.append("cleanup"); return .popupRead })
+    #expect(calls == ["show", "cleanup"])
+    #expect(refused.error ==
+        "[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing. Failed check: show menu. Closure check: popup list read.")
+    let absent = usePhotoMenu(
+        show: { nil }, items: { photoEntries([("Synthetic label", true)]) },
+        press: { _ in .failed }, closeAndVerify: { nil })
+    #expect(absent.error == PhotoMenuResult.noDownload.error)
+    let both = try #require(MenuState(menus: ["menu"], popups: [1]))
+    for failure in [PhotoCheck.escapeEvent, .mainRoom, .escapePopup] {
+        let reason = closePhotoMenu(
+            opened: both, read: { .success(both) }, escapeFailure: { failure },
+            escape: { Issue.record("unexpected Escape") }, until: { _, done in done() })
+        #expect(reason == failure)
+    }
 }
 
 @Test func photoMenuSearchStopsAtTheMenuAndDoesNotRequireAnImageAfterDownload() {
@@ -2053,7 +2193,7 @@ private typealias MenuState = PhotoMenuState<String>
             "heading": ("AXMenuItem", [child]), "submenu": ("AXMenu", []),
         ]
         var seen: [String] = []
-        func search(_ requireImage: Bool) -> [String]? {
+        func search(_ requireImage: Bool) -> Result<[String], PhotoCheck> {
             photoMenus(
                 row: "row", focusedMenu: nil, requiredImage: requireImage ? "image" : nil,
                 parentCell: requireImage ? "cell" : nil
@@ -2062,13 +2202,15 @@ private typealias MenuState = PhotoMenuState<String>
                 return tree[node]
             }
         }
-        #expect(search(true) == ["menu"])
+        #expect(search(true) == .success(["menu"]))
         #expect(seen == ["row", "cell", "image", "menu"])
         tree["cell"] = ("AXCell", [])
-        #expect(search(true) == nil)
-        #expect(search(false) == [])
+        #expect(search(true) == .failure(.image))
+        #expect(search(false) == .success([]))
+        tree["row"] = ("AXRow", ["cell", "image"])
+        #expect(search(true) == .failure(.ownership))
         tree.removeValue(forKey: "cell")
-        #expect(search(false) == nil)
+        #expect(search(false) == .failure(.rowRead))
     }
 }
 
@@ -2093,9 +2235,9 @@ private typealias MenuState = PhotoMenuState<String>
         var reads = states.makeIterator()
         var sent = 0
         let result = closePhotoMenu(
-            opened: both, read: { reads.next() ?? nil }, safe: { true },
+            opened: both, read: { photoStateRead(reads.next() ?? nil) }, escapeFailure: { nil },
             escape: { sent += 1 }, until: { _, done in done() || done() })
-        #expect(result == closed)
+        #expect((result == nil) == closed)
         #expect(sent == keys)
     }
     check([nil, clear], keys: 0, closed: true)
@@ -2113,12 +2255,18 @@ private typealias MenuState = PhotoMenuState<String>
     let tree = try #require(MenuState(menus: ["menu"], popups: []))
     let popup = try #require(MenuState(menus: [], popups: [1]))
     let both = try #require(MenuState(menus: ["menu"], popups: [1]))
-    func open(_ states: [MenuState?]) -> MenuState? {
+    func opening(_ states: [MenuState?]) -> Result<MenuState, PhotoCheck> {
         var reads = states.makeIterator()
-        return openedPhotoMenu(read: { reads.next() ?? nil }, until: { done in
+        return openedPhotoMenu(read: { photoStateRead(reads.next() ?? nil) }, until: { done in
             states.contains { _ in done() }
         })
     }
+    func open(_ states: [MenuState?]) -> MenuState? { try? opening(states).get() }
+    #expect(opening([nil, nil]) == .failure(.rowRead))
+    #expect(opening([popup]) == .failure(.opening))
+    #expect(opening([tree, clear, both]) == .failure(.menuChanged))
+    #expect(opening([popup, clear, both]) == .failure(.popupChanged))
+    #expect(opening([MenuState(menus: ["one", "two"], popups: [1])]) == .failure(.ambiguous))
     #expect(open([clear, tree, both]) == both)
     #expect(open([clear, popup, both]) == both)
     #expect(open([popup, MenuState(menus: ["menu"], popups: [2])]) == nil)
@@ -2142,9 +2290,9 @@ private typealias MenuState = PhotoMenuState<String>
         var reads = states.makeIterator()
         var sent = 0
         let result = closePhotoMenu(
-            opened: both, read: { reads.next() ?? nil }, safe: { allowed },
+            opened: both, read: { photoStateRead(reads.next() ?? nil) }, escapeFailure: { allowed ? nil : .mainRoom },
             escape: { sent += 1 }, until: { _, done in done() })
-        #expect(result == closed)
+        #expect((result == nil) == closed)
         #expect(sent == keys)
     }
     check([clear], keys: 0, closed: true)
@@ -2159,10 +2307,12 @@ private typealias MenuState = PhotoMenuState<String>
     for stale in [nil, both, tree, popup] as [MenuState?] {
         check([both, both, stale], keys: 1, closed: false)
     }
-    for missing in 0..<4 {
-        let allowed = photoInputSafe(
-            sameRoom: missing != 0, dialogFree: missing != 1, focused: missing != 2, front: missing != 3)
-        check([both, both], allowed: allowed, keys: 0, closed: false)
+    for (missing, expected) in [PhotoCheck.title, .dialog, .mainRoom, .foreground].enumerated() {
+        let checkFailure = photoInputFailure(
+            sameRoom: missing != 0, dialogFree: missing != 1, focused: missing != 2, front: missing != 3,
+            menuOpen: true)
+        #expect(checkFailure == expected)
+        check([both, both], allowed: checkFailure == nil, keys: 0, closed: false)
     }
 }
 
@@ -2173,7 +2323,9 @@ private typealias MenuState = PhotoMenuState<String>
     let submenu = PhotoMenuItem("Download", enabled: true, leaf: false)
     let cases: [([PhotoMenuItem]?, PhotoMenuResult)] = [
         ([heading, separator, download], .downloaded), ([heading, separator], .noDownload),
-        ([heading, separator, submenu], .refused), ([submenu, download], .refused), (nil, .refused),
+        ([heading, separator, submenu], .refused(.submenu)), ([submenu, download], .refused(.duplicate)),
+        (nil, .refused(.itemsRead)), ([], .refused(.empty)),
+        ([PhotoMenuItem("Download", enabled: false, leaf: false)], .refused(.disabled)),
     ]
     let opened = try #require(MenuState(menus: ["menu"], popups: [1]))
     for (entries, expected) in cases {
@@ -2182,43 +2334,45 @@ private typealias MenuState = PhotoMenuState<String>
             var presses: [Int] = []
             var keys = 0
             let result = usePhotoMenu(
-                show: { shows += 1; return true }, items: { entries },
+                show: { shows += 1; return nil }, items: { entries },
                 press: { presses.append($0); return .succeeded },
                 closeAndVerify: {
                     closePhotoMenu(
                         opened: opened,
-                        read: { keys == 1 && closes ? MenuState(menus: [], popups: []) : opened },
-                        safe: { true }, escape: { keys += 1 }, until: { _, done in done() })
+                        read: { photoStateRead(keys == 1 && closes ? MenuState(menus: [], popups: []) : opened) },
+                        escapeFailure: { nil }, escape: { keys += 1 }, until: { _, done in done() })
                 })
             #expect(shows == 1)
             #expect(presses == (expected == .downloaded ? [2] : []))
             #expect(keys == 1)
-            #expect(result == (closes ? expected : .stuck))
+            #expect(result == (closes ? expected : .stuck(first: expected.failedCheck, closure: .popupRemains)))
         }
     }
-    #expect(PhotoMenuResult.noDownload.error == "[REFUSED] photo menu has no Download item. Menu closed without pressing.")
-    #expect(PhotoMenuResult.refused.error?.hasPrefix("[REFUSED] could not verify") == true)
-    #expect(PhotoMenuResult.stuck.error?.hasPrefix("[PHOTO_UNKNOWN]") == true)
+    #expect(PhotoMenuResult.noDownload.error ==
+        "[REFUSED] photo menu has no Download item. Menu closed without pressing. Failed check: Download missing.")
+    #expect(PhotoMenuResult.refused(.elementsChanged).error ==
+        "[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing. Failed check: menu elements changed.")
+    #expect(PhotoMenuResult.uncertain.error ==
+        "[PHOTO_UNKNOWN] verify the download before collecting again. Failed check: Download press.")
+    #expect(PhotoMenuResult.stuck(first: nil, closure: .popupRemains).error ==
+        "[PHOTO_UNKNOWN] cannot confirm menu closure. Inspect the room before continuing. Failed check: popup still on screen.")
 }
 
 @Test func photoMenuRefusesAnyAmbiguousDownloadAndAlwaysRunsCleanup() {
-    let menus: [[(String, Bool)]?] = [
-        nil, [], [("Delete", true)], [("Download", false)], [("Download…", true)],
-        [("Download", true), ("Download", false)], [("download", true)]
+    let menus: [([(String, Bool)]?, PhotoMenuResult)] = [
+        (nil, .refused(.itemsRead)), ([], .refused(.empty)), ([("Delete", true)], .noDownload),
+        ([("Download", false)], .refused(.disabled)), ([("Download…", true)], .noDownload),
+        ([("Download", true), ("Download", false)], .refused(.duplicate)), ([("download", true)], .noDownload),
     ]
-    for menu in menus {
+    for (menu, expected) in menus {
         var open = false
         var presses = 0
         let result = usePhotoMenu(
-            show: { open = true; return true }, items: { menu.map(photoEntries) },
+            show: { open = true; return nil }, items: { menu.map(photoEntries) },
             press: { _ in presses += 1; return .succeeded },
-            closeAndVerify: { open = false; return true })
+            closeAndVerify: { open = false; return nil })
         #expect(result.error?.hasPrefix("[REFUSED]") == true)
-        if let menu, !menu.isEmpty, !menu.contains(where: { $0.0 == "Download" }) {
-            #expect(result == .noDownload)
-        } else {
-            #expect(result == .refused)
-        }
+        #expect(result == expected)
         #expect(!open)
         #expect(presses == 0)
     }
@@ -2229,17 +2383,17 @@ private typealias MenuState = PhotoMenuState<String>
         for count in [nil, 0, 1] as [Int?] {
             var presses = 0
             let result = usePhotoMenu(
-                show: { false }, items: { photoEntries([("Download", true)]) },
+                show: { .show }, items: { photoEntries([("Download", true)]) },
                 press: { _ in presses += 1; return .succeeded },
                 closeAndVerify: {
                     let state = MenuState(menus: count.map { Array(repeating: "menu", count: $0) }, popups: [])
-                    return photoMenuDefinitelyAbsent(actionUnsupported: unsupported, state: state)
+                    return photoMenuDefinitelyAbsent(actionUnsupported: unsupported, state: state) ? nil : .closure
                 })
             #expect(presses == 0)
             if unsupported && count == 0 {
-                #expect(result == .refused)
+                #expect(result == .refused(.show))
             } else {
-                #expect(result == .stuck)
+                #expect(result == .stuck(first: .show, closure: .closure))
             }
         }
     }
@@ -2247,26 +2401,28 @@ private typealias MenuState = PhotoMenuState<String>
 
 @Test func photoMenuPressAndClosureFailuresNeverTriggerAnotherPress() {
     for showOK in [true, false] {
-        for action in [PhotoPress.notPressed, .failed, .succeeded] {
+        let actions: [(PhotoPress, PhotoMenuResult)] = [
+            (.notPressed(.itemsChanged), .refused(.itemsChanged)), (.failed, .uncertain), (.succeeded, .downloaded),
+        ]
+        for (action, outcome) in actions {
             for closureConfirmed in [true, false] {
                 var open = false
                 var attempts: [Int] = []
                 var cleanups = 0
                 let result = usePhotoMenu(
-                    show: { open = true; return showOK },
+                    show: { open = true; return showOK ? nil : .show },
                     items: { photoEntries([("Delete", true), ("Download", true), ("Forward", true)]) },
                     press: { index in
-                        if action != .notPressed { attempts.append(index) }
+                        if action != .notPressed(.itemsChanged) { attempts.append(index) }
                         return action
                     },
-                    closeAndVerify: { cleanups += 1; open = false; return closureConfirmed })
+                    closeAndVerify: { cleanups += 1; open = false; return closureConfirmed ? nil : .closure })
                 #expect(!open)
                 #expect(cleanups == 1)
-                #expect(attempts == (showOK && action != .notPressed ? [1] : []))
-                if !closureConfirmed { #expect(result == .stuck) }
-                else if !showOK || action == .notPressed { #expect(result == .refused) }
-                else if action == .failed { #expect(result == .uncertain) }
-                else { #expect(result == .downloaded) }
+                #expect(attempts == (showOK && action != .notPressed(.itemsChanged) ? [1] : []))
+                let expected: PhotoMenuResult = showOK ? outcome : .refused(.show)
+                if !closureConfirmed { #expect(result == .stuck(first: expected.failedCheck, closure: .closure)) }
+                else { #expect(result == expected) }
             }
         }
     }
