@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -194,6 +195,48 @@ private func check(_ tree: Tree) -> ExportCheck {
     tree["app"]?["AXFocusedUIElement"] = nil
     tree["chats"] = nil
     #expect(check(tree) == .incomplete)
+}
+
+@Test func exportCheckRequiresReadablePopupEvidenceAfterAClearWalk() {
+    func window(_ owner: Int, _ layer: Int, _ number: Int) -> [String: Any] {
+        [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: layer,
+         kCGWindowNumber as String: number]
+    }
+    func checkList(_ list: [[String: Any]]?) -> ExportCheck {
+        exportCheckWithPopups(.clear, pid: 7) { list }
+    }
+    let standard = window(7, 0, 1)
+    let popup = window(7, 101, 2)
+    let other = window(8, 101, 3)
+    #expect(checkList([standard]) == .clear)
+    #expect(checkList([standard, popup]) == .open)
+    #expect(checkList([standard, other]) == .clear)
+    #expect(checkList([other]) == .clear)
+    #expect(checkList([]) == .clear)
+    #expect(checkList(nil) == .incomplete)
+    #expect(checkList([standard, [:]]) == .incomplete)
+    for entry in [window(7, 0, 4), window(7, 101, 4)] {
+        for key in [kCGWindowLayer as String, kCGWindowNumber as String] {
+            var unreadable = entry
+            unreadable.removeValue(forKey: key)
+            #expect(checkList([standard, unreadable]) == .incomplete)
+            unreadable[key] = "invalid"
+            #expect(checkList([popup, unreadable]) == .incomplete)
+            unreadable[key] = true as NSNumber
+            #expect(checkList([standard, unreadable]) == .incomplete)
+        }
+    }
+}
+
+@Test func exportCheckSkipsPopupReadForAStoppedAppOrANonClearWalk() {
+    func unexpectedRead() -> [[String: Any]]? {
+        Issue.record("The window list must not be read")
+        return nil
+    }
+    #expect(exportCheckWithPopups(.clear, pid: nil, windows: unexpectedRead) == .clear)
+    for walk in [ExportCheck.backgroundEmpty, .open, .incomplete] {
+        #expect(exportCheckWithPopups(walk, pid: 7, windows: unexpectedRead) == walk)
+    }
 }
 
 @Test func anEmptyBackgroundWindowListRequestsAnotherCheckOnlyAfterStrictReads() {

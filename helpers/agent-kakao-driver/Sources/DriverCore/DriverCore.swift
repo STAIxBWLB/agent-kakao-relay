@@ -1717,20 +1717,30 @@ public func photoMenuTarget(
 /// A missing or incomplete window list cannot prove a popup is gone. Read
 /// only the process, layer and window number from the on-screen list.
 public func photoPopupNumbers(_ windows: [[String: Any]]?, pid: Int) -> Set<Int>? {
+    popupNumbers(windows, pid: pid, forPhoto: true)
+}
+
+/// A photo operation needs an on-screen app window. A clear export-check
+/// can also describe a minimized app, but must validate every owned entry.
+func popupNumbers(_ windows: [[String: Any]]?, pid: Int, forPhoto: Bool) -> Set<Int>? {
     guard let windows else { return nil }
+    func integer(_ value: Any?) -> Int? {
+        // CFBoolean also bridges to NSNumber. It cannot identify a window.
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID() else { return nil }
+        return number as? Int
+    }
     var seenApp = false
     var popups = Set<Int>()
     for window in windows {
-        guard let owner = window[kCGWindowOwnerPID as String] as? Int else { return nil }
+        guard let owner = integer(window[kCGWindowOwnerPID as String]) else { return nil }
         guard owner == pid else { continue }
-        guard let layer = window[kCGWindowLayer as String] as? Int else { return nil }
+        guard let layer = integer(window[kCGWindowLayer as String]) else { return nil }
         seenApp = true
-        guard layer == 101 else { continue }
-        guard let number = window[kCGWindowNumber as String] as? Int, number > 0,
-            popups.insert(number).inserted
-        else { return nil }
+        if forPhoto && layer != 101 { continue }
+        guard let number = integer(window[kCGWindowNumber as String]), number > 0 else { return nil }
+        if layer == 101 && !popups.insert(number).inserted { return nil }
     }
-    return seenApp ? popups : nil
+    return forPhoto && !seenApp ? nil : popups
 }
 
 /// Inspect the selected row, including the cell and image subtrees. A
@@ -1801,6 +1811,20 @@ public func openedPhotoMenu<Element: Equatable>(
         return true
     }
     return finished ? opened : nil
+}
+
+/// Opening the menu still requires keyboard focus. While it is open
+/// KakaoTalk can report no focused window. Only a successful strict read
+/// with the pinned window as AXMainWindow can authorize input then.
+public func photoMenuRoomMatches<Element: Equatable>(
+    room: Element, menuOpen: Bool, isKey: () -> Bool,
+    read: () -> [String: AnyObject]?, decode: (AnyObject) -> Element?
+) -> Bool {
+    guard menuOpen else { return isKey() }
+    guard let attributes = read(), let main = attributes["AXMainWindow"], decode(main) == room
+    else { return false }
+    guard let focused = attributes["AXFocusedWindow"] else { return true }
+    return decode(focused) == room
 }
 
 public func photoInputSafe(sameRoom: Bool, dialogFree: Bool, focused: Bool, front: Bool) -> Bool {

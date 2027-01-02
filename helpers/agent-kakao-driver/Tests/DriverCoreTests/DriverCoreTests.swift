@@ -1925,6 +1925,85 @@ private typealias MenuState = PhotoMenuState<String>
     #expect(target([], "AXCell", show, extra: [RowItem(role: "AXTextArea")]) == nil)
 }
 
+@Test func photoMenuRoomProofRequiresThePinnedMainWindowAndAnUnambiguousFocusRead() {
+    let room = "room" as NSString
+    let other = "other" as NSString
+    let cases: [([String: AnyObject]?, Bool)] = [
+        (["AXMainWindow": room], true),  // Strict read returned no value for focus.
+        (["AXMainWindow": room, "AXFocusedWindow": room], true),
+        (["AXMainWindow": room, "AXFocusedWindow": other], false),
+        (["AXMainWindow": room, "AXFocusedWindow": NSNull()], false),
+        (["AXMainWindow": other, "AXFocusedWindow": room], false),
+        (["AXMainWindow": other], false),
+        (["AXFocusedWindow": room], false),
+        (["AXMainWindow": NSNull()], false),
+        (nil, false),  // Either window read failed.
+    ]
+    for (attributes, allowed) in cases {
+        let matches = photoMenuRoomMatches(
+            room: "room", menuOpen: true, isKey: {
+                Issue.record("The open menu requires a strict read of both window links")
+                return true
+            }, read: { attributes }, decode: { $0 as? String })
+        #expect(matches == allowed)
+    }
+}
+
+@Test func photoMenuRequestStillNeedsTheFocusedRoomBeforeOpening() {
+    for key in [nil, "other", "room"] as [String?] {
+        let matches = photoMenuRoomMatches(
+            room: "room", menuOpen: false, isKey: { key == "room" }, read: {
+                Issue.record("A main window cannot authorize the initial menu request")
+                return ["AXMainWindow": "room" as NSString]
+            }, decode: { $0 as? String })
+        #expect(matches == (key == "room"))
+    }
+}
+
+@Test func photoDownloadWithNoFocusedWindowWhileTheMenuIsOpen() throws {
+    let clear = try #require(MenuState(menus: [], popups: []))
+    let open = try #require(MenuState(menus: ["menu"], popups: [2]))
+    for staysOpen in [false, true] {
+        var state = clear
+        var inputs: [String] = []
+        var proofs = 0
+        func safe(menuOpen: Bool) -> Bool {
+            let verified = photoMenuRoomMatches(
+                room: "room", menuOpen: menuOpen, isKey: { state.clear }, read: {
+                    proofs += 1
+                    return ["AXMainWindow": "room" as NSString]
+                }, decode: { $0 as? String })
+            return photoInputSafe(sameRoom: true, dialogFree: true, focused: verified, front: true)
+        }
+        try #require(safe(menuOpen: false))
+        var opened: MenuState?
+        let result = usePhotoMenu(
+            show: {
+                inputs.append("AXShowMenu")
+                state = open
+                opened = openedPhotoMenu(read: { state }, until: { $0() })
+                return opened == open
+            },
+            items: { photoEntries([("Download", true)]) },
+            press: { index in
+                guard index == 0, state == opened, safe(menuOpen: true) else { return .notPressed }
+                inputs.append("Download")
+                if !staysOpen { state = clear }
+                return .succeeded
+            },
+            closeAndVerify: {
+                guard let opened else { return false }
+                return closePhotoMenu(
+                    opened: opened, read: { state }, safe: { safe(menuOpen: true) },
+                    escape: { inputs.append("Escape"); state = clear }, until: { _, done in done() })
+            })
+        #expect(result == .downloaded)
+        #expect(state.clear)
+        #expect(inputs == (staysOpen ? ["AXShowMenu", "Download", "Escape"] : ["AXShowMenu", "Download"]))
+        #expect(proofs == (staysOpen ? 2 : 1))
+    }
+}
+
 @Test func photoMenuUsesOnlyOnScreenPopupIdentifiersForThisProcess() {
     func window(_ owner: Int, _ layer: Int, _ number: Int) -> [String: Any] {
         [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: layer,

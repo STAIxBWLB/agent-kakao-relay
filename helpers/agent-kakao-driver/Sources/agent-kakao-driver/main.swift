@@ -357,7 +357,7 @@ func readAttrs(
 /// attributes. All other reads still stop at the first error.
 private func readAttributeBatch(
     _ element: AXUIElement, _ names: [String], timeoutFails: Bool = true,
-    strict: Bool, collectFailures: Bool
+    strict: Bool, collectFailures: Bool, allowUnsupported: Bool = true
 ) -> Result<AXAttributeBatch, AXReadFailure> {
     var raw: CFArray?
     let status = AXUIElementCopyMultipleAttributeValues(
@@ -375,8 +375,8 @@ private func readAttributeBatch(
             if AXValueGetType(boxed) == .axError {
                 var error = AXError.success
                 let decoded = AXValueGetValue(boxed, .axError, &error)
-                if (strict && !decoded) || (timeoutFails && error == .cannotComplete)
-                    || (strict && error != .attributeUnsupported && error != .noValue)
+                let absent = error == .noValue || (allowUnsupported && error == .attributeUnsupported)
+                if (strict && (!decoded || !absent)) || (timeoutFails && error == .cannotComplete)
                 {
                     let kind = strict && !decoded ? "malformed AX error" : axErrorName(error)
                     let failure = AXReadFailure(kind: kind, attribute: name)
@@ -2192,10 +2192,21 @@ func commandDownloadPhoto(_ args: Args) {
     case nil: fail("[REFUSED] no verified photo menu action")
     }
 
-    func safe() -> Bool {
-        photoInputSafe(
-            sameRoom: readWindowTitle(window) == shownTitle, dialogFree: dialogGuard(window, in: app) == nil,
-            focused: isKeyWindow(window, of: app), front: kakaoFrontmost(running))
+    func safe(menuOpen: Bool) -> Bool {
+        let sameRoom = readWindowTitle(window) == shownTitle
+        let dialogFree = dialogGuard(window, in: app) == nil
+        let verified = photoMenuRoomMatches(
+            room: window, menuOpen: menuOpen, isKey: { isKeyWindow(window, of: app) },
+            read: {
+                // Read both window links together. Only noValue may omit
+                // focus. An unsupported attribute must also refuse input.
+                try? readAttributeBatch(
+                    app, ["AXMainWindow", "AXFocusedWindow"], strict: true,
+                    collectFailures: false, allowUnsupported: false
+                ).get().values
+            }, decode: { axElement($0) })
+        return photoInputSafe(
+            sameRoom: sameRoom, dialogFree: dialogFree, focused: verified, front: kakaoFrontmost(running))
     }
     typealias State = PhotoMenuState<AXUIElement>
     func menuState(requireImage: Bool = false) -> State? {
@@ -2242,7 +2253,7 @@ func commandDownloadPhoto(_ args: Args) {
         return (buttons, items)
     }
 
-    guard menuState(requireImage: true)?.clear == true, safe(), photoPopups(pid)?.isEmpty == true else {
+    guard menuState(requireImage: true)?.clear == true, safe(menuOpen: false), photoPopups(pid)?.isEmpty == true else {
         fail("[REFUSED] a menu or dialog may be open")
     }
     var opened: State?
@@ -2268,7 +2279,7 @@ func commandDownloadPhoto(_ args: Args) {
                 menuState(requireImage: true) == opened, let listed, let fresh = entries(menu),
                 fresh.items == listed.items, fresh.buttons == listed.buttons,
                 let parent = axElement(attribute(fresh.buttons[index], "AXParent")), CFEqual(parent, menu),
-                safe(), photoPopups(pid) == [popup]
+                safe(menuOpen: true), photoPopups(pid) == [popup]
             else { return .notPressed }
             return AXUIElementPerformAction(fresh.buttons[index], "AXPress" as CFString) == .success
                 ? .succeeded : .failed
@@ -2278,7 +2289,7 @@ func commandDownloadPhoto(_ args: Args) {
             let send = photoEscape(pid)
             return closePhotoMenu(
                 opened: opened, read: { menuState() },
-                safe: { send != nil && safe() && photoPopups(pid) == [popup] },
+                safe: { send != nil && safe(menuOpen: true) && photoPopups(pid) == [popup] },
                 escape: { send?() }, until: waitFor)
         })
     if let error = result.error { fail(error) }
