@@ -409,6 +409,10 @@ mod tests {
 cd "$(dirname "$0")" || exit 1
 test "$1" = download-photo || exit 1
 echo "$3" >> calls
+if test -e refusal; then
+  cat refusal
+  exit 1
+fi
 if test -e uncertain; then
   echo '{"error":"[PHOTO_UNKNOWN] verify the download"}'
   exit 1
@@ -659,6 +663,32 @@ echo '{"ok":true,"menu_closed":true}'
         assert!(pending(&root.join("state")));
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n");
         assert!(!root.join("media/captured.jsonl").exists());
+    }
+
+    #[test]
+    fn closed_menu_refusals_skip_only_that_photo_and_clear_the_journal() {
+        for refusal in [
+            "[REFUSED] photo menu has no Download item. Menu closed without pressing.",
+            "[REFUSED] could not verify the active photo menu and Download item. Menu closed without pressing.",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (config, driver) = setup(root);
+            let reply = root.join("refusal");
+            fs::write(&reply, serde_json::json!({"error": refusal}).to_string()).unwrap();
+            let result = attempt(&config, &driver, 7, 1);
+            assert!(matches!(
+                &result,
+                Err(CaptureError::Skipped(reason)) if reason.ends_with(refusal)
+            ), "{result:?}");
+            assert!(!pending(&root.join("state")));
+            assert!(!root.join("media/captured.jsonl").exists());
+
+            fs::remove_file(reply).unwrap();
+            assert!(attempt(&config, &driver, 8, 2).unwrap());
+            assert!(has_link(root, &photo(8, 2).1.id).unwrap());
+            assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "7\n8\n");
+        }
     }
 
     #[test]

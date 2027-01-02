@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Experimental photo downloads can open the menu from the photo's cell. The driver distinguishes a missing `Download` item from an unreadable menu and checks both the accessibility tree and the on-screen popup before reporting closure. Photo saving stays off by default.
+
 - File collection now continues through a text area when only an unused label returns `failure`. Unreadable children still block Save for that row. Check pending attachments before upgrading. A newly completed pass can advance the last-read date and mark requests outside the loaded range `unavailable`.
 
 - Skip a duplicate when a text row has a date separator but no clock and matches a stored message with a known time that day. Unmatched rows still use the read time.
