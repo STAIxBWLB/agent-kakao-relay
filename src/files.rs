@@ -136,9 +136,17 @@ pub struct RowSnapshot {
     /// Whether a `Save` button lives inside this row.
     pub has_save: bool,
     /// An incomplete or ambiguous row cannot be used for adoption or Save.
-    pub save_error: Option<&'static str>,
+    pub save_error: Option<RowSaveError>,
     /// Native sender, including an explicit unknown. Absent on older drivers.
     pub native_sender: Option<String>,
+}
+
+/// The original reason groups repeated skips. Details only describe
+/// the first observation and never determine whether Save is permitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSaveError {
+    kind: &'static str,
+    details: String,
 }
 
 /// A file bubble resolved from one row plus its surrounding context.
@@ -2297,6 +2305,8 @@ struct HelperRow {
     has_save: bool,
     #[serde(default)]
     complete: Option<bool>,
+    #[serde(skip)]
+    failure_fields: String,
     #[serde(default)]
     items: Option<Vec<crate::native::DumpItem>>,
     #[serde(default)]
@@ -2314,12 +2324,139 @@ fn attachment_metadata(texts: &[String]) -> bool {
         && texts.iter().any(|text| is_expiry_text(text))
 }
 
+// Only fixed driver vocabulary can reach the log. An invalid diagnostic
+// must not discard the row or change its existing Save checks.
+fn row_failure_fields(line: &str) -> String {
+    #[derive(Deserialize)]
+    struct Diagnostic {
+        incomplete: serde_json::Value,
+    }
+    let Ok(Diagnostic {
+        incomplete: failure,
+    }) = serde_json::from_str(line)
+    else {
+        return String::new();
+    };
+    const REASONS: &[&str] = &[
+        "request_failed",
+        "attribute_failed",
+        "missing_role",
+        "invalid_children",
+        "depth_limit",
+        "row_children_request_failed",
+        "row_children_attribute_failed",
+        "row_children_invalid",
+    ];
+    const ROLES: &[&str] = &[
+        "AXRow",
+        "AXCell",
+        "AXGroup",
+        "AXStaticText",
+        "AXTextArea",
+        "AXTextField",
+        "AXButton",
+        "AXLink",
+        "AXImage",
+        "AXScrollArea",
+        "AXScrollBar",
+        "AXTable",
+        "AXList",
+        "AXOutline",
+        "AXUnknown",
+    ];
+    const ATTRIBUTES: &[&str] = &[
+        "AXRole",
+        "AXValue",
+        "AXTitle",
+        "AXDescription",
+        "AXChildren",
+    ];
+    const ERRORS: &[&str] = &[
+        "invalid element",
+        "cannot complete",
+        "failure",
+        "illegal argument",
+        "attribute unsupported",
+        "no value",
+        "not implemented",
+        "api disabled",
+        "malformed reply",
+        "malformed AX error",
+        "other",
+    ];
+    let mut fields = String::new();
+    for (key, allowed) in [
+        ("reason", REASONS),
+        ("role", ROLES),
+        ("attribute", ATTRIBUTES),
+        ("error", ERRORS),
+    ] {
+        if let Some(value) = failure[key].as_str().filter(|s| allowed.contains(s)) {
+            fields.push_str(&format!(" {key}={value}"));
+        } else if key == "reason" {
+            break;
+        }
+    }
+    fields
+}
+
+impl HelperRow {
+    fn parse(line: &str) -> serde_json::Result<Self> {
+        let mut row = serde_json::from_str::<Self>(line)?;
+        // Parse the optional diagnostic separately. Even duplicate keys or
+        // excessive nesting must leave the original incomplete row intact.
+        if row.complete == Some(false) {
+            row.failure_fields = row_failure_fields(line);
+        }
+        Ok(row)
+    }
+
+    fn save_error(&self, texts: &[String]) -> Option<RowSaveError> {
+        let saves = self
+            .buttons
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|button| button.as_str() == Some("Save"))
+            .count();
+        // Older drivers could report has_save=false despite an exact Save.
+        let mismatch = saves == 1 && !self.has_save;
+        let incomplete = self.complete == Some(false);
+        let kind = if saves > 1 {
+            "multiple Save buttons"
+        } else if incomplete || mismatch {
+            "incomplete row"
+        } else if self.has_save && texts.iter().all(|text| is_row_noise(text)) {
+            "missing filename"
+        } else {
+            return None;
+        };
+
+        let details = if incomplete || mismatch {
+            let fields = if incomplete {
+                self.failure_fields.as_str()
+            } else {
+                " reason=save_flag_mismatch"
+            };
+            let yes_no = |seen| if seen { "yes" } else { "no" };
+            format!(
+                "{fields} save={} file_details={}",
+                yes_no(self.has_save || saves > 0),
+                yes_no(attachment_metadata(texts))
+            )
+        } else {
+            String::new()
+        };
+        Some(RowSaveError { kind, details })
+    }
+}
+
 /// Helper stdout back into snapshots. A malformed line is dropped rather than
 /// failing the whole pass, the same way `parse_row_lines` treats one.
 fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowSnapshot> {
     let parsed: Vec<_> = raw
         .lines()
-        .map(|line| serde_json::from_str::<HelperRow>(line.trim()))
+        .map(|line| HelperRow::parse(line.trim()))
         .collect();
     // A missing/malformed raw row cannot safely be crossed by look-ahead.
     // Older drivers retain the distance rule without any filename guess.
@@ -2358,24 +2495,7 @@ fn parse_helper_rows(raw: &str, labels: &mut BTreeSet<&'static str>) -> Vec<RowS
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
                 .collect();
-            let saves = row
-                .buttons
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|button| button.as_str() == Some("Save"))
-                .count();
-            let save_error = if saves > 1 {
-                Some("multiple Save buttons")
-            } else if row.complete == Some(false) || (saves == 1 && !row.has_save) {
-                // Before the separate flag, an incomplete read reported
-                // has_save=false even if the list contained an exact Save.
-                Some("incomplete row")
-            } else if row.has_save && texts.iter().all(|text| is_row_noise(text)) {
-                Some("missing filename")
-            } else {
-                None
-            };
+            let save_error = row.save_error(&texts);
             if !row.has_save && attachment_metadata(&texts) {
                 for button in row.buttons.as_array().into_iter().flatten() {
                     labels.insert(match button.as_str() {
@@ -2978,6 +3098,9 @@ pub fn capture_room(
             // here cannot double up with an adoption above.
             let mut claimed: HashSet<PathBuf> = ring.claimed_paths_seed();
             let mut relists = 0;
+            // A refresh can change the first failed check or readable
+            // evidence. Count the same skips as before those details existed.
+            let mut reported_rows = HashSet::new();
             // The occurrence key already includes the expected name and size.
             let mut refused_at = HashMap::new();
             let mut remaining: Option<HashSet<String>> = None;
@@ -3003,14 +3126,13 @@ pub fn capture_room(
                     }
                 };
                 for row in &rows {
-                    if let Some(reason) = row.save_error {
-                        let error = format!(
-                            "{room}: row {} skipped ({reason}). Check the file in the room and collect again",
-                            row.index
-                        );
-                        if !report.errors.contains(&error) {
+                    if let Some(reason) = &row.save_error {
+                        if reported_rows.insert((row.index, reason.kind)) {
                             report.skipped += 1;
-                            report.errors.push(error);
+                            report.errors.push(format!(
+                                "{room}: row {} skipped ({}){}. Check the file in the room and collect again",
+                                row.index, reason.kind, reason.details
+                            ));
                         }
                     }
                 }
@@ -5561,6 +5683,133 @@ pub(crate) mod tests {
         assert!(counts.listed_files(&rows).is_empty());
         assert_eq!(counts.finish(CaptureReport::default()).notes,
             ["listed=0 already=0 expired=0 too_big=0 capped=0 no_save=1 button=Open button=Save As button=Show in Finder button=unknown"]);
+    }
+
+    fn incomplete_row_errors(raw: &str) -> Vec<String> {
+        let downloads = TempDir::new().unwrap();
+        let sync = TempDir::new().unwrap();
+        let rows = parse_helper_rows(raw, &mut BTreeSet::new());
+        assert_eq!(rows.len(), raw.lines().count());
+        assert!(parse_rows(&rows).is_empty());
+        let ui = FakeUi::new(downloads.path(), rows);
+        let report = capture_room(
+            &ui,
+            &mut FileRing::default(),
+            &files_config(downloads.path()),
+            "Sample",
+            "sample",
+            sync.path(),
+            today(),
+            &MessageIndex::default(),
+            &|| false,
+            None,
+        );
+        assert_eq!(ui.calls(), ["scroll", "list"]);
+        assert!(!report.complete());
+        assert_eq!(report.skipped as usize, report.errors.len());
+        report.errors
+    }
+
+    #[test]
+    fn incomplete_row_reports_each_check_and_only_the_readable_evidence() {
+        for reason in [
+            "request_failed",
+            "attribute_failed",
+            "missing_role",
+            "invalid_children",
+            "depth_limit",
+            "row_children_request_failed",
+            "row_children_attribute_failed",
+            "row_children_invalid",
+        ] {
+            let raw = serde_json::json!({
+                "index": 7, "complete": false, "has_save": false,
+                "texts": ["private-body"], "buttons": ["private-button"],
+                "incomplete": {"reason": reason}
+            });
+            assert_eq!(incomplete_row_errors(&raw.to_string()), [format!(
+                "Sample: row 7 skipped (incomplete row) reason={reason} save=no file_details=no. Check the file in the room and collect again"
+            )]);
+        }
+
+        let errors = incomplete_row_errors(
+            r#"{"index":0,"complete":false,"has_save":true,"buttons":["Save"],"texts":["private.pdf","Size: 4 B","Expiry : ~1/1/2099"],"incomplete":{"reason":"attribute_failed","role":"AXTextArea","attribute":"AXDescription","error":"cannot complete"}}
+{"index":1,"complete":false,"texts":["private.pdf","Size: 4 B","Expiry : ~1/1/2099"],"incomplete":{"reason":"row_children_attribute_failed","role":"AXRow","attribute":"AXChildren","error":"invalid element"}}
+{"index":2,"complete":false,"has_save":true,"texts":["private.pdf","Size: 4 B"],"incomplete":{"reason":"missing_role","attribute":"AXRole"}}"#,
+        );
+        assert_eq!(errors.len(), 3);
+        assert!(errors[0].contains("reason=attribute_failed role=AXTextArea attribute=AXDescription error=cannot complete save=yes file_details=yes"));
+        assert!(errors[1].contains("reason=row_children_attribute_failed role=AXRow attribute=AXChildren error=invalid element save=no file_details=yes"));
+        assert!(errors[2].contains("reason=missing_role attribute=AXRole save=yes file_details=no"));
+        assert!(!errors.join(" ").contains("private"));
+    }
+
+    #[test]
+    fn incomplete_row_legacy_and_save_flag_mismatch_stay_distinct() {
+        let errors = incomplete_row_errors(
+            r#"{"index":1,"complete":false,"texts":[]}
+{"index":2,"buttons":["Save"],"has_save":false}
+{"index":3,"complete":false,"buttons":["Save","Save"],"has_save":true,"incomplete":{"reason":"depth_limit"}}"#,
+        );
+        assert_eq!(errors.len(), 3);
+        assert!(errors[0].contains("skipped (incomplete row) save=no file_details=no"));
+        assert!(errors[1].contains(
+            "skipped (incomplete row) reason=save_flag_mismatch save=yes file_details=no"
+        ));
+        assert!(errors[2].contains(
+            "skipped (multiple Save buttons) reason=depth_limit save=yes file_details=no"
+        ));
+        // Diagnostic data alone never changes eligibility.
+        let rows = parse_helper_rows(
+            r#"{"index":4,"complete":true,"has_save":true,"buttons":["Save"],"texts":["sample.pdf","Size: 4 B"],"incomplete":{"reason":"depth_limit"}}"#,
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(parse_rows(&rows).len(), 1);
+    }
+
+    #[test]
+    fn incomplete_row_never_echoes_untrusted_fields_or_drops_the_error() {
+        for detail in [
+            serde_json::json!({"reason":"private\nmessage", "role":"AXPrivate", "error":"private.pdf"}),
+            serde_json::json!({"reason":"private".repeat(512)}),
+            serde_json::json!({"reason":"attribute_failed","attribute":"AXValue\nprivate","role":"AXPrivate","error":"private".repeat(512),"extra":"private"}),
+            serde_json::json!({"reason":["private"],"role":42}),
+            serde_json::json!("private"),
+        ] {
+            let raw = serde_json::json!({"index":2,"complete":false,"incomplete":detail});
+            let errors = incomplete_row_errors(&raw.to_string());
+            assert_eq!(errors.len(), 1);
+            let line = &errors[0];
+            assert!(line.contains("skipped (incomplete row)"));
+            assert!(line.contains("save=no file_details=no"));
+            assert_eq!(line.lines().count(), 1);
+            assert!(!line.to_lowercase().contains("private"));
+        }
+    }
+
+    #[test]
+    fn incomplete_row_changed_diagnostics_do_not_count_a_second_skip() {
+        let errors = incomplete_row_errors(
+            r#"{"index":1,"complete":false,"incomplete":{"reason":"missing_role"}}
+{"index":1,"complete":false,"has_save":true,"incomplete":{"reason":"depth_limit"}}"#,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("reason=missing_role save=no"));
+    }
+
+    #[test]
+    fn incomplete_row_malformed_diagnostic_cannot_hide_a_skip() {
+        let nested = format!("{}0{}", "[".repeat(140), "]".repeat(140));
+        let raw = format!(
+            r#"{{"index":0,"complete":false,"incomplete":{} }}
+{{"index":1,"complete":false,"incomplete":null,"incomplete":null}}"#,
+            nested
+        );
+        let errors = incomplete_row_errors(&raw);
+        assert_eq!(errors.len(), 2);
+        assert!(errors
+            .iter()
+            .all(|e| e.contains("skipped (incomplete row) save=no file_details=no")));
     }
 
     #[test]
