@@ -1502,6 +1502,43 @@ pub(crate) fn extract_at(dump: &ReadDump, limit: u32, today: Date) -> ReadOutput
     extract_with_row_times(dump, limit, today, None, false).0
 }
 
+/// Only these measurements survive extraction. No label text or position.
+#[derive(Debug, Clone)]
+pub struct LabelShape {
+    len: usize,
+    size: Option<(f64, f64)>,
+    known: bool,
+}
+
+/// Count the final read, after clock borrowing, photo filtering and the limit.
+pub(crate) fn missing_time_summary(messages: &[RawMessage]) -> Option<String> {
+    let mut missing = 0;
+    let mut known_date = 0;
+    let mut labels = Vec::new();
+    for row in messages {
+        if row.body.is_empty() || crate::kakao::parse_time_raw(&row.time_raw).is_some() {
+            continue;
+        }
+        missing += 1;
+        known_date += usize::from(row.date.is_some());
+        for label in &row.missing_time_labels {
+            let size = label
+                .size
+                .map_or_else(|| "?".into(), |(w, h)| format!("{w}x{h}"));
+            labels.push(format!(
+                "len={} size={size} known={}",
+                label.len, label.known
+            ));
+        }
+    }
+    (missing > 0).then(|| {
+        format!(
+            "native read: missing_time={missing} known_date={known_date} labels=[{}]",
+            labels.join(", ")
+        )
+    })
+}
+
 /// File capture uses the same sender and time rules on its flattened snapshot.
 pub(crate) struct FileContext {
     pub author: String,
@@ -1643,6 +1680,9 @@ fn extract_with_row_times(
     let mut messages: Vec<RawMessage> = Vec::new();
     let mut metas: Vec<TimeMeta> = Vec::new();
     let mut date: Option<String> = None;
+    // Only a dated separator establishes this. A matching tooltip can
+    // confirm it, but a day change or an undated boundary ends it.
+    let mut separator_date = false;
     // Set by a date separator row, consumed by the next emitted message.
     let mut pending_separator = false;
     // The last left-side sender, and the time of the row that named them:
@@ -1660,6 +1700,9 @@ fn extract_with_row_times(
             .filter(|item| item.role == STATIC_TEXT)
             .find_map(|item| item.help.as_deref().and_then(parse_help_date))
         {
+            if date.as_ref() != Some(&found) {
+                separator_date = false;
+            }
             date = Some(found);
         }
 
@@ -1692,6 +1735,7 @@ fn extract_with_row_times(
             if let Some(rows) = trace.as_deref_mut() {
                 rows[position]["date_separator"] = true.into();
             }
+            separator_date = day.is_some();
             date = day;
             left_anchor = None;
             photo_anchor = None;
@@ -1964,6 +2008,27 @@ fn extract_with_row_times(
         let long_preview_row = body_item
             .filter(|item| is_long_preview(item, &row.items))
             .map(|_| row.index);
+        let missing_time_labels = if !for_files && !body.is_empty() && minutes.is_none() {
+            labels
+                .iter()
+                .filter_map(|&(item, text)| {
+                    if Some(text) == named || filenames.contains(&text) {
+                        return None;
+                    }
+                    Some(LabelShape {
+                        len: normalize_ws(item.text()).chars().count(),
+                        size: item.frame.map(|frame| (frame.w, frame.h)),
+                        known: crate::kakao::is_ui_label(text)
+                            || crate::kakao::is_unread_count(text)
+                            || is_time_text(text)
+                            || is_date_like(text)
+                            || is_metadata_label(text),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         messages.push(RawMessage {
             author: author.clone(),
             body,
@@ -1978,6 +2043,8 @@ fn extract_with_row_times(
             image_count,
             link_count: links.max(urls),
             date: date.clone(),
+            separator_date,
+            missing_time_labels,
             attachment_names: if has_attachment {
                 filenames.iter().map(|name| name.to_string()).collect()
             } else {
@@ -2534,6 +2601,87 @@ mod tests {
     }
 
     #[test]
+    fn separator_date_ends_at_a_new_tooltip_day_and_never_backfills() {
+        let dump = parse_dump(
+            r#"{"chat":"sample","rows":[
+            {"index":0,"items":[{"role":"AXTextArea","value":"before"}]},
+            {"index":1,"items":[{"role":"AXTextArea","value":"tooltip only"},
+                                {"role":"AXStaticText","value":"Edited","help":"9/8/26"}]},
+            {"index":2,"items":[{"role":"AXTextArea","value":"2026-09-09"}]},
+            {"index":3,"items":[{"role":"AXTextArea","value":"under separator"}]},
+            {"index":4,"items":[{"role":"AXTextArea","value":"confirmed"},
+                                {"role":"AXStaticText","value":"Edited","help":"9/9/26"}]},
+            {"index":5,"items":[{"role":"AXTextArea","value":"day changed"},
+                                {"role":"AXStaticText","value":"Edited","help":"9/10/26"}]},
+            {"index":6,"items":[{"role":"AXTextArea","value":"after"}]},
+            {"index":7,"items":[{"role":"AXTextArea","value":"same date again"},
+                                {"role":"AXStaticText","value":"Edited","help":"9/9/26"}]}
+        ]}"#,
+        )
+        .unwrap();
+        let read = extract_at(&dump, 30, today());
+        let dates: Vec<_> = read
+            .messages
+            .iter()
+            .map(|m| (m.date.as_deref(), m.separator_date))
+            .collect();
+        assert_eq!(
+            dates,
+            [
+                (Some("2026-09-08"), false),
+                (Some("2026-09-08"), false),
+                (Some("2026-09-09"), true),
+                (Some("2026-09-09"), true),
+                (Some("2026-09-10"), false),
+                (Some("2026-09-10"), false),
+                (Some("2026-09-09"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_time_summary_reports_only_unnamed_label_shapes_for_text_and_files() {
+        let dump = parse_dump(
+            r#"{"chat":"private-room-z","rows":[
+            {"index":0,"items":[
+                {"role":"AXStaticText","value":"private-sender-z"},
+                {"role":"AXTextArea","value":"private-body-z"},
+                {"role":"AXStaticText","title":"Edited","frame":{"w":37,"h":14}},
+                {"role":"AXStaticText","description":"opaque-z","frame":{"w":56,"h":15}}
+            ]},
+            {"index":1,"items":[{"role":"AXTextArea","value":"2026-09-10"}]},
+            {"index":2,"items":[
+                {"role":"AXStaticText","value":"private-sender-z"},
+                {"role":"AXStaticText","value":"private-file-z.pdf"},
+                {"role":"AXStaticText","value":"Unread 7"},
+                {"role":"AXButton","title":"Save"}
+            ]}
+        ]}"#,
+        )
+        .unwrap();
+        let read = extract_at(&dump, 30, today());
+        assert!(read.messages[1].has_attachment);
+        assert_eq!(
+            missing_time_summary(&read.messages).as_deref(),
+            Some("native read: missing_time=2 known_date=1 labels=[len=6 size=37x14 known=true, len=8 size=56x15 known=false, len=8 size=? known=true]")
+        );
+    }
+
+    #[test]
+    fn missing_time_summary_uses_the_final_clock_after_borrowing() {
+        let dump = parse_dump(BUTTON_DAYS).unwrap();
+        let mut read = extract_at(&dump, 30, today());
+        assert!(read.messages.iter().all(|m| !m.separator_date));
+        assert_eq!(read.messages[0].time_raw, "4:15 PM");
+        assert_eq!(missing_time_summary(&read.messages), None);
+        read.messages[0].time_raw = "unusable".into();
+        assert_eq!(
+            missing_time_summary(&read.messages).as_deref(),
+            Some("native read: missing_time=1 known_date=1 labels=[]")
+        );
+    }
+
+    #[test]
     fn described_days_keep_their_runs_with_or_without_tooltips() {
         for korean in [false, true] {
             let mut dump = parse_dump(DESCRIBED_DAYS).unwrap();
@@ -2558,6 +2706,7 @@ mod tests {
                     ]
                 );
                 assert!(out.messages[3].is_photo_only());
+                assert!(out.messages.iter().all(|m| m.separator_date));
                 assert_eq!(trace["rows"][2]["date_separator"], true);
                 assert_eq!(trace["rows"][4]["time_source"], 6);
                 for marker in [3, 5] {

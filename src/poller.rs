@@ -1149,6 +1149,9 @@ fn poll_once_with_guard(
                     dedupe.resume.remove(&chat.name)
                 };
                 count.read = output.messages.len();
+                if let Some(line) = crate::native::missing_time_summary(&output.messages) {
+                    state::log_line(state_dir, &line);
+                }
                 let plan = filing::filing_plan(
                     &output.messages,
                     config.read_limit as usize,
@@ -1173,9 +1176,33 @@ fn poll_once_with_guard(
                 let mut photo_presses = 0;
                 let mut outside_first_day = 0u32;
                 let mut photo_skips = std::collections::BTreeMap::<String, u32>::new();
-                let estimates = filing::published_estimates(&sync_root, &slug, &plan, &dedupe);
-                let times = filing::published_times(&sync_root, &slug, &plan);
+                let corrections = filing::time_records(&sync_root, &slug);
+                let mut matched = HashMap::new();
+                let estimates = filing::published_without_clock(
+                    &sync_root,
+                    &slug,
+                    &plan,
+                    &dedupe,
+                    reference.time_zone(),
+                    &corrections,
+                )
+                .and_then(|found| {
+                    matched = found;
+                    filing::published_estimates(&sync_root, &slug, &plan, &dedupe, &matched)
+                });
+                let times = filing::published_times(&sync_root, &slug, &plan, corrections);
                 for (i, (raw, mut row)) in output.messages.iter().zip(plan).enumerate() {
+                    // This read can link to the stored occurrence. Even
+                    // should_write can remember an undated key, so bypass it.
+                    if let Some(saved) = matched.get(&i) {
+                        file_messages.add_message(
+                            &raw.attachment_names,
+                            &saved.id,
+                            &saved.sent_at[11..16],
+                            true,
+                        );
+                        continue;
+                    }
                     // Stop new writes after a failure, but keep checking earlier
                     // captures for the file pass, which still runs.
                     let skipped = !envelopes_written || !row.should_write(&mut dedupe, &chat.name);
@@ -9032,6 +9059,410 @@ esac
         });
         let after = ids(&window, now + jiff::Span::new().days(1));
         assert_eq!(after.difference(&before).count(), 1);
+    }
+
+    const CLOCK_DAY: &str = "2026-09-02";
+    const CLOCK_READ: &str = "2026-10-05T12:34:00+09:00";
+
+    fn clock_rig(dir: &Path) -> (Config, KakaoClient) {
+        let (mut config, client) = window_rig(dir);
+        config.test_now = Some(state::parse_rfc3339(CLOCK_READ).unwrap());
+        (config, client)
+    }
+
+    #[test]
+    fn missing_clock_rechecks_the_day_without_remembering_the_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        show_rows(dir, &[row("sample-a", "14:20", Some(CLOCK_DAY))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        let ids = filed(&config, "id");
+        let before = DedupeStore::load(dir).unwrap();
+        show_rows(dir, &[row("sample-a", "", Some(CLOCK_DAY))]);
+        for _ in 0..3 {
+            let result = retry_cycle(dir, &config, &client);
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!(result.new, 0);
+            assert_eq!(filed(&config, "id"), ids);
+            let after = DedupeStore::load(dir).unwrap();
+            assert_eq!(after.rings, before.rings);
+            assert_eq!(after.high_water, before.high_water);
+        }
+        let restarted = KakaoClient::new(dir.join("agent-kakao-driver"));
+        assert_eq!(retry_cycle(dir, &config, &restarted).new, 0);
+        // An undated key for the match would hide this later message.
+        show_rows(dir, &[row("sample-a", "", Some("2026-09-03"))]);
+        assert_eq!(retry_cycle(dir, &config, &restarted).new, 1);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-09-02T14:20:00+09:00", CLOCK_READ]
+        );
+    }
+
+    #[test]
+    fn missing_clock_in_a_full_window_matches_a_stored_expansion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        let limit = config.read_limit as usize;
+        let mut view = rows(0, limit - 1, "12:00", "2026-09-01");
+        let prefix = "x".repeat(500);
+        view.push(row(&format!("{prefix} tail"), "14:20", Some(CLOCK_DAY)));
+        show_rows(dir, &view);
+        assert_eq!(retry_cycle(dir, &config, &client).new, limit);
+        let ids = filed(&config, "id");
+
+        view[limit - 1] = row(&format!("{prefix}…"), "", Some(CLOCK_DAY));
+        let mut dump: serde_json::Value = serde_json::from_str(&dump_of(&view)).unwrap();
+        let items = dump["rows"][2 * limit - 1]["items"].as_array_mut().unwrap();
+        let y = items[1]["frame"]["y"].as_u64().unwrap() + 40;
+        items.push(serde_json::json!({"role":"AXButton","frame":{"x":80,"y":y,"w":240,"h":34}}));
+        std::fs::write(dir.join("read-dump.json"), dump.to_string()).unwrap();
+        for _ in 0..3 {
+            let result = retry_cycle(dir, &config, &client);
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!((result.read, result.new), (limit, 0));
+            assert_eq!(filed(&config, "id"), ids);
+        }
+        assert_eq!(expand_calls(&dir.join("agent-kakao-driver")), 0);
+    }
+
+    #[test]
+    fn missing_clock_after_a_failed_ring_save_uses_the_original_envelope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        show_rows(dir, &[row("sample-b", "14:20", Some(CLOCK_DAY))]);
+        let state = dir.join("dedupe.json");
+        let report = poll_once_with_guard(
+            &config,
+            &config.managed_chats(),
+            &client,
+            dir,
+            &mut RuntimeInfo::default(),
+            Duration::ZERO,
+            &NO_FOCUS_WAIT,
+            |_| Ok(false),
+            false,
+            &mut |_| std::fs::create_dir(&state).unwrap(),
+            None,
+        );
+        assert_eq!(report.new_messages, 1);
+        assert_eq!(log_count(dir, "cannot persist dedupe store"), 1);
+        std::fs::remove_dir(state).unwrap();
+        let original = filed(&config, "id");
+        show_rows(dir, &[row("sample-b", "", Some(CLOCK_DAY))]);
+        for _ in 0..3 {
+            let result = retry_cycle(dir, &config, &client);
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!(result.new, 0);
+            assert_eq!(filed(&config, "id"), original);
+            assert_eq!(DedupeStore::load(dir).unwrap().ring_len(RETRY_ROOM), 0);
+        }
+    }
+
+    #[test]
+    fn missing_clock_twins_use_only_one_known_copy_each() {
+        for copies in [1, 2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = clock_rig(dir);
+            let mut known = vec![row("sample-c", "14:20", Some(CLOCK_DAY))];
+            if copies == 2 {
+                known.push(row("sample-c", "14:35", None));
+            }
+            show_rows(dir, &known);
+            assert_eq!(retry_cycle(dir, &config, &client).new, copies);
+            let twins = [
+                row("sample-c", "", Some(CLOCK_DAY)),
+                row("sample-c", "", None),
+                row("sample-c", "", None),
+            ];
+            show_rows(dir, &twins[..copies + 1]);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            assert_eq!(filed_texts(&config).len(), copies + 1);
+        }
+    }
+
+    #[test]
+    fn missing_clock_remembered_first_row_consumes_the_known_copy() {
+        for corrected in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = clock_rig(dir);
+            let text = "sample-r";
+            if !corrected {
+                show_rows(dir, &[row(text, "14:20", Some(CLOCK_DAY))]);
+                assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            }
+            // An earlier read without a date has already remembered #1.
+            show_rows(dir, &[row(text, "", None)]);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            let before = filed(&config, "id");
+            if corrected {
+                write_test_time(
+                    &clock_room(&config),
+                    &before[0],
+                    "2026-09-02T14:20:00+09:00",
+                );
+            }
+            show_rows(dir, &[row(text, "", Some(CLOCK_DAY)), row(text, "", None)]);
+            let result = retry_cycle(dir, &config, &client);
+            assert_eq!((result.read, result.new), (2, 1), "correction {corrected}");
+            assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            assert_eq!(filed(&config, "id").len(), before.len() + 1);
+        }
+    }
+
+    #[test]
+    fn missing_clock_above_the_window_consumes_the_known_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client) = clock_rig(dir);
+        config.read_limit = 1;
+        let text = "sample-s";
+        show_rows(dir, &[row(text, "14:20", Some(CLOCK_DAY))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        // The driver returned both rows, but only the last may be filed.
+        show_rows(dir, &[row(text, "", Some(CLOCK_DAY)), row(text, "", None)]);
+        let result = retry_cycle(dir, &config, &client);
+        assert_eq!((result.read, result.new), (2, 1));
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert_eq!(
+            filed(&config, "sent_at"),
+            ["2026-09-02T14:20:00+09:00", CLOCK_READ]
+        );
+    }
+
+    #[test]
+    fn missing_clock_on_a_new_message_keeps_the_read_time_and_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        show_rows(dir, &[row("sample-d", "", Some(CLOCK_DAY))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        assert_eq!(filed(&config, "sent_at"), [CLOCK_READ]);
+        assert_eq!(
+            DedupeStore::load(dir).unwrap().high_water[RETRY_ROOM],
+            CLOCK_READ
+        );
+        let room = clock_room(&config);
+        let file = std::fs::read_dir(room.join("2026-10-05"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["message"]["sent_at_estimated"], true);
+        show_rows(dir, &[row("sample-d", "14:20", Some(CLOCK_DAY))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+        assert_eq!(filed(&config, "sent_at"), [CLOCK_READ]);
+    }
+
+    fn clock_room(config: &Config) -> std::path::PathBuf {
+        let bus = config.sync_root();
+        bus.join("messages")
+            .join(&build_slug_map(config, &bus).unwrap()[RETRY_ROOM])
+    }
+
+    #[test]
+    fn missing_clock_uses_only_explicit_known_times_or_a_verified_correction() {
+        for (estimated, correction, expected) in [
+            (Some(true), false, 1),
+            (None, false, 1),
+            (None, true, 1),
+            (Some(true), true, 0),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = clock_rig(dir);
+            let date = if correction { "2026-09-05" } else { CLOCK_DAY };
+            show_rows(dir, &[row("sample-e", "09:42", Some(date))]);
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            let room = clock_room(&config);
+            let file = std::fs::read_dir(room.join(date))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut data: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let msg = &mut data["message"];
+            if let Some(flag) = estimated {
+                msg["sent_at_estimated"] = flag.into();
+            } else {
+                msg.as_object_mut().unwrap().remove("sent_at_estimated");
+            }
+            if correction {
+                // Midnight local time on the separator date. Neither the
+                // original folder nor the UTC date identifies the right day.
+                write_test_time(&room, msg["id"].as_str().unwrap(), "2026-09-01T15:00:00Z");
+            }
+            let original = data.to_string();
+            std::fs::write(&file, &original).unwrap();
+            show_rows(dir, &[row("sample-e", "", Some(CLOCK_DAY))]);
+            let result = retry_cycle(dir, &config, &client);
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!(
+                result.new, expected,
+                "{estimated:?}, correction {correction}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn missing_clock_requires_the_separator_same_sender_and_same_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        let show = |rows: &[(&str, &str, &str, Option<&str>)]| {
+            std::fs::write(dir.join("read-dump.json"), read_dump(RETRY_ROOM, rows)).unwrap()
+        };
+        let day = Some(CLOCK_DAY);
+        show(&[
+            ("Sample A", "undated", "14:20", day),
+            ("Sample A", "different author", "14:21", day),
+            ("Sample A", "same words", "14:22", day),
+            ("Sample A", "sample-f", "14:23", day),
+        ]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 4);
+        show(&[
+            ("Sample A", "undated", "", None),
+            ("Sample B", "different author", "", day),
+            ("Sample A", "same  words", "", day),
+            ("Sample   A", "sample-f", "", day),
+        ]);
+        let result = retry_cycle(dir, &config, &client);
+        assert_eq!(result.new, 3);
+        let texts = filed_texts(&config);
+        assert_eq!(texts.iter().filter(|s| *s == "sample-f").count(), 1);
+        assert!(texts.contains(&"same  words".into()));
+    }
+
+    #[test]
+    fn missing_clock_history_is_read_only_for_needed_days_and_unseen_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = clock_rig(dir);
+        let room = clock_room(&config);
+        let day = room.join(CLOCK_DAY);
+        std::fs::create_dir_all(&day).unwrap();
+        let broken = day.join("100000-1234abcd.json");
+        std::fs::write(&broken, "broken-synthetic").unwrap();
+        show_rows(dir, &[row("sample-g", "", Some("2026-09-03"))]);
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        // This key is now in the ring. Do not inspect the bad day.
+        show_rows(dir, &[row("sample-g", "", Some(CLOCK_DAY))]);
+        let remembered = retry_cycle(dir, &config, &client);
+        assert_eq!(remembered.new, 0);
+        assert!(remembered.error.is_none());
+        show_rows(dir, &[row("sample-h", "", Some(CLOCK_DAY))]);
+        let mut runtime = RuntimeInfo::default();
+        recorded_cycle(dir, &config, &client, &mut runtime, &mut |_| Ok(false));
+        assert_storage_failure(dir, &config, &runtime, "cannot verify existing message");
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "broken-synthetic"
+        );
+        std::fs::remove_file(broken).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+    }
+
+    #[test]
+    fn missing_clock_links_the_file_to_the_stored_id_and_logs_only_structure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (mut config, client) = clock_rig(dir);
+        let filename = "notes-0.pdf";
+        let file = row(filename, "15:13", Some(CLOCK_DAY));
+        let mut dump: serde_json::Value =
+            serde_json::from_str(&dump_of(std::slice::from_ref(&file))).unwrap();
+        let items = dump["rows"][1]["items"].as_array_mut().unwrap();
+        items[1]["role"] = "AXStaticText".into();
+        items.push(serde_json::json!({"role":"AXButton","title":"Save"}));
+        let read = dir.join("read-dump.json");
+        std::fs::write(&read, dump.to_string()).unwrap();
+        assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+        let original = filed(&config, "id");
+
+        let label = &mut dump["rows"][1]["items"][2];
+        label["value"] = "Edited".into();
+        label["frame"]["w"] = 37.into();
+        std::fs::write(&read, dump.to_string()).unwrap();
+        let downloads = dir.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        config.chats[0].files_allowed = true;
+        config.files.enabled = true;
+        config.files.download_dir = Some(downloads.display().to_string());
+        let result = files_shadow_cycle(dir, &config, &client, clock_ui(downloads, 1), false);
+        assert_eq!((result.new, result.files), (0, 1), "{result:?}");
+        let manifest =
+            std::fs::read_to_string(config.sync_root().join("media/captured.jsonl")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(saved["message_id"], original[0]);
+        assert_eq!(filed(&config, "id"), original);
+
+        let logs = std::fs::read_to_string(dir.join("relay.log")).unwrap();
+        let mut lines = logs
+            .lines()
+            .filter(|line| line.contains("native read: missing_time="));
+        let summary = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        assert!(summary.contains("missing_time=1 known_date=1"));
+        assert!(summary.contains("len=6 size=37x14 known=true"));
+        for private in [file.0.as_str(), filename, "Edited", RETRY_ROOM, CLOCK_DAY] {
+            assert!(!summary.contains(private));
+        }
+    }
+
+    #[test]
+    fn missing_clock_never_claims_the_copy_used_by_a_timed_row() {
+        for (corrected, lost_ring) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (config, client) = clock_rig(dir);
+            let sample = row("sample-m", "14:20", Some(CLOCK_DAY));
+            if corrected {
+                // An older estimate with a readable clock but no date.
+                // Only the time record can identify its dated occurrence.
+                show_rows(dir, &[row("sample-m", "14:20", None)]);
+            } else {
+                show_rows(dir, std::slice::from_ref(&sample));
+            }
+            assert_eq!(retry_cycle(dir, &config, &client).new, 1);
+            if corrected {
+                write_test_time(
+                    &clock_room(&config),
+                    &filed(&config, "id")[0],
+                    "2026-09-02T14:20:00+09:00",
+                );
+            }
+            std::fs::remove_file(dir.join("dedupe.json")).unwrap();
+            if !lost_ring {
+                // Learn the dated ID so it becomes the next read's anchor.
+                show_rows(dir, std::slice::from_ref(&sample));
+                assert_eq!(retry_cycle(dir, &config, &client).new, 0);
+            }
+            show_rows(dir, &[sample, row("sample-m", "", Some(CLOCK_DAY))]);
+            let result = retry_cycle(dir, &config, &client);
+            assert_eq!(result.new, 1, "correction {corrected}");
+            assert_eq!(filed_texts(&config).len(), 2);
+        }
+    }
+
+    fn write_test_time(room: &Path, id: &str, sent: &str) {
+        let time = serde_json::json!({
+            "schema":"kakao-time/v1", "message_id":id,
+            "sent_at":sent, "precision":"minute",
+            "source":kakao::ENGINE_EXPORT, "recorded_at":CLOCK_READ,
+        });
+        std::fs::write(room.join("times.jsonl"), format!("{time}\n")).unwrap();
     }
 
     #[test]
