@@ -1747,6 +1747,7 @@ func popupNumbers(_ windows: [[String: Any]]?, pid: Int, forPhoto: Bool) -> Set<
 public enum PhotoCheck: String, Error, CaseIterable {
     case arguments = "photo arguments"
     case foreground = "foreground app"
+    case returnFromFinder = "return from Finder"
     case room = "room window"
     case focus = "focused room"
     case dialog = "dialog guard"
@@ -1798,6 +1799,60 @@ public enum PhotoCheck: String, Error, CaseIterable {
     public func appending(to sentence: String) -> String {
         let separator = sentence.hasSuffix(".") ? " " : ". "
         return sentence + separator + "Failed check: " + rawValue + "."
+    }
+}
+
+public enum PhotoFocus {
+    case kakao, other(String), unreadable
+
+    fileprivate static let finderID = "com.apple.finder"
+
+    /// A readable focused PID is decisive. Only a missing PID permits
+    /// app-specific reads, and only an explicit false permits checking Finder.
+    public static func identify(
+        kakaoPID: pid_t, focusedPID: () -> pid_t?, bundleID: (pid_t) -> String?,
+        finderPID: (String) -> pid_t?, frontmost: (pid_t) -> AnyObject?
+    ) -> PhotoFocus {
+        if let pid = focusedPID() {
+            if pid == kakaoPID { return .kakao }
+            guard let bundle = bundleID(pid) else { return .unreadable }
+            return .other(bundle)
+        }
+
+        func flag(_ pid: pid_t) -> Bool? {
+            guard let value = frontmost(pid), CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+            return value as? Bool
+        }
+        guard let kakao = flag(kakaoPID) else { return .unreadable }
+        if kakao { return .kakao }
+        guard let pid = finderPID(finderID), flag(pid) == true else { return .unreadable }
+        return .other(finderID)
+    }
+}
+
+enum PhotoStart {
+    case proceed, activate, refuse
+}
+
+func photoStart(_ focus: PhotoFocus) -> PhotoStart {
+    switch focus {
+    case .kakao: return .proceed
+    case .other(PhotoFocus.finderID): return .activate
+    case .other, .unreadable: return .refuse
+    }
+}
+
+/// Only the initial focus observation may authorize an activation. The
+/// wait only observes, even if Finder stays in front.
+public func photoForegroundFailure(
+    _ focus: PhotoFocus, activate: () -> Void, wait: (Double) -> Bool
+) -> PhotoCheck? {
+    switch photoStart(focus) {
+    case .proceed: return nil
+    case .refuse: return .foreground
+    case .activate:
+        activate()
+        return wait(2) ? nil : .returnFromFinder
     }
 }
 

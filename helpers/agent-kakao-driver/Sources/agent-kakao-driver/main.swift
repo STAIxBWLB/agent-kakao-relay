@@ -2142,6 +2142,26 @@ private func photoEscape(_ pid: pid_t) -> (() -> Void)? {
     }
 }
 
+/// The system-wide focus read can fail while Finder is in front.
+/// Fall back to live AX flags only when no focused PID was readable.
+private func initialPhotoFocus(_ running: NSRunningApplication) -> PhotoFocus {
+    PhotoFocus.identify(
+        kakaoPID: running.processIdentifier,
+        focusedPID: {
+            var pid: pid_t = 0
+            guard let focused = axElement(attribute(AXUIElementCreateSystemWide(), "AXFocusedApplication")),
+                AXUIElementGetPid(focused, &pid) == .success
+            else { return nil }
+            return pid
+        },
+        bundleID: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+        finderPID: { identifier in
+            NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                .first { $0.bundleIdentifier == identifier }?.processIdentifier
+        },
+        frontmost: { attribute(AXUIElementCreateApplication($0), "AXFrontmost") })
+}
+
 /// Menu input is scoped to a single, reverified image. No coordinate click,
 /// global shortcut, warning acceptance, retry, or search for another image.
 func commandDownloadPhoto(_ args: Args) {
@@ -2152,8 +2172,13 @@ func commandDownloadPhoto(_ args: Args) {
         let limit = args.limit, (1...100).contains(limit), args.positional[2].utf8.count == 64
     else { refuse(.arguments, "download-photo needs TITLE INDEX PHOTO_SHA256 --limit N") }
     let title = nfc(args.title())
-    guard let running = runningKakao(), kakaoFrontmost(running) else {
-        refuse(.foreground, "KakaoTalk must be frontmost")
+    let foregroundProblem = "KakaoTalk must be frontmost"
+    guard let running = runningKakao() else { refuse(.foreground, foregroundProblem) }
+    if let check = photoForegroundFailure(
+        initialPhotoFocus(running), activate: { activate(running) },
+        wait: { seconds in waitFor(seconds) { kakaoFrontmost(running) } })
+    {
+        refuse(check, foregroundProblem)
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
     let titled = roomWindows(title, number: args.window, in: app)
