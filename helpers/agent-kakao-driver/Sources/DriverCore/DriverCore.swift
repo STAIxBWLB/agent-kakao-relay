@@ -724,6 +724,124 @@ private func elementList<Element>(_ attributes: [String: AnyObject]?, key: Strin
     return items as? [Element]
 }
 
+/// A failed AX request, or one failed attribute in a successful request.
+public struct AXReadFailure: Error {
+    public let kind: String
+    let attribute: String?
+    let role: String?
+
+    public init(kind: String, attribute: String? = nil, role: String? = nil) {
+        self.kind = kind
+        self.attribute = attribute
+        self.role = role
+    }
+}
+
+private let rowAttributes = ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"]
+private let rowRoles = [
+    "AXRow", "AXCell", "AXGroup", "AXStaticText", "AXTextArea", "AXTextField", "AXButton", "AXLink",
+    "AXImage", "AXScrollArea", "AXScrollBar", "AXTable", "AXList", "AXOutline", "AXUnknown",
+]
+private let rowErrors = [
+    "invalid element", "cannot complete", "failure", "illegal argument", "attribute unsupported",
+    "no value", "not implemented", "api disabled", "malformed reply", "malformed AX error",
+]
+
+public struct RowInfo<Element> {
+    public fileprivate(set) var texts: [String] = []
+    public fileprivate(set) var buttons: [String] = []
+    public fileprivate(set) var saveButtons: [Element] = []
+    public fileprivate(set) var image = false
+    public private(set) var incomplete: [String: String]?
+    public var complete: Bool { incomplete == nil }
+
+    public var saveButton: Element? {
+        complete && saveButtons.count == 1 ? saveButtons.first : nil
+    }
+
+    // Keep only the first failure. Never copy free-form AX strings into the diagnostic.
+    fileprivate mutating func fail(
+        _ reason: String, role: String? = nil, attribute: String? = nil, error: String? = nil
+    ) {
+        guard incomplete == nil else { return }
+        var fields = ["reason": reason]
+        if let role { fields["role"] = rowRoles.first { $0 == role } }
+        if let attribute { fields["attribute"] = rowAttributes.first { $0 == attribute } }
+        if let error { fields["error"] = rowErrors.first { $0 == error } ?? "other" }
+        incomplete = fields
+    }
+}
+
+/// Collect one row's own texts and buttons. A nested row is skipped: it is its
+/// own entry in the flattened list and owns its texts and its Save button, so
+/// crediting them to the parent too would double-count the attachment.
+public func readFileRow<Element>(
+    _ row: Element, read: (Element, [String]) -> Result<[String: AnyObject], AXReadFailure>
+) -> RowInfo<Element> {
+    var info = RowInfo<Element>()
+    func attributes(_ element: Element, root: Bool = false) -> [String: AnyObject]? {
+        switch read(element, root ? ["AXChildren"] : rowAttributes) {
+        case .success(let attrs): return attrs
+        case .failure(let failure):
+            let reason = failure.attribute == nil ? "request_failed" : "attribute_failed"
+            info.fail(
+                root ? "row_children_" + reason : reason, role: root ? "AXRow" : failure.role,
+                attribute: root ? "AXChildren" : failure.attribute, error: failure.kind)
+            return nil
+        }
+    }
+    func walk(_ elements: [Element], depth: Int) {
+        if depth > 6 {
+            if !elements.isEmpty { info.fail("depth_limit") }
+            return
+        }
+        for child in elements {
+            // A missing filename could put a matching sender immediately
+            // before the size. Never press from a partial row.
+            guard let attrs = attributes(child) else { continue }
+            guard let role = attrs["AXRole"] as? String else {
+                info.fail("missing_role", attribute: "AXRole")
+                continue
+            }
+            func label(_ key: String) -> String? {
+                guard let value = attrs[key] as? String, !value.isEmpty else { return nil }
+                return value
+            }
+            switch role {
+            case "AXRow":
+                continue
+            case "AXStaticText":
+                // A successfully read blank label is decoration. A failed
+                // attribute read above still makes the row unsafe to press.
+                if let value = label("AXValue") ?? label("AXTitle") {
+                    info.texts.append(value)
+                }
+            case "AXButton":
+                if let title = label("AXTitle") ?? label("AXDescription") {
+                    info.buttons.append(title)
+                    if title == "Save" { info.saveButtons.append(child) }
+                }
+            case "AXImage":
+                info.image = true
+            default:
+                break
+            }
+            guard let kids = rowChildren(attrs, as: Element.self) else {
+                info.fail("invalid_children", role: role, attribute: "AXChildren")
+                continue
+            }
+            walk(kids, depth: depth + 1)
+        }
+    }
+    guard let attrs = attributes(row, root: true) else { return info }
+    guard let kids = rowChildren(attrs, as: Element.self) else {
+        info.fail("row_children_invalid", role: "AXRow", attribute: "AXChildren")
+        return info
+    }
+    walk(kids, depth: 0)
+    return info
+}
+
 /// Button titles that mark a file bubble (`native::SAVE_TITLES`).
 public let saveTitles: Set<String> = ["Save", "저장", "Save As", "다른 이름으로 저장"]
 

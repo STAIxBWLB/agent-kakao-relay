@@ -343,9 +343,6 @@ func checkedAttrs(_ element: AXUIElement, _ names: [String], timeoutFails: Bool 
     try? readAttrs(element, names, timeoutFails: timeoutFails).get()
 }
 
-/// Why a `readAttrs` call failed: the AX error's short name (`axErrorName`).
-struct AXReadFailure: Error { let kind: String }
-
 /// A strict read tolerates only absent or unsupported optional attributes.
 /// The caller must still check required values and their types.
 func readAttrs(
@@ -367,11 +364,12 @@ func readAttrs(
             if AXValueGetType(boxed) == .axError {
                 var error = AXError.success
                 let decoded = AXValueGetValue(boxed, .axError, &error)
-                if strict && !decoded { return .failure(AXReadFailure(kind: "malformed AX error")) }
-                if (timeoutFails && error == .cannotComplete)
+                if (strict && !decoded) || (timeoutFails && error == .cannotComplete)
                     || (strict && error != .attributeUnsupported && error != .noValue)
                 {
-                    return .failure(AXReadFailure(kind: axErrorName(error)))
+                    // AXRole comes first in the row walk. Reuse it without another AX call.
+                    let kind = strict && !decoded ? "malformed AX error" : axErrorName(error)
+                    return .failure(AXReadFailure(kind: kind, attribute: name, role: out["AXRole"] as? String))
                 }
                 continue
             }
@@ -641,75 +639,8 @@ func flattenRows(_ element: AXUIElement, depth: Int = 0) -> [AXUIElement] {
     return out
 }
 
-struct RowInfo {
-    var texts: [String] = []
-    var buttons: [String] = []
-    var saveButtons: [AXUIElement] = []
-    var complete = true
-    var image = false
-
-    var saveButton: AXUIElement? {
-        complete && saveButtons.count == 1 ? saveButtons.first : nil
-    }
-}
-
-/// Collect one row's own texts and buttons. A nested row is skipped: it is its
-/// own entry in the flattened list and owns its texts and its Save button, so
-/// crediting them to the parent too would double-count the attachment.
-func rowInfo(_ row: AXUIElement) -> RowInfo {
-    var info = RowInfo()
-    let names = ["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"]
-    func walk(_ elements: [AXUIElement], depth: Int) {
-        if depth > 6 {
-            if !elements.isEmpty { info.complete = false }
-            return
-        }
-        for child in elements {
-            // A missing filename could put a matching sender immediately
-            // before the size. Never press from a partial row.
-            guard let attrs = try? readAttrs(child, names, strict: true).get(),
-                let role = attrs["AXRole"] as? String
-            else {
-                info.complete = false
-                continue
-            }
-            func label(_ key: String) -> String? {
-                guard let value = attrs[key] as? String, !value.isEmpty else { return nil }
-                return value
-            }
-            switch role {
-            case "AXRow":
-                continue
-            case "AXStaticText":
-                // A successfully read blank label is decoration. A failed
-                // attribute read above still makes the row unsafe to press.
-                if let value = label("AXValue") ?? label("AXTitle") {
-                    info.texts.append(value)
-                }
-            case "AXButton":
-                if let title = label("AXTitle") ?? label("AXDescription") {
-                    info.buttons.append(title)
-                    if title == "Save" { info.saveButtons.append(child) }
-                }
-            case "AXImage":
-                info.image = true
-            default:
-                break
-            }
-            guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
-                info.complete = false
-                continue
-            }
-            walk(kids, depth: depth + 1)
-        }
-    }
-    let attrs = try? readAttrs(row, ["AXChildren"], strict: true).get()
-    guard let kids = rowChildren(attrs, as: AXUIElement.self) else {
-        info.complete = false
-        return info
-    }
-    walk(kids, depth: 0)
-    return info
+func rowInfo(_ row: AXUIElement) -> RowInfo<AXUIElement> {
+    readFileRow(row) { readAttrs($0, $1, strict: true) }
 }
 
 // MARK: - Subcommands
@@ -751,6 +682,7 @@ func commandRows(_ args: Args) {
                 "message_index": messageIndex,
                 "items": items,
             ]
+            if let incomplete = info.incomplete { payload["incomplete"] = incomplete }
             if let box = frame(root) { payload["frame"] = box.json }
             if let box = transcript { payload["transcript"] = box.json }
             emit(payload)
