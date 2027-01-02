@@ -2142,6 +2142,18 @@ private func photoEscape(_ pid: pid_t) -> (() -> Void)? {
     }
 }
 
+/// Classify one live focus read. A missing AXFocusedApplication cannot
+/// authorize a photo command, even if AXFrontmost would be available.
+private func initialPhotoFocus(_ running: NSRunningApplication) -> PhotoFocus {
+    var pid: pid_t = 0
+    guard let focused = axElement(attribute(AXUIElementCreateSystemWide(), "AXFocusedApplication")),
+        AXUIElementGetPid(focused, &pid) == .success
+    else { return .unreadable }
+    if pid == running.processIdentifier { return .kakao }
+    guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return .unreadable }
+    return .other(bundle)
+}
+
 /// Menu input is scoped to a single, reverified image. No coordinate click,
 /// global shortcut, warning acceptance, retry, or search for another image.
 func commandDownloadPhoto(_ args: Args) {
@@ -2152,8 +2164,13 @@ func commandDownloadPhoto(_ args: Args) {
         let limit = args.limit, (1...100).contains(limit), args.positional[2].utf8.count == 64
     else { refuse(.arguments, "download-photo needs TITLE INDEX PHOTO_SHA256 --limit N") }
     let title = nfc(args.title())
-    guard let running = runningKakao(), kakaoFrontmost(running) else {
-        refuse(.foreground, "KakaoTalk must be frontmost")
+    let foregroundProblem = "KakaoTalk must be frontmost"
+    guard let running = runningKakao() else { refuse(.foreground, foregroundProblem) }
+    if let check = photoForegroundFailure(
+        initialPhotoFocus(running), activate: { activate(running) },
+        wait: { seconds in waitFor(seconds) { kakaoFrontmost(running) } })
+    {
+        refuse(check, foregroundProblem)
     }
     let app = appElement(running, timeout: nativeMessagingTimeout)
     let titled = roomWindows(title, number: args.window, in: app)

@@ -1747,6 +1747,7 @@ func popupNumbers(_ windows: [[String: Any]]?, pid: Int, forPhoto: Bool) -> Set<
 public enum PhotoCheck: String, Error, CaseIterable {
     case arguments = "photo arguments"
     case foreground = "foreground app"
+    case returnFromFinder = "return from Finder"
     case room = "room window"
     case focus = "focused room"
     case dialog = "dialog guard"
@@ -1798,6 +1799,36 @@ public enum PhotoCheck: String, Error, CaseIterable {
     public func appending(to sentence: String) -> String {
         let separator = sentence.hasSuffix(".") ? " " : ". "
         return sentence + separator + "Failed check: " + rawValue + "."
+    }
+}
+
+public enum PhotoFocus {
+    case kakao, other(String), unreadable
+}
+
+enum PhotoStart {
+    case proceed, activate, refuse
+}
+
+func photoStart(_ focus: PhotoFocus) -> PhotoStart {
+    switch focus {
+    case .kakao: return .proceed
+    case .other("com.apple.finder"): return .activate
+    case .other, .unreadable: return .refuse
+    }
+}
+
+/// Only the initial focus observation may authorize an activation. The
+/// wait only observes, even if Finder stays in front.
+public func photoForegroundFailure(
+    _ focus: PhotoFocus, activate: () -> Void, wait: (Double) -> Bool
+) -> PhotoCheck? {
+    switch photoStart(focus) {
+    case .proceed: return nil
+    case .refuse: return .foreground
+    case .activate:
+        activate()
+        return wait(2) ? nil : .returnFromFinder
     }
 }
 

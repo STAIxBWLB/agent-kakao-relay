@@ -4000,7 +4000,7 @@ case "$1" in
     cat "$reply"; grep -q '"error"' "$reply" && exit 1; exit 0 ;;
   download-photo)
     if [ -f "$0.png" ]; then
-      cat "$0.png" > "$(dirname "$0")/downloads/fixture.png" || exit 1
+      cat "$0.png" > "$(dirname "$0")/downloads/fixture-$3.png" || exit 1
       echo '{{"ok":true,"menu_closed":true}}'
       exit 0
     fi
@@ -8509,6 +8509,15 @@ esac
     }
 
     fn night_photo_rig(dir: &Path, marked: bool, ready: bool) -> (Config, KakaoClient) {
+        night_photo_pair(dir, marked, ready, "after")
+    }
+
+    fn night_photo_pair(
+        dir: &Path,
+        marked: bool,
+        ready: bool,
+        second: &str,
+    ) -> (Config, KakaoClient) {
         let (mut config, client, _) = dialog_rig(dir, &[BUDDY]);
         config.timezone = Some(state::kst());
         config.files.photos_enabled = true;
@@ -8522,7 +8531,7 @@ esac
             BUDDY,
             &[
                 ("Ari", "photo", "21:00", Some("2026-10-08")),
-                ("Ari", "after", "21:01", None),
+                ("Ari", second, "21:01", None),
             ],
         )))
         .unwrap();
@@ -8619,6 +8628,48 @@ esac
             .iter()
             .any(|call| call.starts_with("download-photo ")));
         assert!(!config.sync_root().join("media/captured.jsonl").exists());
+    }
+
+    #[test]
+    fn two_photos_in_one_read_link_to_their_own_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (config, client) = night_photo_pair(dir, true, true, "photo");
+        let report = night_photo_cycle(dir, &config, &client);
+        assert!(!report.collection_blocked);
+        assert_eq!(report.new_messages, 2);
+        assert_eq!((report.files_captured, report.files_failed), (2, 0));
+
+        let calls = driver_args(client.driver());
+        assert_eq!(calls.iter().filter(|a| a.starts_with("read ")).count(), 1);
+        let downloads: Vec<_> = calls
+            .iter()
+            .filter(|a| a.starts_with("download-photo "))
+            .collect();
+        assert_eq!(downloads.len(), 2);
+        let root = config.sync_root();
+        let manifest = std::fs::read(root.join("media/captured.jsonl")).unwrap();
+        let captures = files::current_captures(manifest.as_slice()).unwrap();
+        assert_eq!(captures.len(), 2);
+        assert_ne!(captures[0].message_id, captures[1].message_id);
+        let day = root
+            .join("messages")
+            .join(&report.rooms[0].slug)
+            .join("2026-10-08");
+        // Row zero is the date separator. Each file name records the requested row.
+        let pin = "a".repeat(64);
+        for (row, time) in [(1usize, "210000"), (2, "210100")] {
+            assert!(downloads[row - 1].starts_with(&format!("download-photo {BUDDY} {row} {pin} ")));
+            let capture = &captures[row - 1];
+            assert_eq!(capture.name, format!("fixture-{row}.png"));
+            assert!(Path::new(&capture.saved_path).is_file());
+            let id = capture.message_id.as_deref().unwrap();
+            let envelope = day.join(format!("{time}-{}.json", kakao::id_prefix(id)));
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(envelope).unwrap()).unwrap();
+            assert_eq!(saved["message"]["id"], id);
+            assert_eq!(saved["message"]["attachments"][0]["type"], "photo");
+        }
     }
 
     #[test]

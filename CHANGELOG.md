@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-- Verify `Download` and focused photo menu items by direct membership in the menu. KakaoTalk can report a different parent for the same item. Photo menu refusals and unconfirmed closures now name the first failed check. The driver closed a received photo's menu in a live diagnostic run. Saving a photo remains unverified.
+- If Finder is in front when a photo download starts, the driver activates KakaoTalk once and waits up to two seconds. A timeout reports `[REFUSED]` with `Failed check: return from Finder.` The room, transcript fingerprint and later foreground checks still apply.
+- On KakaoTalk 26.11.0 in English, one `download-photo` call with `v0.4.1-rc.8` saved one received photo. Finder came to the front afterwards (#130). Message linking, several photo downloads in one read and the photo warning for non-friends remain unverified in live use.
 
-- While a photo menu is open, allow Download or one Escape when KakaoTalk reports no focused window but the verified room remains its main window. Opening the menu still requires the focused room. The standalone `export-check` now detects on-screen KakaoTalk popups even when the menu is below a transcript row. Saving a received photo still needs verification.
+- Verify `Download` and focused photo menu items by direct membership in the menu. KakaoTalk can report a different parent for the same item. Photo menu refusals and unconfirmed closures now name the first failed check. The driver closed a received photo's menu in a live diagnostic run.
+
+- While a photo menu is open, allow Download or one Escape when KakaoTalk reports no focused window but the verified room remains its main window. Opening the menu still requires the focused room. The standalone `export-check` now detects on-screen KakaoTalk popups even when the menu is below a transcript row.
 
 - Experimental photo downloads can open the menu from the photo's cell. The driver distinguishes a missing `Download` item from an unreadable menu and checks both the accessibility tree and the on-screen popup before reporting closure. Photo saving stays off by default.
 
@@ -24,7 +27,7 @@
 
 - Automatic export remains experimental and off by default. Try the first export yourself. Both runs followed a manual save to the folder. A first run without that step, a folder missing from the list and recovery of a genuinely missing message remain unverified. The group import wrote two duplicates due to a sender parsing error later corrected in #119. In the group, the CSV appeared about 46 seconds after file listing ended, including the settings steps. Larger rooms may exceed the 60-second completion limit.
 
-- File saving during regular collection worked on one Mac with KakaoTalk 26.11.0 in English. Saving a received photo (#125), sending on that version and the Korean interface remain unverified.
+- File saving during regular collection worked on one Mac with KakaoTalk 26.11.0 in English. Sending on that version and the Korean interface remain unverified.
 
 ## 0.4.1
 

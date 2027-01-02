@@ -56,7 +56,7 @@ Reviewed on 2026-12-27, and the abnormal use policy again on 2026-12-30. No lega
 - KakaoTalk for Mac, signed in, on a logged-in and unlocked desktop. CI does not run KakaoTalk, so a new KakaoTalk version can break reading.
 - To build: a Rust toolchain, and Swift 5.9 or later (Xcode or its command line tools). Node.js is needed only for the web page tests.
 
-KakaoTalk 26.11.0 is the latest version tested. With the English interface, guided setup and message collection worked on one Mac (see [the tested setup](#passive-permission-report-and-verification-limits)). File saving during regular collection was verified on one Mac running 26.11.0 in English. Sending on 26.11.0, saving a photo received from someone else ([#125](https://github.com/STAIxBWLB/agent-kakao-relay/issues/125)) and the Korean interface remain unverified. Earlier use was on 26.7.0. The automatic answer to one file warning works only in English (see [Files](#files)).
+KakaoTalk 26.11.0 is the latest version tested. With the English interface, guided setup and message collection worked on one Mac (see [the tested setup](#passive-permission-report-and-verification-limits)). File saving during regular collection was verified on one Mac running 26.11.0 in English. In a separate live test, the driver [saved one received photo](https://github.com/STAIxBWLB/agent-kakao-relay/issues/130). Sending on 26.11.0 and the Korean interface remain unverified. Earlier use was on 26.7.0. The automatic answer to one file warning works only in English (see [Files](#files)).
 
 ## How data flows
 
@@ -427,13 +427,19 @@ A photo is eligible for download only if it is the sole content of a newly recor
 
 The room budget limits when a new download may start. After the driver replies, the relay waits up to 60 seconds for one new file to stay unchanged for 3 seconds. Only the last photo in a room can extend the pass beyond the budget. A single video, unsupported image or oversized file stays in the folder without a manifest link. Collection continues. The relay logs skip counts by room and reason, including unavailable or deferred file capture, an incomplete transcript, photos outside the read window, the per-cycle limit, time budget, pause and an earlier unresolved action. **Skipped photos are never retried automatically.**
 
+At the start of each photo download, including the first, the driver checks which app is in front. If KakaoTalk is already in front, it continues. If Finder is in front (bundle ID exactly `com.apple.finder`), the driver activates KakaoTalk once and waits up to two seconds without input. A timeout returns `[REFUSED]` with `Failed check: return from Finder.` Any other app or an unreadable result causes a refusal without activation.
+
+Before opening the menu, the driver requires the same room to have focus and the fingerprint of all rows to match the original read. The driver never raises or switches room windows to pass these checks. If Finder comes forward later in the same command, the next foreground check blocks input.
+
 The driver opens the photo menu once on the image or its direct cell. The menu must contain exactly one `Download` item, enabled and without a submenu. The driver reads the menu's direct items again and presses `Download` once only if the list is unchanged. A readable menu without `Download` gets a separate skip reason. If the driver refuses to press or cannot confirm closure, the menu error names the first failed check without including any chat data.
 
 Both the accessibility menu and its on-screen popup must disappear. If the verified popup stays open, the driver may send one Escape to KakaoTalk. Before pressing `Download` or sending Escape, the driver checks that KakaoTalk is in front with no dialog and no other popup open. The main window must still be the original room window with the same title. KakaoTalk must report either that window as focused or no focused window. A failed check blocks input.
 
 A missing or ambiguous arrival, a warning, an uncertain press or an unconfirmed menu closure stops collection and holds queued sends, scans, room registration, renames and test sends. Check `akakao status`, the menu, warnings, download folder and `state/photo-pending.json` before continuing. See [the photo input contract](docs/native-reader.md#what-the-driver-may-press) for recovery.
 
-In a live diagnostic run on KakaoTalk 26.11.0 in English, the driver opened a received photo's menu, found `Download` and closed the menu with one Escape. That diagnostic build omitted the code that presses `Download`. **Photo saving and warning behavior remain unverified.** Before enabling photo saving across rooms, verify a single received photo in an approved test.
+On KakaoTalk 26.11.0 in English, an [earlier diagnostic run](https://github.com/STAIxBWLB/agent-kakao-relay/issues/125) confirmed that the driver could close a received photo's menu with one Escape without pressing `Download`. Later, one `download-photo` call with `v0.4.1-rc.8` saved one received photo. Finder came to the front and the room stayed open.
+
+**Live tests have yet to verify** that the relay links each photo to the right message or saves several photos in one read. The photo warning for people outside the friends list also remains unverified. Before enabling photo saving across rooms, run an approved test in one room with at least two new photos received in separate messages.
 
 The relay presses `Save` only when `files.enabled: true` and the room has both `enabled: true` and `files_allowed: true`. New rooms start with downloads off. In Rooms, grant file access individually to an already enabled, unambiguous registered room and save. You can revoke access even with global downloads off. Saving settings starts no download. Restart after editing the configuration file directly. Set `files.download_dir` to **the same folder** as KakaoTalk's Settings > Chats > "Download to:". The relay looks for new files only there.
 
@@ -458,7 +464,7 @@ Before appending a manifest line, the relay saves its fractional-second `capture
 If the download folder, `state/files.json` or `state/file-receipts.json` cannot be read, the relay reports the reason and continues collecting messages without pressing Save. Restore access or recover a damaged receipt file from backup before retrying. Malformed `files.json` is preserved as `files.json.corrupt-*` before the file ring starts fresh. A failed backup also defers file capture.
 
 - Files above `files.max_mb` (50) are skipped. At most `files.per_cycle_limit` (30) are saved per room and cycle.
-- KakaoTalk warns before it saves a file from someone who is not on your friends list. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself.
+- For ordinary files from someone outside your friends list, KakaoTalk displays a warning before saving. While `files.accept_nonfriend_warning` is `true` (the default), the relay answers `OK` once, and only to the exact English text of that warning. Set it to `false` to decide each time yourself. The driver never answers a photo warning.
 - Every other dialog is left open for you.
 
 Files come from other people. Check them before you open them.

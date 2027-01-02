@@ -1910,6 +1910,48 @@ private func photoStateRead(_ state: MenuState?) -> Result<MenuState, PhotoCheck
     return .success(state)
 }
 
+@Test func photoStartAcceptsOnlyKakaoTalkOrTheExactFinderIdentifier() {
+    let cases: [(PhotoFocus, PhotoStart)] = [
+        (.kakao, .proceed),
+        (.other("com.apple.finder"), .activate),
+        (.other("org.example.editor"), .refuse),
+        (.other("com.apple.finder.helper"), .refuse),
+        (.other("org.example.com.apple.finder"), .refuse),
+        (.other("com.apple.Finder"), .refuse),
+        (.other("Finder"), .refuse),
+        (.unreadable, .refuse),
+    ]
+    for (focus, expected) in cases {
+        #expect(photoStart(focus) == expected)
+        var calls: [String] = []
+        let failure = photoForegroundFailure(
+            focus, activate: { calls.append("activate") },
+            wait: { seconds in
+                #expect(seconds == 2)
+                calls.append("wait")
+                return true
+            })
+        #expect(calls == (expected == .activate ? ["activate", "wait"] : []))
+        #expect(failure == (expected == .refuse ? PhotoCheck.foreground : nil))
+    }
+}
+
+@Test func photoReturnFromFinderTimesOutWithoutTryingAgain() {
+    var activations = 0
+    var waits: [Double] = []
+    let failure = photoForegroundFailure(
+        .other("com.apple.finder"), activate: { activations += 1 },
+        wait: { waits.append($0); return false })
+    #expect(activations == 1)
+    #expect(waits == [2])
+    #expect(failure == .returnFromFinder)
+    let sentence = "[REFUSED] KakaoTalk must be frontmost"
+    #expect(failure?.appending(to: sentence) ==
+        "[REFUSED] KakaoTalk must be frontmost. Failed check: return from Finder.")
+    #expect(PhotoCheck.foreground.appending(to: sentence) ==
+        "[REFUSED] KakaoTalk must be frontmost. Failed check: foreground app.")
+}
+
 @Test func photoMenuTargetsOnlyTheVerifiedPhotoOrItsDirectCell() {
     let image = RowItem(role: "AXImage", frame: (30, 20, 150, 100))
     let show = ["AXShowMenu"]
