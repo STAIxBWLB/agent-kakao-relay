@@ -56,7 +56,7 @@ Reviewed on 2026-12-27, and the abnormal use policy again on 2026-12-30. No lega
 - KakaoTalk for Mac, signed in, on a logged-in and unlocked desktop. CI does not run KakaoTalk, so a new KakaoTalk version can break reading.
 - To build: a Rust toolchain, and Swift 5.9 or later (Xcode or its command line tools). Node.js is needed only for the web page tests.
 
-KakaoTalk 26.11.0 is the latest version tested. With the English interface, guided setup and message collection worked on one Mac (see [the tested setup](#passive-permission-report-and-verification-limits)). Sending, file downloads and photo downloads have not been tested on that version, and the Korean interface is untested. Earlier use was on 26.7.0. The automatic answer to one file warning works only in English (see [Files](#files)).
+KakaoTalk 26.11.0 is the latest version tested. With the English interface, guided setup and message collection worked on one Mac (see [the tested setup](#passive-permission-report-and-verification-limits)). File saving during regular collection was verified on one Mac running 26.11.0 in English. Sending on 26.11.0, saving a photo received from someone else ([#125](https://github.com/STAIxBWLB/agent-kakao-relay/issues/125)) and the Korean interface remain unverified. Earlier use was on 26.7.0. The automatic answer to one file warning works only in English (see [Files](#files)).
 
 ## How data flows
 
@@ -365,7 +365,20 @@ For an unambiguous match to an estimated time, the relay appends a line to `mess
 
 ### Automatic text export
 
-This optional feature uses the English Mac app. It is **off by default**. The revised driver has synthetic coverage. A real export and import still need verification. Update the driver and relay together. Try the first export yourself.
+Automatic export is experimental, uses the English Mac app and is **off by default**. Update the driver and relay together. Try the first export yourself.
+
+**What worked.** With `v0.4.1-rc.3` on KakaoTalk 26.11.0 in English, one export ran in a self-chat and one in a large group. Both runs completed without a retry. Each exported and imported the CSV, wrote the `.completed` marker and removed the CSV.
+
+Both CSVs landed in the configured folder even though the save panel had shown a different folder. This suggests the driver selected it from the list. Finder came to the front at the end of both runs and the settings window closed. The timing suggests Finder came forward first. The driver did not log the selection or background close directly.
+
+**Limits of these runs**
+
+- Recovery of a genuinely missing message remains unverified. The two messages written from the group CSV were duplicates caused by a sender parsing error later corrected in [#119](https://github.com/STAIxBWLB/agent-kakao-relay/pull/119).
+- Before each run, the operator saved to the configured folder once by hand. Neither a first run without that step nor a folder missing from the panel's list has been tested.
+- Dismissing the room menu with Escape when `Chatroom Settings` is unavailable has only synthetic coverage.
+- In the group, about 46 seconds elapsed from the end of file listing to the CSV appearing, including the settings steps. A larger room or a busier Mac may exceed the 60-second completion limit.
+
+**Set up automatic export**
 
 1. Create a local folder with a distinctive name and mode `0700`, owned by your account and outside any synced folder. Use a path without symlinks. In Chatroom Settings, save a text export there once by hand to add the folder to the panel's recent places. This worked in testing, but the entry may disappear. The panel can still open at a different folder.
 2. Set `kakao.own_name` in the private configuration. Add `export_allowed: true` to each enabled chat that should export. Keep your other chat entries and permissions. The dashboard preserves this setting when you save a room.
@@ -390,7 +403,7 @@ For the file just created, the driver verifies the English controls and completi
 
 **If an export stops**, the relay still counts the messages it read and reports the step when known. A refusal before the first press leaves no marker. The relay checks once for open controls and continues to the next room if the check passes. The driver can repeat a partial read while a dialog changes. It never repeats a press.
 
-The driver looks for `Chatroom Settings` directly in the room menu and ignores matches in submenus. If that item is unavailable, the driver may send one Escape after confirming it still has the menu it opened. This path has only been tested with synthetic data. After a verified dismissal, the relay clears that room's marker and checks for open controls once. If clear, reads and file collection continue. Exports can resume next cycle. A failed check or uncertain input stops the cycle.
+The driver looks for `Chatroom Settings` directly in the room menu and ignores matches in submenus. If that item is unavailable, the driver may send one Escape after confirming it still has the menu it opened. After a verified dismissal, the relay clears that room's marker and checks for open controls once. If clear, reads and file collection continue. Exports can resume next cycle. A failed check or uncertain input stops the cycle.
 
 Run `akakao status` to see each room awaiting review. Its marker prevents another export of that room indefinitely, including after a restart.
 
